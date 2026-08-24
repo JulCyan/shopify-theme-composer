@@ -36,5 +36,5 @@
 
 - [x] 6.1 fresh 运行 `cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test --all-targets --all-features`、Python black-box、带当前 oracle 的 differential tests，记录精确 pass/fail/skip 数；不得用历史输出代替。
 - [x] 6.2 fresh 运行 `npx --yes @fission-ai/openspec@1.10.0 validate establish-composition-core --type change --strict --no-interactive`、`git diff --check` 与 tracked-file 泄漏扫描；扫描只返回计数/状态，不打印任何命中内容，命中即阻断归档。
-- [ ] 6.3 对照 `specs/theme-composition/spec.md` 做逐 requirement gap review，确认未实现 slice 在 proposal/design/final handoff 明确列出；只声明已验证的本地只读 Git evidence，Shopify、Git write/remote、网络、Connector、readback、Publish 与 Live 均为 `Cannot Claim`。
-- [ ] 6.4 仅在 6.1–6.3 全部通过后勾选全部 tasks，执行 OpenSpec 原生 `archive establish-composition-core -y` 同步 current spec，再以 `npx --yes @fission-ai/openspec@1.10.0 validate --all --strict --no-interactive` readback；创建最终 `docs(openspec): 归档组合能力规范` 本地 commit，不 push、不 merge。
+- [x] 6.3 对照 `specs/theme-composition/spec.md` 做逐 requirement gap review，确认未实现 slice 在 proposal/design/final handoff 明确列出；只声明已验证的本地只读 Git evidence，Shopify、Git write/remote、网络、Connector、readback、Publish 与 Live 均为 `Cannot Claim`。
+- [x] 6.4 仅在 6.1–6.3 全部通过后勾选全部 tasks，执行 OpenSpec 原生 `archive establish-composition-core -y` 同步 current spec，再以 `npx --yes @fission-ai/openspec@1.10.0 validate --all --strict --no-interactive` readback；创建最终 `docs(openspec): 归档组合能力规范` 本地 commit，不 push、不 merge。
