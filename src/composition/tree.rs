@@ -75,6 +75,7 @@ impl FrozenFile {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FrozenTree {
     pub files: Vec<FrozenFile>,
+    pub(crate) directories: Vec<String>,
     pub root_sha256: Option<String>,
 }
 
@@ -121,6 +122,30 @@ pub fn freeze_tree(root: &Path, kind: TreeKind) -> Result<FrozenTree, TreeError>
         lifetime: std::marker::PhantomData,
     };
     scanner.freeze(root)
+}
+
+#[cfg(unix)]
+pub(crate) fn freeze_opened_tree(directory: &Dir, kind: TreeKind) -> Result<FrozenTree, TreeError> {
+    let before = directory.dir_metadata().map_err(|error| {
+        TreeError::new(
+            kind.error_category(),
+            format!("root: inspect opened handle: {error}"),
+        )
+    })?;
+    if !before.is_dir() {
+        return Err(TreeError::new(
+            kind.error_category(),
+            "root: opened handle is not a directory",
+        ));
+    }
+    let mut scanner = Scanner {
+        kind,
+        #[cfg(test)]
+        hook: None,
+        #[cfg(not(test))]
+        lifetime: std::marker::PhantomData,
+    };
+    scanner.freeze_opened(directory, &before)
 }
 
 pub(crate) fn inspect_overlay(root: &Path) -> Result<OverlayInventory, TreeError> {
@@ -542,35 +567,49 @@ impl Scanner<'_> {
             ensure_same_metadata(&pre, &post_open)
                 .map_err(|reason| self.error("root", format!("changed after open: {reason}")))?;
 
-            let mut files = Vec::new();
-            self.scan_directory(&directory, "", &mut files)?;
-            #[cfg(test)]
-            self.call_hook(HookPoint::BeforeFinalRootVerification, "");
-
-            let final_handle = directory
-                .dir_metadata()
-                .map_err(|error| self.io_error("root", "verify final handle", error))?;
+            let result = self.freeze_opened(&directory, &pre)?;
             let final_path = std::fs::symlink_metadata(root)
                 .map(Metadata::from_just_metadata)
                 .map_err(|error| self.io_error("root", "verify final path", error))?;
-            ensure_same_metadata(&pre, &final_handle).map_err(|reason| {
-                self.error("root", format!("handle changed during scan: {reason}"))
-            })?;
             ensure_same_metadata(&pre, &final_path).map_err(|reason| {
                 self.error("root", format!("path changed during scan: {reason}"))
             })?;
-
-            files.sort_by(|left, right| left.path.as_bytes().cmp(right.path.as_bytes()));
-            if self.kind == TreeKind::Source && files.is_empty() {
-                return Err(self.error("root", "source tree is empty"));
-            }
-            let root_sha256 = if files.is_empty() {
-                None
-            } else {
-                Some(root_hash(&files)?)
-            };
-            Ok(FrozenTree { files, root_sha256 })
+            Ok(result)
         }
+    }
+
+    #[cfg(unix)]
+    fn freeze_opened(
+        &mut self,
+        directory: &Dir,
+        before: &Metadata,
+    ) -> Result<FrozenTree, TreeError> {
+        let mut files = Vec::new();
+        let mut directories = Vec::new();
+        self.scan_directory(directory, "", &mut files, &mut directories)?;
+        #[cfg(test)]
+        self.call_hook(HookPoint::BeforeFinalRootVerification, "");
+
+        let final_handle = directory
+            .dir_metadata()
+            .map_err(|error| self.io_error("root", "verify final handle", error))?;
+        ensure_same_metadata(before, &final_handle)
+            .map_err(|reason| self.error("root", format!("handle changed: {reason}")))?;
+        files.sort_by(|left, right| left.path.as_bytes().cmp(right.path.as_bytes()));
+        directories.sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
+        if self.kind == TreeKind::Source && files.is_empty() {
+            return Err(self.error("root", "source tree is empty"));
+        }
+        let root_sha256 = if files.is_empty() {
+            None
+        } else {
+            Some(root_hash(&files)?)
+        };
+        Ok(FrozenTree {
+            files,
+            directories,
+            root_sha256,
+        })
     }
 
     #[cfg(unix)]
@@ -579,6 +618,7 @@ impl Scanner<'_> {
         directory: &Dir,
         parent: &str,
         files: &mut Vec<FrozenFile>,
+        directories: &mut Vec<String>,
     ) -> Result<(), TreeError> {
         let entries = directory
             .entries()
@@ -622,6 +662,7 @@ impl Scanner<'_> {
                 return Err(self.error(&relative, "symlink is forbidden"));
             }
             if pre.is_dir() {
+                directories.push(relative.clone());
                 #[cfg(test)]
                 self.call_hook(HookPoint::BeforeDirectoryOpen, &relative);
                 let child = entry
@@ -636,7 +677,7 @@ impl Scanner<'_> {
                         format!("directory changed during open: {reason}"),
                     )
                 })?;
-                self.scan_directory(&child, &relative, files)?;
+                self.scan_directory(&child, &relative, files, directories)?;
                 #[cfg(test)]
                 self.call_hook(HookPoint::AfterDirectoryRecursion, &relative);
                 let post_handle = child

@@ -21,9 +21,9 @@
 
 ## 4. Replacement materialization
 
-- [ ] 4.1 在 `tests/materialization_contract.rs` 先写 RED contracts：首次 build、`.runtime`/`dist` store containment、项目外/overlap/store mismatch/symlink 拒绝、stale file/root deletion、mode/hash、control file absence 与旧 artifact rollback。
-- [ ] 4.2 在 `src/composition/materialize.rs` 实现 sibling stage、exclusive lock、stage hash readback、output→backup→stage rename 与 pre-commit restore，使 4.1 GREEN；production materializer 只接受 frozen plan，不重读输入层。
-- [ ] 4.3 加入 transaction test hooks，分别注入 stage write、seal、backup、publish 与 cleanup failure；验证 commit 前旧 artifact 保留、commit 后 cleanup warning 不否定新 artifact事实，运行全量 Cargo tests 后创建 `feat(materialize): 实现可恢复制品发布` 本地 commit。
+- [x] 4.1 在 `tests/materialization_contract.rs` 先写 RED contracts：首次 build、`.runtime`/`dist` store containment、项目外/overlap/store mismatch/symlink 拒绝、stale file/root deletion、mode/hash、control file absence 与旧 artifact rollback。
+- [x] 4.2 在 `src/composition/materialize.rs` 实现 sibling stage、exclusive lock、stage hash readback、output→backup→stage rename 与 pre-commit restore，使 4.1 GREEN；production materializer 只接受 frozen plan，不重读输入层。
+- [x] 4.3 加入 transaction test hooks，分别注入 stage write、seal、backup、publish 与 cleanup failure；验证 commit 前旧 artifact 保留、commit 后 cleanup warning 不否定新 artifact事实，运行全量 Cargo tests 后创建 `feat(materialize): 实现可恢复制品发布` 本地 commit。
 
 ## 5. CLI black-box 与 differential evidence
 
