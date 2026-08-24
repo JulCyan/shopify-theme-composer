@@ -12,8 +12,8 @@
 
 ## 3. Frozen tree、overlay selection 与 composition plan
 
-- [ ] 3.1 在 `src/composition/tree.rs` 先写 RED tests，覆盖 allowed roots、canonical UTF-8 path、hidden/generated segment、symlink/non-regular file、store runtime code、Git mode、二次读取变化与 `theme-tree-sha256-v2` 手算 literal；运行目标 tests 并确认均因 scanner/hash 缺失失败。
-- [ ] 3.2 最小实现安全 tree freeze、file/owner SHA-256、mode normalization 与 root hash，使 3.1 GREEN；运行 mutation-oriented cases（错误 path、错误 mode、空 artifact、重复 path）证明合同能捕获 realistic break。
+- [x] 3.1 在 `src/composition/tree.rs` 先写 RED tests，覆盖 allowed roots、canonical UTF-8 path、hidden/generated segment、symlink/non-regular file、store runtime code、Git mode、二次读取变化与 `theme-tree-sha256-v2` 手算 literal；运行目标 tests 并确认均因 scanner/hash 缺失失败。
+- [x] 3.2 最小实现安全 tree freeze、file/owner SHA-256、mode normalization 与 root hash，使 3.1 GREEN；运行 mutation-oriented cases（错误 path、错误 mode、空 artifact、重复 path）证明合同能捕获 realistic break。
 - [ ] 3.3 在 `src/composition/manifest.rs` 先写 RED tests，覆盖 exact manifest/registry fields、version/include/scope/path selection、control files、selected/excluded/scope-excluded、managed additive、source intersection 与非空 patch entry fail-closed。
 - [ ] 3.4 实现 version 2 manifest、empty version 2 patch registry 与 deterministic selection，使 3.3 GREEN；不得实现或猜测非空 patch evaluator。
 - [ ] 3.5 在 `src/composition/plan.rs` 与 `src/evidence.rs` 先写 RED tests，使用 literal JSON/hash 断言固定 source → overlay → store precedence、allowed JSON override、findings、owners、deliverable/preflight 与 stable machine schema；运行目标 tests 观察预期失败。
