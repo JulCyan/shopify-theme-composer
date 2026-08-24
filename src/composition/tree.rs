@@ -22,6 +22,36 @@ pub const ALLOWED_ROOTS: [&str; 8] = [
 ];
 pub const HASH_ALGORITHM: &str = "theme-tree-sha256-v2";
 
+pub(crate) fn is_canonical_overlay_payload_path(path: &str) -> bool {
+    let mut segments = path.split('/');
+    let Some(root) = segments.next() else {
+        return false;
+    };
+    if !ALLOWED_ROOTS.contains(&root) || !is_canonical_overlay_segment(root) {
+        return false;
+    }
+    let mut has_filename = false;
+    for segment in segments {
+        if !is_canonical_overlay_segment(segment) {
+            return false;
+        }
+        has_filename = true;
+    }
+    has_filename
+}
+
+fn is_canonical_overlay_segment(segment: &str) -> bool {
+    let mut chars = segment.bytes();
+    match chars.next() {
+        Some(first)
+            if first.is_ascii_alphanumeric() || matches!(first, b'_' | b'@' | b'+' | b'-') => {}
+        _ => return false,
+    }
+    chars.all(|byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'@' | b'+' | b'-' | b'.')
+    })
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TreeKind {
     Source,
@@ -189,6 +219,39 @@ pub(crate) fn inspect_overlay(root: &Path) -> Result<OverlayInventory, TreeError
     }
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OverlayHookPoint {
+    AfterControlOpen,
+}
+
+#[cfg(test)]
+type OverlayTestHook = Box<dyn FnMut(OverlayHookPoint, &str)>;
+
+#[cfg(test)]
+thread_local! {
+    static OVERLAY_TEST_HOOK: std::cell::RefCell<Option<OverlayTestHook>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn inspect_overlay_with_hook<F>(root: &Path, hook: F) -> Result<OverlayInventory, TreeError>
+where
+    F: FnMut(OverlayHookPoint, &str) + 'static,
+{
+    OVERLAY_TEST_HOOK.with(|slot| {
+        assert!(
+            slot.borrow().is_none(),
+            "overlay test hook is already installed"
+        );
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+    let result = inspect_overlay(root);
+    OVERLAY_TEST_HOOK.with(|slot| {
+        let _ = slot.borrow_mut().take();
+    });
+    result
+}
+
 #[cfg(unix)]
 struct OverlayInspector {
     manifest_json: Option<Vec<u8>>,
@@ -227,7 +290,7 @@ impl OverlayInspector {
                 if !pre.is_file() {
                     return Err(self.error(&relative, "control file must be regular"));
                 }
-                let bytes = self.read_control(&entry, &pre, &relative)?;
+                let bytes = self.read_control(directory, &name, &entry, &pre, &relative)?;
                 match segment {
                     "manifest.json" => self.manifest_json = Some(bytes),
                     "patches.json" => self.patches_json = Some(bytes),
@@ -270,6 +333,9 @@ impl OverlayInspector {
                 if parent.is_empty() {
                     return Err(self.error(&relative, "top-level ordinary file is forbidden"));
                 }
+                if !is_canonical_overlay_payload_path(&relative) {
+                    return Err(self.error(&relative, "invalid canonical overlay payload path"));
+                }
                 let post_path = directory
                     .symlink_metadata(&name)
                     .map_err(|error| self.io_error(&relative, "verify payload path", error))?;
@@ -289,6 +355,8 @@ impl OverlayInspector {
 
     fn read_control(
         &self,
+        directory: &Dir,
+        name: &std::ffi::OsStr,
         entry: &cap_std::fs::DirEntry,
         before: &Metadata,
         relative: &str,
@@ -296,12 +364,15 @@ impl OverlayInspector {
         let mut opened = entry
             .open()
             .map_err(|error| self.io_error(relative, "open", error))?;
+        #[cfg(test)]
+        call_overlay_hook(OverlayHookPoint::AfterControlOpen, relative);
         let opened_metadata = opened
             .metadata()
             .map_err(|error| self.io_error(relative, "inspect file handle", error))?;
         ensure_same_metadata(before, &opened_metadata).map_err(|reason| {
             self.error(relative, format!("file changed during open: {reason}"))
         })?;
+        self.verify_control_path(directory, name, before, relative, "after open")?;
         let mut bytes = Vec::new();
         opened
             .read_to_end(&mut bytes)
@@ -312,7 +383,24 @@ impl OverlayInspector {
         ensure_same_metadata(before, &post).map_err(|reason| {
             self.error(relative, format!("file changed during read: {reason}"))
         })?;
+        self.verify_control_path(directory, name, before, relative, "after read")?;
         Ok(bytes)
+    }
+
+    fn verify_control_path(
+        &self,
+        directory: &Dir,
+        name: &std::ffi::OsStr,
+        before: &Metadata,
+        relative: &str,
+        stage: &str,
+    ) -> Result<(), TreeError> {
+        let current = directory
+            .symlink_metadata(name)
+            .map_err(|error| self.io_error(relative, "verify control path", error))?;
+        ensure_same_metadata(before, &current).map_err(|reason| {
+            self.error(relative, format!("control path changed {stage}: {reason}"))
+        })
     }
 
     fn error(&self, path: impl AsRef<str>, reason: impl AsRef<str>) -> TreeError {
@@ -325,6 +413,15 @@ impl OverlayInspector {
     fn io_error(&self, path: impl AsRef<str>, action: &str, error: std::io::Error) -> TreeError {
         self.error(path, format!("{action}: {error}"))
     }
+}
+
+#[cfg(test)]
+fn call_overlay_hook(point: OverlayHookPoint, relative: &str) {
+    OVERLAY_TEST_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_deref_mut() {
+            hook(point, relative);
+        }
+    });
 }
 
 pub fn root_hash(files: &[FrozenFile]) -> Result<String, TreeError> {
@@ -799,6 +896,60 @@ mod tests {
     fn assert_category(result: Result<FrozenTree, TreeError>, category: &str) {
         let error = result.expect_err("fixture must be rejected");
         assert_eq!(error.category(), category, "{error}");
+    }
+
+    fn assert_overlay_category(result: Result<OverlayInventory, TreeError>, category: &str) {
+        let error = result.expect_err("overlay fixture must be rejected");
+        assert_eq!(error.category(), category, "{error}");
+    }
+
+    #[test]
+    fn overlay_inventory_rejects_payloads_outside_the_exact_canonical_shape() {
+        for path in [
+            "assets/has space.js",
+            "assets/non-ascii-é.js",
+            "assets/cr\r.js",
+        ] {
+            let temp = tempfile::tempdir().expect("create overlay fixture");
+            write(temp.path(), "manifest.json", br#"{"version":2,"id":"neutral-overlay","includeMode":"all","includes":[],"excludes":[],"stores":[],"allStores":true}"#);
+            write(
+                temp.path(),
+                "patches.json",
+                br#"{"version":2,"patches":[]}"#,
+            );
+            write(temp.path(), path, b"payload");
+            assert_overlay_category(inspect_overlay(temp.path()), "overlay-layer-invalid");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn overlay_control_path_replacement_with_same_inode_symlink_is_rejected() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().expect("create overlay fixture");
+        write(temp.path(), "manifest.json", br#"{"version":2,"id":"neutral-overlay","includeMode":"all","includes":[],"excludes":[],"stores":[],"allStores":true}"#);
+        write(
+            temp.path(),
+            "patches.json",
+            br#"{"version":2,"patches":[]}"#,
+        );
+        write(temp.path(), "assets/a.js", b"payload");
+        let root = temp.path().to_path_buf();
+        let modified = fs::metadata(&root)
+            .expect("inspect root")
+            .modified()
+            .expect("read root modified time");
+        let result = inspect_overlay_with_hook(temp.path(), move |point, relative| {
+            if point == OverlayHookPoint::AfterControlOpen && relative == "manifest.json" {
+                let original = root.join("manifest.json");
+                let sibling = root.join("manifest-original.json");
+                fs::rename(&original, &sibling).expect("move original control");
+                symlink(&sibling, &original).expect("replace control with same-inode symlink");
+                restore_modified(&root, modified);
+            }
+        });
+        assert_overlay_category(result, "overlay-layer-invalid");
     }
 
     #[test]

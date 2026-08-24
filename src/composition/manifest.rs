@@ -1,7 +1,8 @@
 //! Overlay manifest 的严格选择边界。
 
 use super::tree::{OverlayInventory, inspect_overlay};
-use serde::Deserialize;
+use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::path::Path;
@@ -242,22 +243,7 @@ fn validate_paths(field: &str, paths: &[String]) -> Result<(), ManifestError> {
 }
 
 fn is_manifest_payload_path(path: &str) -> bool {
-    let segments: Vec<_> = path.split('/').collect();
-    segments.len() >= 2
-        && super::tree::ALLOWED_ROOTS.contains(&segments[0])
-        && segments.iter().all(|segment| is_manifest_segment(segment))
-}
-
-fn is_manifest_segment(segment: &str) -> bool {
-    let mut chars = segment.bytes();
-    match chars.next() {
-        Some(first)
-            if first.is_ascii_alphanumeric() || matches!(first, b'_' | b'@' | b'+' | b'-') => {}
-        _ => return false,
-    }
-    chars.all(|byte| {
-        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'@' | b'+' | b'-' | b'.')
-    })
+    super::tree::is_canonical_overlay_payload_path(path)
 }
 
 fn is_lower_kebab_case(value: &str) -> bool {
@@ -270,11 +256,134 @@ fn is_lower_kebab_case(value: &str) -> bool {
         })
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawPatchRegistry {
     version: u8,
-    patches: Vec<serde_json::Value>,
+    patches: PatchArrayMarker,
+}
+
+enum PatchArrayMarker {
+    Empty,
+    NonEmpty,
+}
+
+impl<'de> Deserialize<'de> for PatchArrayMarker {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct PatchArrayVisitor;
+
+        impl<'de> Visitor<'de> for PatchArrayVisitor {
+            type Value = PatchArrayMarker;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an array of ignored patch entries")
+            }
+
+            fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut nonempty = false;
+                while sequence.next_element::<IgnoredAny>()?.is_some() {
+                    nonempty = true;
+                }
+                Ok(if nonempty {
+                    PatchArrayMarker::NonEmpty
+                } else {
+                    PatchArrayMarker::Empty
+                })
+            }
+        }
+
+        deserializer.deserialize_seq(PatchArrayVisitor)
+    }
+}
+
+enum PatchRegistryField {
+    Version,
+    Patches,
+}
+
+impl<'de> Deserialize<'de> for PatchRegistryField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct PatchRegistryFieldVisitor;
+
+        impl Visitor<'_> for PatchRegistryFieldVisitor {
+            type Value = PatchRegistryField;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("patch registry field version or patches")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                match value {
+                    "version" => Ok(PatchRegistryField::Version),
+                    "patches" => Ok(PatchRegistryField::Patches),
+                    _ => Err(E::unknown_field(value, &["version", "patches"])),
+                }
+            }
+        }
+
+        deserializer.deserialize_identifier(PatchRegistryFieldVisitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for RawPatchRegistry {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct PatchRegistryVisitor;
+
+        impl<'de> Visitor<'de> for PatchRegistryVisitor {
+            type Value = RawPatchRegistry;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an exact patch registry object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut version = None;
+                let mut patches = None;
+                while let Some(field) = map.next_key::<PatchRegistryField>()? {
+                    match field {
+                        PatchRegistryField::Version => {
+                            if version.is_some() {
+                                return Err(de::Error::duplicate_field("version"));
+                            }
+                            version = Some(map.next_value()?);
+                        }
+                        PatchRegistryField::Patches => {
+                            if patches.is_some() {
+                                return Err(de::Error::duplicate_field("patches"));
+                            }
+                            patches = Some(map.next_value()?);
+                        }
+                    }
+                }
+                Ok(RawPatchRegistry {
+                    version: version.ok_or_else(|| de::Error::missing_field("version"))?,
+                    patches: patches.ok_or_else(|| de::Error::missing_field("patches"))?,
+                })
+            }
+        }
+
+        deserializer.deserialize_struct(
+            "RawPatchRegistry",
+            &["version", "patches"],
+            PatchRegistryVisitor,
+        )
+    }
 }
 
 fn parse_patch_registry(bytes: &[u8]) -> Result<PatchRegistry, ManifestError> {
@@ -287,10 +396,9 @@ fn parse_patch_registry(bytes: &[u8]) -> Result<PatchRegistry, ManifestError> {
             format!("patches.json: unsupported version {}", raw.version),
         ));
     }
-    if raw.patches.is_empty() {
-        Ok(PatchRegistry::EmptyV2)
-    } else {
-        Ok(PatchRegistry::UnsupportedV2)
+    match raw.patches {
+        PatchArrayMarker::Empty => Ok(PatchRegistry::EmptyV2),
+        PatchArrayMarker::NonEmpty => Ok(PatchRegistry::UnsupportedV2),
     }
 }
 
@@ -487,6 +595,22 @@ mod tests {
                 selection(overlay.path(), "alpha-store", &[]).expect_err("invalid registry");
             assert_eq!(error.category(), "patch-registry-invalid", "{error}");
         }
+    }
+
+    #[test]
+    fn patch_registry_marks_arbitrary_entries_without_value_materialization() {
+        let fixture = overlay(
+            &manifest("all", "[]", "[]", "[]", true),
+            r#"{"version":2,"patches":[true,{"unknown":[null,{"nested":"value"}]},["array",7]]}"#,
+            &[("assets/a.js", b"a")],
+        );
+        let actual = selection(fixture.path(), "alpha-store", &[]).expect("unsupported marker");
+        assert_eq!(actual.patch_registry, PatchRegistry::UnsupportedV2);
+        let prohibited = ["Vec<", "serde_json::", "Value>"].concat();
+        assert!(
+            !include_str!("manifest.rs").contains(&prohibited),
+            "nonempty patch entries must be ignored instead of materialized"
+        );
     }
 
     #[test]
