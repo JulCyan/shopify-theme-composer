@@ -1243,6 +1243,51 @@ esac
         }
     }
 
+    #[test]
+    fn preliminary_failures_win_over_manifest_and_patch_double_faults() {
+        for (preliminary, expected_category) in [
+            ("theme", "theme-identity-invalid"),
+            ("store-json", "store-json-invalid"),
+        ] {
+            for control in ["manifest", "patch"] {
+                let fixture = fixture();
+                match preliminary {
+                    "theme" => write(fixture.path(), "src/config/settings_schema.json", b"[]"),
+                    "store-json" => write(
+                        fixture.path(),
+                        "stores/alpha-store/templates/product.json",
+                        b"invalid",
+                    ),
+                    _ => unreachable!(),
+                }
+                match control {
+                    "manifest" => write(fixture.path(), "overlays/manifest.json", b"{}"),
+                    "patch" => write(fixture.path(), "overlays/patches.json", b"{}"),
+                    _ => unreachable!(),
+                }
+                let calls = Rc::new(Cell::new(0));
+                let observed = Rc::clone(&calls);
+
+                let error = inspect_with(fixture.path(), "alpha-store", move |_| {
+                    observed.set(observed.get() + 1);
+                    unreachable!("Git must not run for {preliminary}+{control} double fault")
+                })
+                .expect_err("preliminary double fault must fail");
+
+                assert_eq!(
+                    error.category(),
+                    expected_category,
+                    "{preliminary} must precede {control}"
+                );
+                assert!(
+                    error.evidence().is_none(),
+                    "{preliminary} failure must remain before common evidence"
+                );
+                assert_eq!(calls.get(), 0, "double fault must prevent Git startup");
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn preliminary_theme_rejects_same_inode_file_symlink_swap_before_read() {

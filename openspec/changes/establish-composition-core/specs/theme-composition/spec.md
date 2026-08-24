@@ -27,6 +27,12 @@
 - **THEN** 帮助写入 stderr，错误类别为 `flag: help requested`
 - **THEN** 进程退出状态为 1
 
+#### Scenario: required flag 缺少可用 value
+- **GIVEN** `--store` 或 `--out` 被省略、位于 argv 末尾、下一 token 是另一个 option、使用空 `--flag=`，或收到显式空字符串
+- **WHEN** 解析 `check` 或 `build`
+- **THEN** stderr 只输出产品类别 `--store is required` 或 `--out is required`，stdout 为空，进程退出状态为 1
+- **THEN** 不泄露 parser-specific `a value is required` 文本，不调用 Git 或 Shopify
+
 ### Requirement: Registry 使用严格的当前 YAML 合同
 系统 SHALL 只从项目根目录读取 `stores-config.yaml`，拒绝未知字段、重复 key、多文档、credential-like key、缺失必填值与旧格式旁路。Registry SHALL 包含正版本号、`src`/runtime/dist defaults、至少一个 store、恰好一个已启用 golden store，以及安全且唯一的 store id。
 
@@ -176,6 +182,12 @@ Canonical path MUST 拒绝 empty/absolute path、backslash、NUL、LF、empty se
 - **THEN** stdout 先输出已知 common project/theme fields 与 blocked governance，并使用该 control failure 的 exact category 作为 `error_code`
 - **THEN** stdout flush 后 stderr 才输出 categorized error，进程退出状态为 1
 - **THEN** Git resolver、frozen source/store plan construction 与 materialization 均未开始
+
+#### Scenario: preliminary 与 control input 同时无效
+- **GIVEN** theme identity 或 preliminary store JSON 无效，同时 manifest 或 patch registry 也无效
+- **WHEN** 执行 `check --json`
+- **THEN** earlier preliminary category 精确获胜，stdout 为 generalized zero/pre-report，`PlanError` 尚无 common evidence
+- **THEN** manifest/patch selection 与 Git 均未开始
 
 #### Scenario: owners 保留为 structured plan API
 - **GIVEN** source、selected overlay 与 store JSON layer 已完成 Git resolver startup 和 frozen plan construction

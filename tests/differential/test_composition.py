@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -19,6 +20,42 @@ from cli_test_support import (
 
 
 AUDIT_BASELINE = "6fae358a6dcecb51dbc77ae775e2bf3fa665b850"
+
+
+class PathNormalizationContractTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory(prefix="composer-normalization-")
+        self.root = Path(self.temporary.name).resolve() / "project"
+        (self.root / "src").mkdir(parents=True)
+        (self.root / "stores" / "alpha-store").mkdir(parents=True)
+        self.report = {
+            "source_root": str(self.root / "src"),
+            "store_root": str(self.root / "stores" / "alpha-store"),
+        }
+
+    def tearDown(self) -> None:
+        self.temporary.cleanup()
+
+    def test_rejects_lexical_parent_alias_instead_of_resolving_it(self) -> None:
+        alias_ancestor = self.root / "alias-ancestor"
+        alias_ancestor.mkdir()
+        report = copy.deepcopy(self.report)
+        report["source_root"] = str(alias_ancestor / ".." / "src")
+
+        with self.assertRaisesRegex(AssertionError, "source_root raw path mismatch"):
+            normalize_project_paths(report, self.root)
+
+    def test_rejects_symlink_alias_instead_of_resolving_it(self) -> None:
+        alias = self.root / "source-alias"
+        try:
+            alias.symlink_to(self.root / "src", target_is_directory=True)
+        except (NotImplementedError, OSError) as error:
+            self.skipTest(f"directory symlink unavailable: {error}")
+        report = copy.deepcopy(self.report)
+        report["source_root"] = str(alias)
+
+        with self.assertRaisesRegex(AssertionError, "source_root raw path mismatch"):
+            normalize_project_paths(report, self.root)
 
 
 class CompositionDifferentialTests(unittest.TestCase):
@@ -147,12 +184,18 @@ class CompositionDifferentialTests(unittest.TestCase):
 
 def normalize_project_paths(report: dict, project_root: Path) -> dict:
     normalized = copy.deepcopy(report)
-    expected_source = (project_root / "src").resolve()
-    expected_store = (project_root / "stores" / "alpha-store").resolve()
-    if Path(normalized["source_root"]).resolve() != expected_source:
-        raise AssertionError(f"source_root escaped fixture: {normalized['source_root']}")
-    if Path(normalized["store_root"]).resolve() != expected_store:
-        raise AssertionError(f"store_root escaped fixture: {normalized['store_root']}")
+    expected_source = str(project_root / "src")
+    expected_store = str(project_root / "stores" / "alpha-store")
+    if normalized["source_root"] != expected_source:
+        raise AssertionError(
+            "source_root raw path mismatch: "
+            f"expected {expected_source!r}, got {normalized['source_root']!r}"
+        )
+    if normalized["store_root"] != expected_store:
+        raise AssertionError(
+            "store_root raw path mismatch: "
+            f"expected {expected_store!r}, got {normalized['store_root']!r}"
+        )
     normalized["source_root"] = "<PROJECT>/src"
     normalized["store_root"] = "<PROJECT>/stores/alpha-store"
     return normalized

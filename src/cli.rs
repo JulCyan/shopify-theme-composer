@@ -64,9 +64,6 @@ where
     E: Write,
 {
     let arguments = arguments.into_iter().collect::<Vec<_>>();
-    if let Some(flag) = empty_required_flag(&arguments) {
-        return required_flag(stderr, flag);
-    }
 
     match Cli::try_parse_from(&arguments) {
         Ok(Cli {
@@ -85,28 +82,31 @@ where
             1
         }
         Err(error) => {
+            if let Some(flag) = missing_required_flag_value(&arguments) {
+                return required_flag(stderr, flag);
+            }
             let _ = write!(stderr, "{error}");
             1
         }
     }
 }
 
-fn empty_required_flag(arguments: &[OsString]) -> Option<&'static str> {
+fn missing_required_flag_value(arguments: &[OsString]) -> Option<&'static str> {
     let command = arguments.get(1)?.to_str()?;
     match command {
-        "check" if has_empty_flag_value(arguments, "--store") => Some("--store"),
-        "build" if has_empty_flag_value(arguments, "--store") => Some("--store"),
-        "build" if has_empty_flag_value(arguments, "--out") => Some("--out"),
+        "check" if has_missing_flag_value(arguments, "--store") => Some("--store"),
+        "build" if has_missing_flag_value(arguments, "--store") => Some("--store"),
+        "build" if has_missing_flag_value(arguments, "--out") => Some("--out"),
         _ => None,
     }
 }
 
-fn has_empty_flag_value(arguments: &[OsString], flag: &str) -> bool {
+fn has_missing_flag_value(arguments: &[OsString], flag: &str) -> bool {
     arguments.iter().enumerate().any(|(index, argument)| {
         (argument == flag
-            && arguments
-                .get(index + 1)
-                .is_some_and(|value| value.is_empty()))
+            && arguments.get(index + 1).is_none_or(|value| {
+                value.is_empty() || value.to_str().is_some_and(|value| value.starts_with('-'))
+            }))
             || argument
                 .to_str()
                 .is_some_and(|argument| argument.strip_prefix(flag) == Some("="))

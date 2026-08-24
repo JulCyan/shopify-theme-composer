@@ -21,11 +21,45 @@ class CompositionCliBlackBoxTests(unittest.TestCase):
         self.sandbox = CompositionSandbox()
 
     def tearDown(self) -> None:
-        self.sandbox.close()
+        try:
+            shopify_call_count = len(self.sandbox.shopify_calls())
+            self.assertEqual(
+                shopify_call_count,
+                0,
+                f"unexpected fake Shopify invocation count: {shopify_call_count}",
+            )
+        finally:
+            self.sandbox.close()
 
     def check_json(self):
         return self.sandbox.run(
             "check", "--root", str(self.sandbox.root), "--store", "alpha-store", "--json"
+        )
+
+    def assert_zero_pre_report(self, stdout: str) -> None:
+        self.assertEqual(
+            json.loads(stdout),
+            {
+                "store": "",
+                "overlay_jsons": 0,
+                "source_root": "",
+                "store_root": "",
+                "registry_stores": 0,
+                "store_status": "",
+                "theme_identity": {
+                    "name": "",
+                    "author": "",
+                    "version": "",
+                    "sourcePath": "",
+                    "sourceSha256": "",
+                },
+                "allowed_root_dirs": None,
+                "overlay_governance": {
+                    "schema_version": 0,
+                    "status": "",
+                    "materialization_allowed": False,
+                },
+            },
         )
 
     def test_valid_check_json_has_literal_common_schema_and_no_side_effects(self) -> None:
@@ -90,31 +124,7 @@ class CompositionCliBlackBoxTests(unittest.TestCase):
 
         completed = self.check_json()
         self.assertEqual(completed.returncode, 1)
-        report = json.loads(completed.stdout)
-        self.assertEqual(
-            report,
-            {
-                "store": "",
-                "overlay_jsons": 0,
-                "source_root": "",
-                "store_root": "",
-                "registry_stores": 0,
-                "store_status": "",
-                "theme_identity": {
-                    "name": "",
-                    "author": "",
-                    "version": "",
-                    "sourcePath": "",
-                    "sourceSha256": "",
-                },
-                "allowed_root_dirs": None,
-                "overlay_governance": {
-                    "schema_version": 0,
-                    "status": "",
-                    "materialization_allowed": False,
-                },
-            },
-        )
+        self.assert_zero_pre_report(completed.stdout)
         self.assertIn("store-registry-invalid", completed.stderr)
         self.assertEqual(self.sandbox.git_calls(), [])
         combined = self.sandbox.run(
@@ -127,6 +137,55 @@ class CompositionCliBlackBoxTests(unittest.TestCase):
             combined=True,
         )
         self.assertIn("}\nerror: store-registry-invalid", combined.stdout)
+
+    def test_preliminary_double_faults_win_over_manifest_and_patch(self) -> None:
+        cases = [
+            ("theme", "manifest", "theme-identity-invalid"),
+            ("theme", "patch", "theme-identity-invalid"),
+            ("store-json", "manifest", "store-json-invalid"),
+            ("store-json", "patch", "store-json-invalid"),
+        ]
+
+        for preliminary, control, expected_category in cases:
+            with self.subTest(preliminary=preliminary, control=control):
+                sandbox = CompositionSandbox()
+                try:
+                    if preliminary == "theme":
+                        (sandbox.root / "src" / "config" / "settings_schema.json").write_text(
+                            "[]", encoding="utf-8"
+                        )
+                    else:
+                        (
+                            sandbox.root
+                            / "stores"
+                            / "alpha-store"
+                            / "templates"
+                            / "product.json"
+                        ).write_text("invalid", encoding="utf-8")
+                    control_path = "manifest.json" if control == "manifest" else "patches.json"
+                    (sandbox.root / "overlays" / control_path).write_text("{}", encoding="utf-8")
+
+                    completed = sandbox.run(
+                        "check",
+                        "--root",
+                        str(sandbox.root),
+                        "--store",
+                        "alpha-store",
+                        "--json",
+                    )
+
+                    self.assertEqual(completed.returncode, 1)
+                    self.assert_zero_pre_report(completed.stdout)
+                    self.assertTrue(
+                        completed.stderr.startswith(f"error: {expected_category}:"),
+                        completed.stderr,
+                    )
+                    self.assertNotIn("overlay-manifest-invalid", completed.stderr)
+                    self.assertNotIn("patch-registry-invalid", completed.stderr)
+                    self.assertEqual(sandbox.git_calls(), [])
+                    self.assertEqual(sandbox.shopify_calls(), [])
+                finally:
+                    sandbox.close()
 
     def test_invalid_manifest_emits_common_partial_before_git(self) -> None:
         (self.sandbox.root / "overlays" / "manifest.json").write_text("{", encoding="utf-8")
@@ -286,26 +345,59 @@ class CompositionCliBlackBoxTests(unittest.TestCase):
         self.assertEqual(self.sandbox.shopify_calls(), [])
 
     def test_missing_required_flags_have_product_categories_and_no_json(self) -> None:
-        missing_store = self.sandbox.run("check", "--json")
-        self.assertEqual(missing_store.returncode, 1)
-        self.assertEqual(missing_store.stdout, "")
-        self.assertIn("--store is required", missing_store.stderr)
+        cases = [
+            ("missing check store", ("check", "--json"), "--store"),
+            ("bare check store", ("check", "--store"), "--store"),
+            ("check store before option", ("check", "--store", "--json"), "--store"),
+            ("equals-empty check store", ("check", "--store=", "--json"), "--store"),
+            ("explicit-empty check store", ("check", "--store", "", "--json"), "--store"),
+            (
+                "bare build store",
+                ("build", "--out", "dist/alpha-store", "--store"),
+                "--store",
+            ),
+            (
+                "build store before option",
+                ("build", "--store", "--out", "dist/alpha-store"),
+                "--store",
+            ),
+            (
+                "equals-empty build store",
+                ("build", "--store=", "--out", "dist/alpha-store"),
+                "--store",
+            ),
+            (
+                "explicit-empty build store",
+                ("build", "--store", "", "--out", "dist/alpha-store"),
+                "--store",
+            ),
+            ("missing build out", ("build", "--store", "alpha-store"), "--out"),
+            ("bare build out", ("build", "--store", "alpha-store", "--out"), "--out"),
+            (
+                "build out before option",
+                ("build", "--store", "alpha-store", "--out", "--root", "."),
+                "--out",
+            ),
+            (
+                "equals-empty build out",
+                ("build", "--store", "alpha-store", "--out="),
+                "--out",
+            ),
+            (
+                "explicit-empty build out",
+                ("build", "--store", "alpha-store", "--out", ""),
+                "--out",
+            ),
+        ]
 
-        missing_out = self.sandbox.run("build", "--store", "alpha-store")
-        self.assertEqual(missing_out.returncode, 1)
-        self.assertEqual(missing_out.stdout, "")
-        self.assertIn("--out is required", missing_out.stderr)
-
-        empty_store = self.sandbox.run("check", "--store", "", "--json")
-        self.assertEqual(empty_store.returncode, 1)
-        self.assertEqual(empty_store.stdout, "")
-        self.assertIn("--store is required", empty_store.stderr)
-
-        empty_out = self.sandbox.run("build", "--store", "alpha-store", "--out", "")
-        self.assertEqual(empty_out.returncode, 1)
-        self.assertEqual(empty_out.stdout, "")
-        self.assertIn("--out is required", empty_out.stderr)
+        for label, arguments, flag in cases:
+            with self.subTest(label=label):
+                completed = self.sandbox.run(*arguments)
+                self.assertEqual(completed.returncode, 1)
+                self.assertEqual(completed.stdout, "")
+                self.assertEqual(completed.stderr, f"error: {flag} is required\n")
         self.assertEqual(self.sandbox.git_calls(), [])
+        self.assertEqual(self.sandbox.shopify_calls(), [])
 
 
 if __name__ == "__main__":

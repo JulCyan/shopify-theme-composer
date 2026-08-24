@@ -55,16 +55,17 @@ class CompositionSandbox:
 
     def __init__(self, *, with_git: bool = True) -> None:
         self._temporary = tempfile.TemporaryDirectory(prefix="composer-cli-")
-        self.root = Path(self._temporary.name) / "project"
+        temporary_root = Path(self._temporary.name).resolve()
+        self.root = temporary_root / "project"
         shutil.copytree(FIXTURE_ROOT, self.root)
-        self.bin = Path(self._temporary.name) / "bin"
+        self.bin = temporary_root / "bin"
         self.bin.mkdir()
-        self.git_dir = Path(self._temporary.name) / "git-dir"
-        self.common_dir = Path(self._temporary.name) / "git-common-dir"
+        self.git_dir = temporary_root / "git-dir"
+        self.common_dir = temporary_root / "git-common-dir"
         self.git_dir.mkdir()
         self.common_dir.mkdir()
-        self.git_log = Path(self._temporary.name) / "git-calls.jsonl"
-        self.shopify_log = Path(self._temporary.name) / "shopify-calls.jsonl"
+        self.git_log = temporary_root / "git-calls.jsonl"
+        self.shopify_log = temporary_root / "shopify-calls.jsonl"
         if with_git:
             self._write_fake_git()
         self._write_fake_shopify()
@@ -72,9 +73,9 @@ class CompositionSandbox:
         self.environment = {
             "PATH": str(self.bin),
             "COMPOSER_FAKE_GIT_LOG": str(self.git_log),
-            "COMPOSER_FAKE_GIT_ROOT": str(self.root.resolve()),
-            "COMPOSER_FAKE_GIT_DIR": str(self.git_dir.resolve()),
-            "COMPOSER_FAKE_GIT_COMMON_DIR": str(self.common_dir.resolve()),
+            "COMPOSER_FAKE_GIT_ROOT": str(self.root),
+            "COMPOSER_FAKE_GIT_DIR": str(self.git_dir),
+            "COMPOSER_FAKE_GIT_COMMON_DIR": str(self.common_dir),
             "COMPOSER_FAKE_SHOPIFY_LOG": str(self.shopify_log),
             "GIT_POISON": "must-be-removed",
             "gIt_MIXED": "must-also-be-removed",
@@ -168,8 +169,8 @@ raise SystemExit(97)
         self.shopify_log.unlink(missing_ok=True)
 
     def expected_git_argv(self) -> list[list[str]]:
-        canonical_root = str(self.root.resolve())
-        canonical_common = str(self.common_dir.resolve())
+        canonical_root = str(self.root)
+        canonical_common = str(self.common_dir)
         return [
             ["--no-replace-objects", "-C", canonical_root, "rev-parse", "--show-toplevel"],
             ["--no-replace-objects", "-C", canonical_root, "rev-parse", "--absolute-git-dir"],
