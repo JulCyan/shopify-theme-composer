@@ -3,7 +3,7 @@
 use crate::project::RolloutStatus;
 use serde::Serialize;
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThemeIdentity {
     pub name: String,
@@ -43,7 +43,7 @@ pub struct EvaluationEvidence {
     pub materialized_root_sha256: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct OverlayGovernance {
     pub schema_version: u8,
     pub status: String,
@@ -69,7 +69,29 @@ pub struct CheckEvidence {
     pub overlay_governance: OverlayGovernance,
 }
 
-pub fn to_pretty_json(evidence: &CheckEvidence) -> Result<String, serde_json::Error> {
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct PreReportEvidence {
+    pub store: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shopify_store: Option<String>,
+    pub overlay_jsons: usize,
+    pub source_root: String,
+    pub store_root: String,
+    pub registry_stores: usize,
+    pub store_status: String,
+    pub theme_identity: ThemeIdentity,
+    pub allowed_root_dirs: Option<Vec<String>>,
+    pub overlay_governance: OverlayGovernance,
+}
+
+pub fn pre_report_evidence() -> PreReportEvidence {
+    PreReportEvidence::default()
+}
+
+pub fn to_pretty_json<T>(evidence: &T) -> Result<String, serde_json::Error>
+where
+    T: Serialize + ?Sized,
+{
     let mut json = serde_json::to_string_pretty(evidence)?;
     json.push('\n');
     Ok(json)
@@ -115,6 +137,37 @@ mod tests {
             .collect(),
             overlay_governance: governance,
         }
+    }
+
+    #[test]
+    fn serializes_literal_generalized_zero_pre_report() {
+        let json = to_pretty_json(&pre_report_evidence()).expect("serialize zero pre-report");
+
+        assert_eq!(
+            json,
+            r#"{
+  "store": "",
+  "overlay_jsons": 0,
+  "source_root": "",
+  "store_root": "",
+  "registry_stores": 0,
+  "store_status": "",
+  "theme_identity": {
+    "name": "",
+    "author": "",
+    "version": "",
+    "sourcePath": "",
+    "sourceSha256": ""
+  },
+  "allowed_root_dirs": null,
+  "overlay_governance": {
+    "schema_version": 0,
+    "status": "",
+    "materialization_allowed": false
+  }
+}
+"#
+        );
     }
 
     #[test]

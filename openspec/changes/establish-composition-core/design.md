@@ -66,6 +66,7 @@ Graphify 的 EXTRACTED/INFERRED 关系只用于找到上述入口；规范条目
 
 - Rust 1.98.0 stable，edition 2024；`rust-toolchain.toml` 固定 toolchain 与 `rustfmt`/Clippy。
 - `clap` 4.x 负责结构化 argv；不拼接 shell。CLI adapter 显式保留顶层 help=0、命令 help=1 的冻结退出语义。
+- CLI 只暴露已实现语义：`check` 使用 `--root`/`--store`/`--json`，`build` 使用 `--root`/`--store`/`--out`。参考侧 `--overlay-review-intent` 依赖尚未实现的 non-empty patch/review flow，必须保留到对应行为审计，不接受为无效兼容 flag。
 - `serde`/`serde_json` 负责 exact wire schema；`serde_yaml_ng` 0.10 是保守维护的 serde-yaml continuation。解析前先走 YAML event/value duplicate/credential scan，derive 使用 `deny_unknown_fields`。
 - `sha2` 只实现已冻结 SHA-256；当前最小错误模型使用显式 typed standard-error structs，除非后续实际采用，不声称已选择 `thiserror`。
 - `which` 8.x 负责 Git executable lookup，避免手写 PATH parser。
@@ -101,6 +102,8 @@ materializer 只消费 plan 的 frozen files。这样能够测试“plan 后修�
 ### 5. Stable hash 与 JSON 是公开机器合同
 
 根 hash 精确使用 `theme-tree-sha256-v2`，文件 mode 归一为 `100644`/`100755`。所有数组先按 path/patch/finding key 排序，JSON 使用确定字段名、两空格缩进和结尾换行。`check --json` 保留 common project/evaluation fields、preflight `deliverable=false`，并在 Git failure 时输出 partial blocked JSON；它不序列化 materialized owners。排序后的 owner 仍是 `CompositionPlan` structured API，由后续 materialization/dev/backfill tests 消费。绝对临时路径只在 wire contract 允许的位置出现；differential tests 对机器相关 path 做字段级 normalization，不进行脆弱的全字节比较。
+
+失败 evidence 分为三层：required flag validation 不产生 JSON；registry/theme/top-level root/preliminary store JSON 等 common fields 尚不可用的失败序列化 typed generalized zero/pre-report；manifest/patch control failure 从已经取得的 registry/theme/preliminary fields 生成 common blocked partial，并在 Git 启动前结束。Git failure 与 governance failure 继续分别使用 common blocked partial 和带 evaluation/findings 的 blocked report。所有 JSON failure path 必须先写完并 flush stdout，再写 categorized stderr，任何 write/flush failure 均 exit 1。
 
 参考侧 `repository_hygiene` 绑定于排除在本项目之外的特定历史标准与 Skill bridge 行为，不复制、不泛化；Rust wire schema 省略该字段，differential normalization 从 reference side 移除它。
 

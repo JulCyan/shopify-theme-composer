@@ -60,19 +60,12 @@ fn build_help_reports_flag_category_to_stderr_and_exits_one() {
 }
 
 #[test]
-fn unimplemented_composition_commands_do_not_succeed() {
-    for command in ["check", "build"] {
-        let output = run(&[command]);
-        let stderr = String::from_utf8_lossy(&output.stderr);
+fn composition_commands_require_their_product_flags() {
+    let check = run(&["check"]);
+    assert_eq!(check.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&check.stderr).contains("--store is required"));
 
-        assert_eq!(
-            output.status.code(),
-            Some(1),
-            "{command} must fail explicitly"
-        );
-        assert!(
-            stderr.contains(&format!("{command} is not implemented")),
-            "{command} must report its stable unimplemented category"
-        );
-    }
+    let build = run(&["build", "--store", "alpha-store"]);
+    assert_eq!(build.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&build.stderr).contains("--out is required"));
 }

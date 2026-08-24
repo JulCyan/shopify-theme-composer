@@ -66,6 +66,17 @@ pub enum RolloutStatus {
     Retired,
 }
 
+impl RolloutStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::BaselineImported => "baseline-imported",
+            Self::Planned => "planned",
+            Self::Blocked => "blocked",
+            Self::Retired => "retired",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StoreConfig {

@@ -150,7 +150,7 @@ pub fn inspect_composition(root: &Path, store: &str) -> Result<CompositionPlan, 
     inspect_composition_with(root, store, crate::external::git::resolve_repository)
 }
 
-fn inspect_composition_with<F>(
+pub(crate) fn inspect_composition_with<F>(
     root: &Path,
     store: &str,
     resolver: F,
@@ -171,9 +171,6 @@ where
     validate_preliminary_root(&source_root, "source-layer-invalid")?;
     validate_preliminary_root(&store_root, "store-layer-invalid")?;
     let preliminary_store_json = preliminary_store_json(&store_root)?;
-    let overlay_selection = select_overlay(&overlay_root, store, &[])
-        .map_err(|error| PlanError::new(error.category(), error.to_string()))?;
-
     let partial = |error_code: &str| {
         common_evidence(
             &project,
@@ -190,6 +187,10 @@ where
             },
         )
     };
+    let overlay_selection = select_overlay(&overlay_root, store, &[]).map_err(|error| {
+        let category = error.category();
+        PlanError::with_evidence(category, error.to_string(), partial(category))
+    })?;
     let repository = resolver(&canonical_root).map_err(|error| {
         PlanError::with_evidence(
             error.category(),
@@ -354,8 +355,10 @@ where
         );
     }
     let files = artifact.into_values().collect::<Vec<_>>();
-    let root_sha256 =
-        root_hash(&files).map_err(|error| PlanError::new(error.category(), error.to_string()))?;
+    let root_sha256 = root_hash(&files).map_err(|error| {
+        let category = error.category();
+        PlanError::with_evidence(category, error.to_string(), partial(category))
+    })?;
     let evidence = common_evidence(
         &project,
         &source_root,

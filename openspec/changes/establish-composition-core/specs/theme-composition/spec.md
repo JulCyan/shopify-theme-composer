@@ -7,6 +7,8 @@
 ### Requirement: CLI 暴露明确的 composition 入口
 系统 SHALL 通过唯一 `shopify-theme-composer` binary 暴露 `check` 与 `build` 命令；当前未实现的产品 slice 不得以成功 stub 出现在 CLI 中。
 
+`check` SHALL 只接受默认值为 `.` 的 `--root`、必填 `--store` 与可选 `--json`；`build` SHALL 只接受默认值为 `.` 的 `--root`、必填 `--store` 与必填 `--out`。非空 patch/review 行为尚未审计和实现，因此 `--overlay-review-intent` MUST remain deferred，不得作为无语义的兼容 flag 暴露。
+
 #### Scenario: 顶层帮助
 - **GIVEN** 用户未请求任何远程能力
 - **WHEN** 执行 `shopify-theme-composer --help`
@@ -103,7 +105,7 @@ Canonical path MUST 拒绝 empty/absolute path、backslash、NUL、LF、empty se
 - **THEN** 不把 entry 当作 additive、ready 或已审查
 
 ### Requirement: 外部进程边界只支持 captured Git resolver startup
-系统 SHALL 在本 slice 只通过 `external::process` 执行 captured short commands。`external::git` SHALL 使用 `std::process::Command` 和结构化 argv，绝不拼接 shell；Git executable lookup SHALL 使用维护中的 `which` 8.x，而不是手写 PATH parser。Interactive inherited-stdio、long-lived signal forwarding 与 PTY 模式 MUST deferred 到各自 behavior audit，当前不得创建 stub。
+系统 SHALL 在本 slice 只通过 `external::process` 执行 captured short commands。`external::git` SHALL 使用 `std::process::Command` 和结构化 argv，绝不拼接 shell；Git executable lookup SHALL 使用维护中的 `which` 8.x，而不是手写 PATH parser。Interactive inherited-stdio、long-lived signal forwarding 与 PTY 模式 MUST remain deferred 到各自 behavior audit，当前不得创建 stub。
 
 每次 Git 启动 SHALL 以大小写不敏感比较移除 inherited environment 中 key 以 `GIT_` 开头的所有 entry，再设置 `GIT_NO_REPLACE_OBJECTS=1`、`GIT_NO_LAZY_FETCH=1`、`GIT_TERMINAL_PROMPT=0`、`GIT_CONFIG_NOSYSTEM=1` 与 `GIT_CONFIG_GLOBAL=<platform null device>`。系统 SHALL 验证 project root 精确等于 repository/worktree root，冻结 canonical root、git-dir 与 common-dir identity，并且只接受 storage object format `sha1` 或 `sha256`。
 
@@ -160,6 +162,20 @@ Canonical path MUST 拒绝 empty/absolute path、backslash、NUL、LF、empty se
 - **THEN** JSON 包含 common registry、theme identity、allowed roots、selected/excluded、findings、evaluation 与 hash-algorithm fields
 - **THEN** JSON 不包含 materialized owner 或 `repository_hygiene`
 - **THEN** preflight evidence 标记 `deliverable=false` 且不声称已经 materialize
+
+#### Scenario: common evidence 尚不可构造的 early failure
+- **GIVEN** `--store` 已通过 flag validation，但 registry、theme identity、顶层 source/store validation 或 preliminary store JSON 在 common evidence 可构造前失败
+- **WHEN** 执行 `check --json`
+- **THEN** stdout 先输出 typed generalized zero/pre-report：空 store/source/store-root/status/theme identity、计数为 0、`allowed_root_dirs=null`，且 governance schema/status 为空并标记 `materialization_allowed=false`
+- **THEN** `shopify_store`、evaluation、error code、owners 与 `repository_hygiene` 均缺席，stdout flush 后 stderr 才输出 categorized error，进程退出状态为 1
+- **THEN** 不调用 Git 或 Shopify，不创建 `.runtime`、`dist` 或其它 artifact
+
+#### Scenario: manifest 或 patch registry control failure 保留 common partial
+- **GIVEN** registry、theme identity、顶层 source/store validation 与 preliminary store JSON 已成功，但 manifest 或 patch registry parse/selection 失败
+- **WHEN** 执行 `check --json`
+- **THEN** stdout 先输出已知 common project/theme fields 与 blocked governance，并使用该 control failure 的 exact category 作为 `error_code`
+- **THEN** stdout flush 后 stderr 才输出 categorized error，进程退出状态为 1
+- **THEN** Git resolver、frozen source/store plan construction 与 materialization 均未开始
 
 #### Scenario: owners 保留为 structured plan API
 - **GIVEN** source、selected overlay 与 store JSON layer 已完成 Git resolver startup 和 frozen plan construction

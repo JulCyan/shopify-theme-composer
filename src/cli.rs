@@ -1,6 +1,12 @@
-use std::{ffi::OsString, io};
+use std::ffi::OsString;
+use std::io::{self, Write};
+use std::path::PathBuf;
 
-use clap::{CommandFactory, Parser, Subcommand, error::ErrorKind};
+use clap::{Args, CommandFactory, Parser, Subcommand, error::ErrorKind};
+
+use crate::composition::materialize::{MaterializationError, MaterializationOutcome, materialize};
+use crate::composition::plan::inspect_composition;
+use crate::evidence::{pre_report_evidence, to_pretty_json};
 
 #[derive(Parser)]
 #[command(name = "shopify-theme-composer")]
@@ -13,67 +19,313 @@ struct Cli {
 #[derive(Subcommand)]
 enum CompositionCommand {
     /// 验证本地 composition 输入。
-    Check,
+    Check(CheckArguments),
     /// 构建本地 composition artifact。
-    Build,
+    Build(BuildArguments),
+}
+
+#[derive(Args)]
+struct CheckArguments {
+    /// 项目根目录。
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+    /// Store id。
+    #[arg(long)]
+    store: Option<String>,
+    /// 输出机器可读 JSON。
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct BuildArguments {
+    /// 项目根目录。
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+    /// Store id。
+    #[arg(long)]
+    store: Option<String>,
+    /// 输出 theme root。
+    #[arg(long)]
+    out: Option<PathBuf>,
 }
 
 /// Runs the process-facing CLI and returns its required exit status.
 pub fn run() -> i32 {
-    run_from(std::env::args_os())
+    let stdout = io::stdout();
+    let stderr = io::stderr();
+    run_from_with_io(std::env::args_os(), &mut stdout.lock(), &mut stderr.lock())
 }
 
-fn run_from<I>(arguments: I) -> i32
+fn run_from_with_io<I, O, E>(arguments: I, stdout: &mut O, stderr: &mut E) -> i32
 where
     I: IntoIterator<Item = OsString>,
+    O: Write,
+    E: Write,
 {
     let arguments = arguments.into_iter().collect::<Vec<_>>();
+    if let Some(flag) = empty_required_flag(&arguments) {
+        return required_flag(stderr, flag);
+    }
 
     match Cli::try_parse_from(&arguments) {
         Ok(Cli {
             command: Some(command),
-        }) => unimplemented_command(command),
-        Ok(Cli { command: None }) => missing_command(),
-        Err(error) if error.kind() == ErrorKind::DisplayHelp => help_requested(&arguments),
+        }) => execute(command, stdout, stderr),
+        Ok(Cli { command: None }) => missing_command(stdout, stderr),
+        Err(error) if error.kind() == ErrorKind::DisplayHelp => {
+            help_requested(&arguments, stdout, stderr)
+        }
         Err(error) if error.kind() == ErrorKind::InvalidSubcommand => {
-            eprintln!("error: unknown command");
-            eprintln!("{error}");
+            if writeln!(stderr, "error: unknown command").is_err()
+                || write!(stderr, "{error}").is_err()
+            {
+                return 1;
+            }
             1
         }
         Err(error) => {
-            eprint!("{error}");
+            let _ = write!(stderr, "{error}");
             1
         }
     }
 }
 
-fn unimplemented_command(command: CompositionCommand) -> i32 {
-    let command_name = match command {
-        CompositionCommand::Check => "check",
-        CompositionCommand::Build => "build",
+fn empty_required_flag(arguments: &[OsString]) -> Option<&'static str> {
+    let command = arguments.get(1)?.to_str()?;
+    match command {
+        "check" if has_empty_flag_value(arguments, "--store") => Some("--store"),
+        "build" if has_empty_flag_value(arguments, "--store") => Some("--store"),
+        "build" if has_empty_flag_value(arguments, "--out") => Some("--out"),
+        _ => None,
+    }
+}
+
+fn has_empty_flag_value(arguments: &[OsString], flag: &str) -> bool {
+    arguments.iter().enumerate().any(|(index, argument)| {
+        (argument == flag
+            && arguments
+                .get(index + 1)
+                .is_some_and(|value| value.is_empty()))
+            || argument
+                .to_str()
+                .is_some_and(|argument| argument.strip_prefix(flag) == Some("="))
+    })
+}
+
+fn execute<O, E>(command: CompositionCommand, stdout: &mut O, stderr: &mut E) -> i32
+where
+    O: Write,
+    E: Write,
+{
+    match command {
+        CompositionCommand::Check(arguments) => run_check(arguments, stdout, stderr),
+        CompositionCommand::Build(arguments) => run_build(arguments, stdout, stderr),
+    }
+}
+
+fn run_check<O, E>(arguments: CheckArguments, stdout: &mut O, stderr: &mut E) -> i32
+where
+    O: Write,
+    E: Write,
+{
+    let Some(store) = arguments.store.filter(|store| !store.is_empty()) else {
+        return required_flag(stderr, "--store");
     };
-    eprintln!("error: {command_name} is not implemented");
+
+    match inspect_composition(&arguments.root, &store) {
+        Ok(plan) => {
+            let result = if arguments.json {
+                to_pretty_json(plan.evidence())
+                    .map_err(|error| format!("serialize check evidence: {error}"))
+                    .and_then(|json| {
+                        stdout
+                            .write_all(json.as_bytes())
+                            .map_err(|error| format!("write check evidence: {error}"))
+                    })
+            } else {
+                write_check_summary(stdout, plan.evidence())
+                    .map_err(|error| format!("write check summary: {error}"))
+            };
+            if let Err(context) = result.and_then(|()| {
+                stdout
+                    .flush()
+                    .map_err(|error| format!("flush check output: {error}"))
+            }) {
+                let _ = writeln!(stderr, "error: output-failed: {context}");
+                return 1;
+            }
+            0
+        }
+        Err(error) => {
+            if arguments.json {
+                let json = match error.evidence() {
+                    Some(evidence) => to_pretty_json(evidence),
+                    None => to_pretty_json(&pre_report_evidence()),
+                };
+                let written = json
+                    .map_err(|reason| format!("serialize failure evidence: {reason}"))
+                    .and_then(|json| {
+                        stdout
+                            .write_all(json.as_bytes())
+                            .map_err(|reason| format!("write failure evidence: {reason}"))
+                    })
+                    .and_then(|()| {
+                        stdout
+                            .flush()
+                            .map_err(|reason| format!("flush failure evidence: {reason}"))
+                    });
+                if let Err(context) = written {
+                    let _ = writeln!(stderr, "error: output-failed: {context}");
+                    return 1;
+                }
+            }
+            let _ = writeln!(stderr, "error: {error}");
+            error.exit_code()
+        }
+    }
+}
+
+fn write_check_summary(
+    output: &mut impl Write,
+    evidence: &crate::evidence::CheckEvidence,
+) -> io::Result<()> {
+    writeln!(
+        output,
+        "checked {}: src={} store={} overlay_json={} registry_stores={} status={} governance={} theme_name={:?} theme_author={:?} theme_version={:?} theme_source={} theme_source_sha256={}",
+        evidence.store,
+        evidence.source_root,
+        evidence.store_root,
+        evidence.overlay_jsons,
+        evidence.registry_stores,
+        evidence.store_status.as_str(),
+        evidence.overlay_governance.status,
+        evidence.theme_identity.name,
+        evidence.theme_identity.author,
+        evidence.theme_identity.version,
+        evidence.theme_identity.source_path,
+        evidence.theme_identity.source_sha256,
+    )
+}
+
+fn run_build<O, E>(arguments: BuildArguments, stdout: &mut O, stderr: &mut E) -> i32
+where
+    O: Write,
+    E: Write,
+{
+    let Some(store) = arguments.store.filter(|store| !store.is_empty()) else {
+        return required_flag(stderr, "--store");
+    };
+    let Some(output) = arguments.out.filter(|path| !path.as_os_str().is_empty()) else {
+        return required_flag(stderr, "--out");
+    };
+    let plan = match inspect_composition(&arguments.root, &store) {
+        Ok(plan) => plan,
+        Err(error) => {
+            let _ = writeln!(stderr, "error: {error}");
+            return error.exit_code();
+        }
+    };
+    let preflight_status = plan.evidence().overlay_governance.status.clone();
+
+    report_materialization(
+        materialize(&plan, &output),
+        &preflight_status,
+        stdout,
+        stderr,
+    )
+}
+
+fn report_materialization<O, E>(
+    result: Result<MaterializationOutcome, MaterializationError>,
+    preflight_status: &str,
+    stdout: &mut O,
+    stderr: &mut E,
+) -> i32
+where
+    O: Write,
+    E: Write,
+{
+    match result {
+        Ok(outcome) => {
+            if write_build_success(stdout, &outcome, preflight_status, None).is_err()
+                || stdout.flush().is_err()
+            {
+                let _ = writeln!(stderr, "error: output-failed: write or flush build result");
+                return 1;
+            }
+            0
+        }
+        Err(error) => {
+            if let Some(outcome) = error.committed_outcome()
+                && (write_build_success(
+                    stdout,
+                    outcome,
+                    preflight_status,
+                    Some(&error.to_string()),
+                )
+                .is_err()
+                    || stdout.flush().is_err())
+            {
+                let _ = writeln!(
+                    stderr,
+                    "error: output-failed: write or flush committed result"
+                );
+                return 1;
+            }
+            let _ = writeln!(stderr, "error: {error}; guidance={:?}", error.guidance());
+            1
+        }
+    }
+}
+
+fn write_build_success(
+    output: &mut impl Write,
+    outcome: &MaterializationOutcome,
+    preflight_status: &str,
+    cleanup_warning: Option<&str>,
+) -> io::Result<()> {
+    write!(
+        output,
+        "built theme for {} at {} overlays=true status={} deliverable={} root_sha256={}",
+        outcome.store(),
+        outcome.requested_output().display(),
+        preflight_status,
+        outcome.deliverable(),
+        outcome.root_sha256(),
+    )?;
+    if let Some(warning) = cleanup_warning {
+        write!(output, " cleanup_warning={warning:?}")?;
+    }
+    writeln!(output)
+}
+
+fn required_flag(stderr: &mut impl Write, flag: &str) -> i32 {
+    let _ = writeln!(stderr, "error: {flag} is required");
     1
 }
 
-fn missing_command() -> i32 {
-    eprintln!("error: missing command");
+fn missing_command(stdout: &mut impl Write, stderr: &mut impl Write) -> i32 {
+    if writeln!(stderr, "error: missing command").is_err() {
+        return 1;
+    }
     let mut command = Cli::command();
-    if let Err(error) = command.write_long_help(&mut io::stdout()) {
-        eprintln!("error: failed to write usage: {error}");
+    if let Err(error) = command.write_long_help(&mut *stdout) {
+        let _ = writeln!(stderr, "error: failed to write usage: {error}");
+        return 1;
     }
-    println!();
+    let _ = writeln!(stdout);
     1
 }
 
-fn help_requested(arguments: &[OsString]) -> i32 {
+fn help_requested(arguments: &[OsString], stdout: &mut impl Write, stderr: &mut impl Write) -> i32 {
     match arguments.get(1).and_then(|argument| argument.to_str()) {
-        Some("check") | Some("build") => command_help_to_stderr(arguments),
-        _ => top_level_help_to_stdout(),
+        Some("check") | Some("build") => command_help_to_stderr(arguments, stderr),
+        _ => top_level_help_to_stdout(stdout, stderr),
     }
 }
 
-fn command_help_to_stderr(arguments: &[OsString]) -> i32 {
+fn command_help_to_stderr(arguments: &[OsString], stderr: &mut impl Write) -> i32 {
     let Some(command_name) = arguments.get(1).and_then(|argument| argument.to_str()) else {
         return 1;
     };
@@ -81,20 +333,213 @@ fn command_help_to_stderr(arguments: &[OsString]) -> i32 {
         return 1;
     };
 
-    eprintln!("error: flag: help requested");
-    if let Err(error) = command.write_long_help(&mut io::stderr()) {
-        eprintln!("error: failed to write help: {error}");
+    if writeln!(stderr, "error: flag: help requested").is_err() {
+        return 1;
     }
-    eprintln!();
+    if let Err(error) = command.write_long_help(&mut *stderr) {
+        let _ = writeln!(stderr, "error: failed to write help: {error}");
+        return 1;
+    }
+    let _ = writeln!(stderr);
     1
 }
 
-fn top_level_help_to_stdout() -> i32 {
+fn top_level_help_to_stdout(stdout: &mut impl Write, stderr: &mut impl Write) -> i32 {
     let mut command = Cli::command();
-    if let Err(error) = command.write_long_help(&mut io::stdout()) {
-        eprintln!("error: failed to write help: {error}");
+    if let Err(error) = command.write_long_help(&mut *stdout) {
+        let _ = writeln!(stderr, "error: failed to write help: {error}");
         return 1;
     }
-    println!();
+    let _ = writeln!(stdout);
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::composition::materialize::MaterializationError;
+    use crate::composition::plan::inspect_composition_with;
+    use crate::external::git::RepositoryIdentity;
+    use std::cell::RefCell;
+    use std::fs;
+    use std::rc::Rc;
+
+    #[derive(Clone)]
+    struct TraceWriter {
+        channel: &'static str,
+        bytes: Rc<RefCell<Vec<u8>>>,
+        events: Rc<RefCell<Vec<String>>>,
+        fail_write: bool,
+    }
+
+    impl TraceWriter {
+        fn new(channel: &'static str, events: Rc<RefCell<Vec<String>>>) -> Self {
+            Self {
+                channel,
+                bytes: Rc::new(RefCell::new(Vec::new())),
+                events,
+                fail_write: false,
+            }
+        }
+
+        fn failing(channel: &'static str, events: Rc<RefCell<Vec<String>>>) -> Self {
+            Self {
+                fail_write: true,
+                ..Self::new(channel, events)
+            }
+        }
+
+        fn text(&self) -> String {
+            String::from_utf8(self.bytes.borrow().clone()).expect("test output is UTF-8")
+        }
+    }
+
+    impl Write for TraceWriter {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            self.events
+                .borrow_mut()
+                .push(format!("{}:write", self.channel));
+            if self.fail_write {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "injected write"));
+            }
+            self.bytes.borrow_mut().extend_from_slice(buffer);
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.events
+                .borrow_mut()
+                .push(format!("{}:flush", self.channel));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn json_plan_error_flushes_stdout_before_writing_stderr() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mut stdout = TraceWriter::new("stdout", Rc::clone(&events));
+        let mut stderr = TraceWriter::new("stderr", Rc::clone(&events));
+        let arguments = [
+            "shopify-theme-composer",
+            "check",
+            "--root",
+            "/path-that-does-not-exist",
+            "--store",
+            "alpha-store",
+            "--json",
+        ]
+        .into_iter()
+        .map(OsString::from);
+
+        assert_eq!(run_from_with_io(arguments, &mut stdout, &mut stderr), 1);
+        let events = events.borrow();
+        let flush = events
+            .iter()
+            .position(|event| event == "stdout:flush")
+            .expect("stdout flush event");
+        let stderr_write = events
+            .iter()
+            .position(|event| event == "stderr:write")
+            .expect("stderr write event");
+        assert!(flush < stderr_write);
+        assert!(stdout.text().starts_with("{\n"));
+        assert!(stderr.text().contains("store-registry-invalid"));
+    }
+
+    #[test]
+    fn json_output_write_failure_is_closed_with_exit_one() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mut stdout = TraceWriter::failing("stdout", Rc::clone(&events));
+        let mut stderr = TraceWriter::new("stderr", events);
+        let arguments = [
+            "shopify-theme-composer",
+            "check",
+            "--root",
+            "/path-that-does-not-exist",
+            "--store",
+            "alpha-store",
+            "--json",
+        ]
+        .into_iter()
+        .map(OsString::from);
+
+        assert_eq!(run_from_with_io(arguments, &mut stdout, &mut stderr), 1);
+        assert!(stderr.text().contains("output-failed"));
+    }
+
+    #[cfg(all(
+        unix,
+        any(target_vendor = "apple", target_os = "linux", target_os = "android")
+    ))]
+    #[test]
+    fn published_cleanup_prints_committed_fact_flushes_then_reports_error() {
+        let fixture = tempfile::tempdir().expect("create CLI fixture");
+        let root = fixture.path().join("project");
+        copy_tree(
+            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/minimal-project"),
+            &root,
+        );
+        let git_dir = fixture.path().join("git-dir");
+        let common_dir = fixture.path().join("git-common-dir");
+        fs::create_dir(&git_dir).expect("create fake git dir");
+        fs::create_dir(&common_dir).expect("create fake common dir");
+        let plan = inspect_composition_with(&root, "alpha-store", |canonical_root| {
+            Ok(RepositoryIdentity {
+                project_root: canonical_root.to_path_buf(),
+                git_dir,
+                common_dir,
+                object_format: "sha1".to_owned(),
+            })
+        })
+        .expect("create plan");
+        let output = plan.repository().project_root.join("dist/alpha-store");
+        let outcome = materialize(&plan, output).expect("create committed outcome");
+        let error = MaterializationError::PublishedCleanup {
+            outcome: Box::new(outcome),
+            context: "backup: injected cleanup failure".to_owned(),
+            guidance: "inspect committed cleanup residue".to_owned(),
+            recovery_paths: Vec::new(),
+        };
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mut stdout = TraceWriter::new("stdout", Rc::clone(&events));
+        let mut stderr = TraceWriter::new("stderr", Rc::clone(&events));
+
+        assert_eq!(
+            report_materialization(Err(error), "ready", &mut stdout, &mut stderr),
+            1
+        );
+        let stdout_text = stdout.text();
+        assert!(stdout_text.contains("deliverable=true"));
+        assert!(stdout_text.contains("cleanup_warning=\"materialize cleanup after commit:"));
+        assert!(!stdout_text.contains("deliverable=false"));
+        assert!(stderr.text().contains("materialize cleanup after commit"));
+        let events = events.borrow();
+        let flush = events
+            .iter()
+            .position(|event| event == "stdout:flush")
+            .expect("stdout flush event");
+        let stderr_write = events
+            .iter()
+            .position(|event| event == "stderr:write")
+            .expect("stderr write event");
+        assert!(flush < stderr_write);
+    }
+
+    #[cfg(all(
+        unix,
+        any(target_vendor = "apple", target_os = "linux", target_os = "android")
+    ))]
+    fn copy_tree(source: &std::path::Path, destination: &std::path::Path) {
+        fs::create_dir_all(destination).expect("create fixture directory");
+        for entry in fs::read_dir(source).expect("read fixture directory") {
+            let entry = entry.expect("read fixture entry");
+            let source_path = entry.path();
+            let destination_path = destination.join(entry.file_name());
+            if entry.file_type().expect("fixture entry type").is_dir() {
+                copy_tree(&source_path, &destination_path);
+            } else {
+                fs::copy(source_path, destination_path).expect("copy fixture file");
+            }
+        }
+    }
 }
