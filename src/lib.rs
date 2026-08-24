@@ -1,0 +1,3 @@
+//! Shopify Theme Composer 的可测试产品 API。
+
+pub mod cli;
