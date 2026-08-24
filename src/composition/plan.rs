@@ -1548,6 +1548,29 @@ esac
             "15f80dbcb8e2209606fcefd42d9655274f40cc1abb081d088b934cf98dfff32f"
         );
         assert_eq!(owner.source_mode, 0o100644);
+        let collection = plan
+            .files()
+            .iter()
+            .find(|file| file.path == "templates/collection.json")
+            .expect("collection in artifact");
+        assert_eq!(collection.bytes, br#"{"layer":"store"}"#);
+        let collection_owner = plan
+            .owners()
+            .iter()
+            .find(|owner| owner.runtime_path == "templates/collection.json")
+            .expect("collection owner");
+        assert_eq!(collection_owner.layer, OwnerLayer::Stores);
+        assert_eq!(
+            collection_owner.source_path,
+            "stores/alpha-store/templates/collection.json"
+        );
+        assert_eq!(
+            collection_owner.source_sha256,
+            "15f80dbcb8e2209606fcefd42d9655274f40cc1abb081d088b934cf98dfff32f"
+        );
+        assert_eq!(collection_owner.source_mode, 0o100644);
+        assert!(collection_owner.runtime_sync_writable);
+        assert_eq!(collection_owner.blocked_reason, None);
         assert_eq!(plan.shopify_store(), "example.myshopify.com");
         let source_owner = plan
             .owners()
@@ -1616,6 +1639,69 @@ esac
         assert!(!json.contains("repository_hygiene"));
         assert!(json.contains("\"deliverable\": false"));
         assert!(json.contains("\"materializedRootSha256\": null"));
+    }
+
+    #[cfg(all(
+        unix,
+        any(target_vendor = "apple", target_os = "linux", target_os = "android")
+    ))]
+    #[test]
+    fn selected_mode_plan_and_artifact_exclude_unselected_payloads() {
+        let fixture = fixture();
+        write(
+            fixture.path(),
+            "overlays/assets/excluded.js",
+            b"excluded-sentinel",
+        );
+        write(
+            fixture.path(),
+            "overlays/manifest.json",
+            br#"{"version":2,"id":"neutral-overlay","includeMode":"selected","includes":["assets/additive.js"],"excludes":["assets/excluded.js"],"stores":[],"allStores":true}"#,
+        );
+
+        let plan = inspect_with(fixture.path(), "alpha-store", |root| Ok(identity(root)))
+            .expect("construct selected-mode plan");
+        let evaluation = plan
+            .evidence()
+            .overlay_governance
+            .evaluation
+            .as_ref()
+            .expect("ready plan evaluation");
+        assert_eq!(evaluation.selected_files, vec!["assets/additive.js"]);
+        assert_eq!(evaluation.excluded_files, vec!["assets/excluded.js"]);
+        assert!(evaluation.scope_excluded_files.is_empty());
+
+        let selected = plan
+            .files()
+            .iter()
+            .find(|file| file.path == "assets/additive.js")
+            .expect("selected payload in plan");
+        assert_eq!(selected.bytes, b"overlay");
+        assert!(
+            plan.owners()
+                .iter()
+                .any(|owner| owner.runtime_path == "assets/additive.js")
+        );
+        assert!(
+            plan.files()
+                .iter()
+                .all(|file| file.path != "assets/excluded.js" && file.bytes != b"excluded-sentinel")
+        );
+        assert!(
+            plan.owners()
+                .iter()
+                .all(|owner| owner.runtime_path != "assets/excluded.js")
+        );
+
+        let output = plan.repository().project_root.join("dist/alpha-store");
+        let outcome = crate::composition::materialize::materialize(&plan, &output)
+            .expect("materialize selected-mode plan");
+        assert!(outcome.deliverable());
+        assert_eq!(
+            fs::read(output.join("assets/additive.js")).expect("read selected artifact"),
+            b"overlay"
+        );
+        assert!(!output.join("assets/excluded.js").exists());
     }
 
     #[test]
