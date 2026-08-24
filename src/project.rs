@@ -57,7 +57,7 @@ pub struct WorktreeDev {
     pub theme_name_pattern: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RolloutStatus {
     BaselineImported,

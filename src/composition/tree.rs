@@ -596,6 +596,18 @@ impl Scanner<'_> {
             let segment = name
                 .to_str()
                 .ok_or_else(|| self.error(display_path(parent), "non-UTF-8 path segment"))?;
+            if self.kind == TreeKind::Overlay
+                && parent.is_empty()
+                && matches!(segment, "manifest.json" | "patches.json")
+            {
+                let metadata = directory
+                    .symlink_metadata(&name)
+                    .map_err(|error| self.io_error(segment, "inspect control", error))?;
+                if metadata.is_symlink() || !metadata.is_file() {
+                    return Err(self.error(segment, "control file must be regular"));
+                }
+                continue;
+            }
             validate_segment(segment)
                 .map_err(|reason| self.error(join_path(parent, segment), reason))?;
             let relative = join_path(parent, segment);
@@ -642,12 +654,6 @@ impl Scanner<'_> {
             } else if pre.is_file() {
                 if parent.is_empty() {
                     return Err(self.error(&relative, "top-level ordinary file is forbidden"));
-                }
-                if self.kind == TreeKind::Store && !is_store_data_path(&relative) {
-                    return Err(TreeError::new(
-                        "store_runtime_code",
-                        format!("{relative}: store layer may contain only governed JSON data"),
-                    ));
                 }
                 #[cfg(test)]
                 self.call_hook(HookPoint::BeforeFileOpen, &relative);
@@ -796,7 +802,7 @@ fn validate_segment(segment: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn is_store_data_path(path: &str) -> bool {
+pub(crate) fn is_store_data_path(path: &str) -> bool {
     if path == "config/settings_data.json" {
         return true;
     }
@@ -1100,7 +1106,7 @@ mod tests {
     }
 
     #[test]
-    fn store_accepts_only_exact_data_paths() {
+    fn store_scanner_freezes_allowed_roots_and_defers_governance_to_plan() {
         for path in [
             "config/settings_data.json",
             "sections/header.json",
@@ -1129,9 +1135,12 @@ mod tests {
         ] {
             let temp = tempfile::tempdir().expect("create fixture");
             write(temp.path(), path, b"x");
-            assert_category(
-                freeze_tree(temp.path(), TreeKind::Store),
-                "store_runtime_code",
+            assert_eq!(
+                freeze_tree(temp.path(), TreeKind::Store)
+                    .expect("store scanner defers path governance")
+                    .files[0]
+                    .path,
+                path
             );
         }
     }

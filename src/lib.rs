@@ -2,4 +2,6 @@
 
 pub mod cli;
 pub mod composition;
+pub mod evidence;
+pub mod external;
 pub mod project;
