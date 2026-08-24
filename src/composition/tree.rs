@@ -75,8 +75,13 @@ impl FrozenFile {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FrozenTree {
     pub files: Vec<FrozenFile>,
-    pub(crate) directories: Vec<String>,
     pub root_sha256: Option<String>,
+}
+
+#[cfg(unix)]
+pub(crate) struct OpenedTreeScan {
+    pub tree: FrozenTree,
+    pub directories: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -125,7 +130,10 @@ pub fn freeze_tree(root: &Path, kind: TreeKind) -> Result<FrozenTree, TreeError>
 }
 
 #[cfg(unix)]
-pub(crate) fn freeze_opened_tree(directory: &Dir, kind: TreeKind) -> Result<FrozenTree, TreeError> {
+pub(crate) fn freeze_opened_tree(
+    directory: &Dir,
+    kind: TreeKind,
+) -> Result<OpenedTreeScan, TreeError> {
     let before = directory.dir_metadata().map_err(|error| {
         TreeError::new(
             kind.error_category(),
@@ -574,7 +582,7 @@ impl Scanner<'_> {
             ensure_same_metadata(&pre, &final_path).map_err(|reason| {
                 self.error("root", format!("path changed during scan: {reason}"))
             })?;
-            Ok(result)
+            Ok(result.tree)
         }
     }
 
@@ -583,7 +591,7 @@ impl Scanner<'_> {
         &mut self,
         directory: &Dir,
         before: &Metadata,
-    ) -> Result<FrozenTree, TreeError> {
+    ) -> Result<OpenedTreeScan, TreeError> {
         let mut files = Vec::new();
         let mut directories = Vec::new();
         self.scan_directory(directory, "", &mut files, &mut directories)?;
@@ -605,10 +613,9 @@ impl Scanner<'_> {
         } else {
             Some(root_hash(&files)?)
         };
-        Ok(FrozenTree {
-            files,
+        Ok(OpenedTreeScan {
+            tree: FrozenTree { files, root_sha256 },
             directories,
-            root_sha256,
         })
     }
 

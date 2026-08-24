@@ -2,7 +2,7 @@
 
 use shopify_theme_composer::composition::materialize::{MaterializationStage, materialize};
 use shopify_theme_composer::composition::plan::{CompositionPlan, inspect_composition};
-use shopify_theme_composer::composition::tree::{TreeKind, freeze_tree};
+use shopify_theme_composer::composition::tree::{FrozenTree, TreeKind, freeze_tree};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::ffi::OsStringExt;
@@ -12,6 +12,17 @@ use std::process::Command;
 use std::sync::Mutex;
 
 static CURRENT_DIRECTORY: Mutex<()> = Mutex::new(());
+
+#[test]
+fn frozen_tree_keeps_its_original_public_literal_shape() {
+    let tree = FrozenTree {
+        files: Vec::new(),
+        root_sha256: None,
+    };
+
+    assert!(tree.files.is_empty());
+    assert_eq!(tree.root_sha256, None);
+}
 
 struct Fixture {
     _temp: tempfile::TempDir,
