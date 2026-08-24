@@ -1,6 +1,6 @@
 //! Overlay manifest 的严格选择边界。
 
-use super::tree::{inspect_overlay, OverlayInventory};
+use super::tree::{OverlayInventory, inspect_overlay};
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::fmt;
@@ -146,7 +146,10 @@ struct RawManifest {
 
 fn parse_manifest(bytes: &[u8]) -> Result<OverlayManifest, ManifestError> {
     let raw: RawManifest = serde_json::from_slice(bytes).map_err(|error| {
-        ManifestError::new("overlay-manifest-invalid", format!("manifest.json: {error}"))
+        ManifestError::new(
+            "overlay-manifest-invalid",
+            format!("manifest.json: {error}"),
+        )
     })?;
     if raw.version != 2 {
         return Err(ManifestError::new(
@@ -248,7 +251,8 @@ fn is_manifest_payload_path(path: &str) -> bool {
 fn is_manifest_segment(segment: &str) -> bool {
     let mut chars = segment.bytes();
     match chars.next() {
-        Some(first) if first.is_ascii_alphanumeric() || matches!(first, b'_' | b'@' | b'+' | b'-') => {}
+        Some(first)
+            if first.is_ascii_alphanumeric() || matches!(first, b'_' | b'@' | b'+' | b'-') => {}
         _ => return false,
     }
     chars.all(|byte| {
@@ -319,13 +323,23 @@ mod tests {
         fs::write(destination, bytes).expect("write fixture");
     }
 
-    fn manifest(include_mode: &str, includes: &str, excludes: &str, stores: &str, all: bool) -> String {
+    fn manifest(
+        include_mode: &str,
+        includes: &str,
+        excludes: &str,
+        stores: &str,
+        all: bool,
+    ) -> String {
         format!(
             r#"{{"version":2,"id":"neutral-overlay","includeMode":"{include_mode}","includes":{includes},"excludes":{excludes},"stores":{stores},"allStores":{all}}}"#
         )
     }
 
-    fn overlay(manifest_json: &str, patches_json: &str, payloads: &[(&str, &[u8])]) -> tempfile::TempDir {
+    fn overlay(
+        manifest_json: &str,
+        patches_json: &str,
+        payloads: &[(&str, &[u8])],
+    ) -> tempfile::TempDir {
         let temp = tempfile::tempdir().expect("create overlay fixture");
         write(temp.path(), "manifest.json", manifest_json.as_bytes());
         write(temp.path(), "patches.json", patches_json.as_bytes());
@@ -340,7 +354,10 @@ mod tests {
         target_store: &str,
         source_paths: &[&str],
     ) -> Result<OverlaySelection, ManifestError> {
-        let source_paths = source_paths.iter().map(|path| (*path).to_owned()).collect::<Vec<_>>();
+        let source_paths = source_paths
+            .iter()
+            .map(|path| (*path).to_owned())
+            .collect::<Vec<_>>();
         select_overlay(overlay_root, target_store, &source_paths)
     }
 
@@ -393,10 +410,7 @@ mod tests {
         let actual = selection(overlay.path(), "alpha-store", &["sections/a.liquid"])
             .expect("select overlay");
 
-        assert_eq!(
-            actual.selected,
-            vec!["assets/c.js"]
-        );
+        assert_eq!(actual.selected, vec!["assets/c.js"]);
         assert_eq!(actual.excluded, vec!["assets/b.js", "sections/a.liquid"]);
         assert_eq!(actual.source_intersection, Vec::<String>::new());
     }
@@ -404,7 +418,13 @@ mod tests {
     #[test]
     fn out_of_scope_excludes_every_payload_after_validating_referenced_payloads() {
         let overlay = overlay(
-            &manifest("all", "[]", r#"["assets/skip.js"]"#, r#"["beta-store"]"#, false),
+            &manifest(
+                "all",
+                "[]",
+                r#"["assets/skip.js"]"#,
+                r#"["beta-store"]"#,
+                false,
+            ),
             r#"{"version":2,"patches":[]}"#,
             &[("assets/keep.js", b"keep"), ("assets/skip.js", b"skip")],
         );
@@ -413,7 +433,10 @@ mod tests {
 
         assert!(actual.selected.is_empty());
         assert!(actual.excluded.is_empty());
-        assert_eq!(actual.scope_excluded, vec!["assets/keep.js", "assets/skip.js"]);
+        assert_eq!(
+            actual.scope_excluded,
+            vec!["assets/keep.js", "assets/skip.js"]
+        );
         assert_eq!(actual.inventory.len(), 2);
     }
 
@@ -421,7 +444,7 @@ mod tests {
     fn manifest_rejects_non_exact_schema_and_invalid_selection_contracts() {
         for (name, manifest_json, payloads) in [
             ("missing", r#"{"version":2}"#.to_owned(), vec![("assets/a.js", b"a".as_slice())]),
-            ("unknown", format!("{}", manifest("all", "[]", "[]", "[]", true).replace('}', ",\"extra\":true}")), vec![("assets/a.js", b"a".as_slice())]),
+            ("unknown", manifest("all", "[]", "[]", "[]", true).replace('}', ",\"extra\":true}"), vec![("assets/a.js", b"a".as_slice())]),
             ("duplicate", r#"{"version":2,"version":2,"id":"neutral-overlay","includeMode":"all","includes":[],"excludes":[],"stores":[],"allStores":true}"#.to_owned(), vec![("assets/a.js", b"a".as_slice())]),
             ("trailing", format!("{} true", manifest("all", "[]", "[]", "[]", true)), vec![("assets/a.js", b"a".as_slice())]),
             ("version", manifest("all", "[]", "[]", "[]", true).replace("\"version\":2", "\"version\":1"), vec![("assets/a.js", b"a".as_slice())]),
@@ -444,12 +467,12 @@ mod tests {
     #[test]
     fn patch_registry_is_exact_and_nonempty_entries_stay_an_unsupported_marker() {
         let valid_manifest = manifest("all", "[]", "[]", "[]", true);
-        let overlay = overlay(
+        let fixture = overlay(
             &valid_manifest,
             r#"{"version":2,"patches":[{"unfrozen":"entry"},null,9]}"#,
             &[("assets/a.js", b"a")],
         );
-        let actual = selection(overlay.path(), "alpha-store", &[]).expect("nonempty marker");
+        let actual = selection(fixture.path(), "alpha-store", &[]).expect("nonempty marker");
         assert_eq!(actual.patch_registry, PatchRegistry::UnsupportedV2);
 
         for registry in [
@@ -460,8 +483,8 @@ mod tests {
             r#"{"version":2,"patches":[]} false"#,
         ] {
             let overlay = overlay(&valid_manifest, registry, &[("assets/a.js", b"a")]);
-            let error = selection(overlay.path(), "alpha-store", &[])
-                .expect_err("invalid registry");
+            let error =
+                selection(overlay.path(), "alpha-store", &[]).expect_err("invalid registry");
             assert_eq!(error.category(), "patch-registry-invalid", "{error}");
         }
     }
@@ -469,7 +492,11 @@ mod tests {
     #[test]
     fn controls_must_be_regular_files_and_never_become_payloads() {
         let root = tempfile::tempdir().expect("create overlay fixture");
-        write(root.path(), "manifest.json", manifest("all", "[]", "[]", "[]", true).as_bytes());
+        write(
+            root.path(),
+            "manifest.json",
+            manifest("all", "[]", "[]", "[]", true).as_bytes(),
+        );
         fs::create_dir(root.path().join("patches.json")).expect("create invalid control directory");
         let error = selection(root.path(), "alpha-store", &[]).expect_err("control directory");
         assert_eq!(error.category(), "overlay-layer-invalid", "{error}");
@@ -482,10 +509,21 @@ mod tests {
 
         let root = tempfile::tempdir().expect("create overlay fixture");
         let target = tempfile::tempdir().expect("create control target");
-        write(target.path(), "patches.json", br#"{"version":2,"patches":[]}"#);
-        write(root.path(), "manifest.json", manifest("all", "[]", "[]", "[]", true).as_bytes());
-        symlink(target.path().join("patches.json"), root.path().join("patches.json"))
-            .expect("create control symlink");
+        write(
+            target.path(),
+            "patches.json",
+            br#"{"version":2,"patches":[]}"#,
+        );
+        write(
+            root.path(),
+            "manifest.json",
+            manifest("all", "[]", "[]", "[]", true).as_bytes(),
+        );
+        symlink(
+            target.path().join("patches.json"),
+            root.path().join("patches.json"),
+        )
+        .expect("create control symlink");
         let error = selection(root.path(), "alpha-store", &[]).expect_err("control symlink");
         assert_eq!(error.category(), "overlay-layer-invalid", "{error}");
     }

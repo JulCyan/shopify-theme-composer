@@ -107,7 +107,9 @@ pub(crate) fn inspect_overlay(root: &Path) -> Result<OverlayInventory, TreeError
     {
         let pre = std::fs::symlink_metadata(root)
             .map(Metadata::from_just_metadata)
-            .map_err(|error| TreeError::new("overlay-layer-invalid", format!("root: inspect: {error}")))?;
+            .map_err(|error| {
+                TreeError::new("overlay-layer-invalid", format!("root: inspect: {error}"))
+            })?;
         if pre.is_symlink() || !pre.is_dir() {
             return Err(TreeError::new(
                 "overlay-layer-invalid",
@@ -165,10 +167,16 @@ pub(crate) fn inspect_overlay(root: &Path) -> Result<OverlayInventory, TreeError
         })?;
 
         let manifest_json = inspector.manifest_json.ok_or_else(|| {
-            TreeError::new("overlay-layer-invalid", "manifest.json: required control file is missing")
+            TreeError::new(
+                "overlay-layer-invalid",
+                "manifest.json: required control file is missing",
+            )
         })?;
         let patches_json = inspector.patches_json.ok_or_else(|| {
-            TreeError::new("overlay-layer-invalid", "patches.json: required control file is missing")
+            TreeError::new(
+                "overlay-layer-invalid",
+                "patches.json: required control file is missing",
+            )
         })?;
         inspector
             .payloads
@@ -191,7 +199,9 @@ struct OverlayInspector {
 #[cfg(unix)]
 impl OverlayInspector {
     fn scan_directory(&mut self, directory: &Dir, parent: &str) -> Result<(), TreeError> {
-        let entries = directory.entries().map_err(|error| self.io_error(parent, "list", error))?;
+        let entries = directory
+            .entries()
+            .map_err(|error| self.io_error(parent, "list", error))?;
         let mut entries = entries
             .map(|entry| {
                 entry
@@ -238,7 +248,10 @@ impl OverlayInspector {
                     .dir_metadata()
                     .map_err(|error| self.io_error(&relative, "inspect directory handle", error))?;
                 ensure_same_metadata(&pre, &opened).map_err(|reason| {
-                    self.error(&relative, format!("directory changed during open: {reason}"))
+                    self.error(
+                        &relative,
+                        format!("directory changed during open: {reason}"),
+                    )
                 })?;
                 self.scan_directory(&child, &relative)?;
                 let post_handle = child
@@ -261,7 +274,10 @@ impl OverlayInspector {
                     .symlink_metadata(&name)
                     .map_err(|error| self.io_error(&relative, "verify payload path", error))?;
                 ensure_same_metadata(&pre, &post_path).map_err(|reason| {
-                    self.error(&relative, format!("payload changed during inspect: {reason}"))
+                    self.error(
+                        &relative,
+                        format!("payload changed during inspect: {reason}"),
+                    )
                 })?;
                 self.payloads.push(relative);
             } else {
@@ -277,12 +293,15 @@ impl OverlayInspector {
         before: &Metadata,
         relative: &str,
     ) -> Result<Vec<u8>, TreeError> {
-        let mut opened = entry.open().map_err(|error| self.io_error(relative, "open", error))?;
+        let mut opened = entry
+            .open()
+            .map_err(|error| self.io_error(relative, "open", error))?;
         let opened_metadata = opened
             .metadata()
             .map_err(|error| self.io_error(relative, "inspect file handle", error))?;
-        ensure_same_metadata(before, &opened_metadata)
-            .map_err(|reason| self.error(relative, format!("file changed during open: {reason}")))?;
+        ensure_same_metadata(before, &opened_metadata).map_err(|reason| {
+            self.error(relative, format!("file changed during open: {reason}"))
+        })?;
         let mut bytes = Vec::new();
         opened
             .read_to_end(&mut bytes)
@@ -290,8 +309,9 @@ impl OverlayInspector {
         let post = opened
             .metadata()
             .map_err(|error| self.io_error(relative, "verify file handle", error))?;
-        ensure_same_metadata(before, &post)
-            .map_err(|reason| self.error(relative, format!("file changed during read: {reason}")))?;
+        ensure_same_metadata(before, &post).map_err(|reason| {
+            self.error(relative, format!("file changed during read: {reason}"))
+        })?;
         Ok(bytes)
     }
 
