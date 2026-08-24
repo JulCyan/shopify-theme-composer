@@ -103,23 +103,23 @@ pub fn root_hash(files: &[FrozenFile]) -> Result<String, TreeError> {
             ));
         }
     }
-    for pair in ordered.windows(2) {
-        let previous = pair[0].path.as_str();
-        let current = pair[1].path.as_str();
-        if previous == current {
+    let mut previous_paths = std::collections::HashSet::new();
+    for file in &ordered {
+        let current = file.path.as_str();
+        if !previous_paths.insert(current) {
             return Err(TreeError::new(
                 "tree-hash-invalid",
                 format!("duplicate path {current}"),
             ));
         }
-        if current
-            .strip_prefix(previous)
-            .is_some_and(|suffix| suffix.starts_with('/'))
-        {
-            return Err(TreeError::new(
-                "tree-hash-invalid",
-                format!("file/path prefix collision {previous}"),
-            ));
+        for (separator, _) in current.match_indices('/') {
+            let ancestor = &current[..separator];
+            if previous_paths.contains(ancestor) {
+                return Err(TreeError::new(
+                    "tree-hash-invalid",
+                    format!("file/path prefix collision {ancestor}"),
+                ));
+            }
         }
     }
 
@@ -142,7 +142,10 @@ pub fn root_hash(files: &[FrozenFile]) -> Result<String, TreeError> {
 enum HookPoint {
     BeforeDirectoryOpen,
     BeforeFileOpen,
+    AfterFileOpen,
     AfterFirstRead,
+    AfterVerificationRead,
+    AfterDirectoryRecursion,
     BeforeFinalRootVerification,
 }
 
@@ -284,6 +287,8 @@ impl Scanner<'_> {
                     )
                 })?;
                 self.scan_directory(&child, &relative, files)?;
+                #[cfg(test)]
+                self.call_hook(HookPoint::AfterDirectoryRecursion, &relative);
                 let post_handle = child
                     .dir_metadata()
                     .map_err(|error| self.io_error(&relative, "verify directory handle", error))?;
@@ -317,6 +322,8 @@ impl Scanner<'_> {
                 ensure_same_metadata(&pre, &opened_metadata).map_err(|reason| {
                     self.error(&relative, format!("file changed during open: {reason}"))
                 })?;
+                #[cfg(test)]
+                self.call_hook(HookPoint::AfterFileOpen, &relative);
 
                 let mut bytes = Vec::new();
                 opened
@@ -344,6 +351,8 @@ impl Scanner<'_> {
                 opened
                     .read_to_end(&mut verification)
                     .map_err(|error| self.io_error(&relative, "verify file bytes", error))?;
+                #[cfg(test)]
+                self.call_hook(HookPoint::AfterVerificationRead, &relative);
                 let second_read_metadata = opened.metadata().map_err(|error| {
                     self.io_error(&relative, "verify second read metadata", error)
                 })?;
@@ -414,7 +423,7 @@ fn validate_artifact_path(path: &str) -> Result<(), String> {
     if path.contains('\\') {
         return Err(format!("backslash path {path}"));
     }
-    if path.contains(['\0', '\n', '\r']) {
+    if path.contains(['\0', '\n']) {
         return Err("path contains control byte".to_owned());
     }
     let segments: Vec<_> = path.split('/').collect();
@@ -437,7 +446,7 @@ fn validate_segment(segment: &str) -> Result<(), &'static str> {
     if segment.starts_with('.') {
         return Err("hidden path segment is forbidden");
     }
-    if segment.contains(['\0', '\n', '\r', '\\', '/']) {
+    if segment.contains(['\0', '\n', '\\', '/']) {
         return Err("non-canonical path segment");
     }
     if matches!(
@@ -536,6 +545,14 @@ mod tests {
         fs::create_dir_all(destination.parent().expect("fixture file has parent"))
             .expect("create fixture parent");
         fs::write(destination, bytes).expect("write fixture");
+    }
+
+    #[cfg(unix)]
+    fn restore_modified(path: &Path, modified: std::time::SystemTime) {
+        fs::File::open(path)
+            .expect("open directory for time restoration")
+            .set_times(fs::FileTimes::new().set_modified(modified))
+            .expect("restore directory mtime");
     }
 
     fn assert_category(result: Result<FrozenTree, TreeError>, category: &str) {
@@ -791,6 +808,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn hash_rejects_nonadjacent_ancestor_file_prefix_collision() {
+        let files = [
+            file("assets/a", b"a", 0o100644),
+            file("assets/a-aux", b"aux", 0o100644),
+            file("assets/a/b", b"b", 0o100644),
+        ];
+
+        assert!(root_hash(&files).is_err());
+    }
+
+    #[test]
+    fn hash_accepts_canonical_path_containing_carriage_return() {
+        let files = [file("assets/a\rb", b"x", 0o100644)];
+
+        assert!(root_hash(&files).is_ok());
+    }
+
     #[cfg(unix)]
     #[test]
     fn detects_file_replacement_between_metadata_and_open() {
@@ -810,6 +845,62 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn detects_file_path_replacement_after_successful_open() {
+        let parent = tempfile::tempdir().expect("create parent");
+        let root = parent.path().join("root");
+        let outside = parent.path().join("outside");
+        fs::create_dir(&root).expect("create root");
+        fs::create_dir(&outside).expect("create outside");
+        write(&root, "assets/a", b"old");
+        fs::write(outside.join("replacement"), b"new").expect("write replacement");
+        let public_path = root.join("assets/a");
+        let directory = root.join("assets");
+        let modified = fs::metadata(&directory)
+            .and_then(|metadata| metadata.modified())
+            .expect("read directory mtime");
+
+        assert_category(
+            freeze_tree_with_hook(&root, TreeKind::Source, move |point, relative| {
+                if point == HookPoint::AfterFileOpen && relative == "assets/a" {
+                    fs::rename(outside.join("replacement"), &public_path)
+                        .expect("replace public file path");
+                    restore_modified(&directory, modified);
+                }
+            }),
+            "source-layer-invalid",
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detects_file_path_replacement_after_verification_read() {
+        let parent = tempfile::tempdir().expect("create parent");
+        let root = parent.path().join("root");
+        let outside = parent.path().join("outside");
+        fs::create_dir(&root).expect("create root");
+        fs::create_dir(&outside).expect("create outside");
+        write(&root, "assets/a", b"old");
+        fs::write(outside.join("replacement"), b"new").expect("write replacement");
+        let public_path = root.join("assets/a");
+        let directory = root.join("assets");
+        let modified = fs::metadata(&directory)
+            .and_then(|metadata| metadata.modified())
+            .expect("read directory mtime");
+
+        assert_category(
+            freeze_tree_with_hook(&root, TreeKind::Source, move |point, relative| {
+                if point == HookPoint::AfterVerificationRead && relative == "assets/a" {
+                    fs::rename(outside.join("replacement"), &public_path)
+                        .expect("replace public file path");
+                    restore_modified(&directory, modified);
+                }
+            }),
+            "source-layer-invalid",
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn detects_directory_swap_between_metadata_and_open() {
         let temp = tempfile::tempdir().expect("create fixture");
         write(temp.path(), "assets/a", b"old");
@@ -821,6 +912,36 @@ mod tests {
                         .expect("move original directory");
                     fs::create_dir(&directory).expect("replace directory");
                     fs::write(directory.join("a"), b"new").expect("write replacement");
+                }
+            }),
+            "source-layer-invalid",
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detects_directory_path_replacement_after_recursion() {
+        let parent = tempfile::tempdir().expect("create parent");
+        let root = parent.path().join("root");
+        let outside = parent.path().join("outside");
+        let replacement = outside.join("replacement");
+        fs::create_dir(&root).expect("create root");
+        fs::create_dir_all(&replacement).expect("create replacement directory");
+        write(&root, "assets/a", b"old");
+        fs::write(replacement.join("a"), b"new").expect("write replacement file");
+        let public_path = root.join("assets");
+        let moved_path = outside.join("original");
+        let hook_root = root.clone();
+        let modified = fs::metadata(&root)
+            .and_then(|metadata| metadata.modified())
+            .expect("read root mtime");
+
+        assert_category(
+            freeze_tree_with_hook(&root, TreeKind::Source, move |point, relative| {
+                if point == HookPoint::AfterDirectoryRecursion && relative == "assets" {
+                    fs::rename(&public_path, &moved_path).expect("move public directory");
+                    fs::rename(&replacement, &public_path).expect("replace public directory");
+                    restore_modified(&hook_root, modified);
                 }
             }),
             "source-layer-invalid",

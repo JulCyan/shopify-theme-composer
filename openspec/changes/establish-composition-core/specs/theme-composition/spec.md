@@ -54,6 +54,8 @@
 ### Requirement: 输入树在 composition 边界被冻结
 系统 SHALL 只接受 Shopify root `assets`、`blocks`、`config`、`layout`、`locales`、`sections`、`snippets`、`templates` 下的 canonical UTF-8 普通文件。系统 MUST 拒绝 root file、未知 root、hidden/generated segment、symlink、非普通文件、重复路径以及扫描期间发生身份变化的输入。
 
+Canonical path MUST 拒绝 empty/absolute path、backslash、NUL、LF、empty segment、`.`/`..`、hidden segment 与大小写不敏感的 generated/dependency segment；CR 本身不是拒绝条件。当前 slice 的安全 scanner 只在 Unix 上受支持并完成 identity/mode 验证；非 Unix MUST 在读取输入树前 fail-closed，直到独立审计出等价的 filesystem identity 合同。
+
 #### Scenario: 冻结合法 source 与空或 JSON-only store layer
 - **GIVEN** `src` 含最小 Theme 文件与唯一有效 `theme_info`，store layer 只含允许的 JSON data path
 - **WHEN** 生成 plan
@@ -65,6 +67,12 @@
 - **WHEN** 生成 plan
 - **THEN** 系统以 `source-layer-invalid`、`store-layer-invalid` 或 `store_runtime_code` 类别 fail-closed
 - **THEN** 不创建输出目录
+
+#### Scenario: canonical path 保留 CR fidelity
+- **GIVEN** allowed root 下的普通文件 path 含 CR，但不含 NUL、LF 或 backslash
+- **WHEN** 冻结输入树并计算 root hash
+- **THEN** path 保持原始 UTF-8 bytes 并参与 hash
+- **THEN** 系统不因 CR 本身拒绝该 path
 
 ### Requirement: Overlay manifest 决定精确 payload selection
 系统 SHALL 读取 exact-field、version 2 的 `overlays/manifest.json` 与 `overlays/patches.json`。Manifest SHALL 使用 `all` 或 `selected` include mode、canonical Shopify payload path、互斥的 all-store/explicit-store scope，并稳定产生 selected、excluded 与 scope-excluded 列表。
@@ -108,7 +116,13 @@
 - **THEN** 系统报告 store runtime code/conflict finding并阻断 materialization
 
 ### Requirement: Composition plan 与 JSON evidence 可复算
-系统 SHALL 为相同 bytes、path 与 mode 产生稳定排序的 evidence，并使用 `theme-tree-sha256-v2`：先写入算法 header，再按 path 排序写入 `path NUL git-mode NUL sha256(file-bytes) LF`，最终对整个流做 SHA-256。
+系统 SHALL 为相同 bytes、path 与 mode 产生稳定排序的 evidence，并使用 `theme-tree-sha256-v2`：先写入算法 header，再按 path 排序写入 `path NUL git-mode NUL sha256(file-bytes) LF`，最终对整个流做 SHA-256。Hash 输入 MUST 拒绝任何 file path 同时是另一 file path 的 ancestor prefix，即使两者在排序后被其它 path 隔开。
+
+#### Scenario: 非相邻 ancestor file collision
+- **GIVEN** hash 输入依次包含 `assets/a`、`assets/a-aux` 与 `assets/a/b`
+- **WHEN** 计算 materialized root SHA-256
+- **THEN** 系统以 file/path prefix collision fail-closed
+- **THEN** 不产生可被 materialize 的 root hash
 
 #### Scenario: check JSON 成功
 - **GIVEN** 合法合成项目

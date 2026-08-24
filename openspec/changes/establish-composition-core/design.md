@@ -71,11 +71,15 @@ Graphify 的 EXTRACTED/INFERRED 关系只用于找到上述入口；规范条目
 
 安全 scanner 在 plan 阶段按排序目录遍历；对每个 entry 使用 symlink metadata、打开后 metadata、完整 read 与二次 verification read，冻结 bytes 与 Git mode。Plan 生成 `BTreeMap<path, FrozenFile>`，按 source → overlay → store 应用覆盖，并同时生成 `MaterializedOwner`。
 
+当前 slice 只在 Unix 上以 dev/ino/mode/size/mtime 证明 root、directory 与 file identity；非 Unix 在读取输入树前明确 fail-closed，直到后续独立审计出等价 platform identity，不把固定普通 mode 冒充为安全扫描支持。
+
 materializer 只消费 plan 的 frozen files。这样能够测试“plan 后修改 source 不改变本次 artifact”，也避免检查与写入之间重新解释配置。直接在 build 时递归 copy 的替代方案无法提供该一致性边界，因此拒绝。
 
 ### 4. Stable hash 与 JSON 是公开机器合同
 
 根 hash 精确使用 `theme-tree-sha256-v2`，文件 mode 归一为 `100644`/`100755`。所有数组先按 path/patch/finding key 排序，JSON 使用确定字段名、两空格缩进和结尾换行。绝对临时路径只在 wire contract 允许的位置出现；differential tests 对机器相关 path 做字段级 normalization，不进行脆弱的全字节比较。
+
+2026-08-24 的 just-in-time audit 在固定 baseline 上用中性输入复现了 adjacent-window prefix check 的缺陷：`assets/a`、`assets/a-aux`、`assets/a/b` 被错误接受，虽然 ancestor file 无法安全 materialize。用户明确授权 option B，把它记录为参考缺陷并由 Rust 拒绝任意 ancestor-file prefix collision；这是有意、可测试的安全修正，不复制参考源码。Path fidelity 仍按可执行观察保持：拒绝 NUL、LF 与 backslash，不额外拒绝 CR。
 
 ### 5. Replacement transaction 与恢复顺序
 
@@ -97,7 +101,7 @@ Python differential test 只接受环境变量 `SHOPIFY_THEME_COMPOSER_GO_ORACLE
 ## Risks / Trade-offs
 
 - [首个 slice 暂不解释非空 patch registry] → 明确 exit 1，绝不把未知 entry materialize；下一个 composition change 必须先审计 locator/evidence evaluator再修改 current spec。
-- [跨平台 filesystem metadata/rename 语义不同] → 核心合同使用标准 API；Unix mode 单独覆盖，非 Unix 固定普通 mode，并以 CI matrix 后续验证。无法保证的平台语义保持 `Cannot Claim`。
+- [跨平台 filesystem metadata/rename 语义不同] → 当前 scanner 只支持并验证 Unix identity/mode；非 Unix 在读取输入树前 fail-closed，等待独立 platform identity 审计，不能由 CI compile 或固定普通 mode 推导安全支持。
 - [YAML parser 对 duplicate key 的默认行为漂移] → 先做独立 duplicate/credential key scan，再做 typed deserialization，并用 contract fixture固定。
 - [atomic rename 后 backup cleanup 失败] → report 区分 committed artifact 与 cleanup warning，测试两种状态；不重写成功事实。
 - [differential oracle 属于私有来源] → oracle 路径只存在于运行环境，raw output与源码快照永不提交；泄漏扫描覆盖新仓库全部 tracked bytes。
