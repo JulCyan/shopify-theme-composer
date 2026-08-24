@@ -2,7 +2,10 @@ use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::PathBuf;
 
-use clap::{Args, CommandFactory, Parser, Subcommand, error::ErrorKind};
+use clap::{
+    Args, CommandFactory, Parser, Subcommand,
+    error::{ContextKind, ContextValue, ErrorKind},
+};
 
 use crate::composition::materialize::{MaterializationError, MaterializationOutcome, materialize};
 use crate::composition::plan::inspect_composition;
@@ -82,7 +85,7 @@ where
             1
         }
         Err(error) => {
-            if let Some(flag) = missing_required_flag_value(&arguments) {
+            if let Some(flag) = required_flag_from_parse_error(&error) {
                 return required_flag(stderr, flag);
             }
             let _ = write!(stderr, "{error}");
@@ -91,26 +94,19 @@ where
     }
 }
 
-fn missing_required_flag_value(arguments: &[OsString]) -> Option<&'static str> {
-    let command = arguments.get(1)?.to_str()?;
-    match command {
-        "check" if has_missing_flag_value(arguments, "--store") => Some("--store"),
-        "build" if has_missing_flag_value(arguments, "--store") => Some("--store"),
-        "build" if has_missing_flag_value(arguments, "--out") => Some("--out"),
+fn required_flag_from_parse_error(error: &clap::Error) -> Option<&'static str> {
+    if error.kind() != ErrorKind::InvalidValue {
+        return None;
+    }
+    match error.get(ContextKind::InvalidValue) {
+        Some(ContextValue::String(value)) if value.is_empty() => {}
+        _ => return None,
+    }
+    match error.get(ContextKind::InvalidArg) {
+        Some(ContextValue::String(argument)) if argument == "--store <STORE>" => Some("--store"),
+        Some(ContextValue::String(argument)) if argument == "--out <OUT>" => Some("--out"),
         _ => None,
     }
-}
-
-fn has_missing_flag_value(arguments: &[OsString], flag: &str) -> bool {
-    arguments.iter().enumerate().any(|(index, argument)| {
-        (argument == flag
-            && arguments.get(index + 1).is_none_or(|value| {
-                value.is_empty() || value.to_str().is_some_and(|value| value.starts_with('-'))
-            }))
-            || argument
-                .to_str()
-                .is_some_and(|argument| argument.strip_prefix(flag) == Some("="))
-    })
 }
 
 fn execute<O, E>(command: CompositionCommand, stdout: &mut O, stderr: &mut E) -> i32

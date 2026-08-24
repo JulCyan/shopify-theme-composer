@@ -352,6 +352,11 @@ class CompositionCliBlackBoxTests(unittest.TestCase):
             ("equals-empty check store", ("check", "--store=", "--json"), "--store"),
             ("explicit-empty check store", ("check", "--store", "", "--json"), "--store"),
             (
+                "missing build store",
+                ("build", "--out", "dist/alpha-store"),
+                "--store",
+            ),
+            (
                 "bare build store",
                 ("build", "--out", "dist/alpha-store", "--store"),
                 "--store",
@@ -396,6 +401,34 @@ class CompositionCliBlackBoxTests(unittest.TestCase):
                 self.assertEqual(completed.returncode, 1)
                 self.assertEqual(completed.stdout, "")
                 self.assertEqual(completed.stderr, f"error: {flag} is required\n")
+        self.assertEqual(self.sandbox.git_calls(), [])
+        self.assertEqual(self.sandbox.shopify_calls(), [])
+
+    def test_dash_values_do_not_rewrite_a_later_root_missing_error(self) -> None:
+        cases = [
+            (
+                "separate build out dash",
+                ("build", "--store", "alpha-store", "--out", "-", "--root"),
+            ),
+            ("separate check store dash", ("check", "--store", "-", "--root")),
+            (
+                "equals build out dash",
+                ("build", "--store", "alpha-store", "--out=-", "--root"),
+            ),
+            ("equals check store dash", ("check", "--store=-", "--root")),
+        ]
+
+        for label, arguments in cases:
+            with self.subTest(label=label):
+                completed = self.sandbox.run(*arguments)
+                self.assertEqual(completed.returncode, 1)
+                self.assertEqual(completed.stdout, "")
+                self.assertIn(
+                    "a value is required for '--root <ROOT>'",
+                    completed.stderr,
+                )
+                self.assertNotIn("--store is required", completed.stderr)
+                self.assertNotIn("--out is required", completed.stderr)
         self.assertEqual(self.sandbox.git_calls(), [])
         self.assertEqual(self.sandbox.shopify_calls(), [])
 

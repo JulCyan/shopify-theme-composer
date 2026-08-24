@@ -30,7 +30,7 @@
 - [x] 5.1 在 `tests/blackbox/test_cli.py` 使用标准库 `unittest` 先写 RED：构建 binary 后执行有效/无效 `check --json` 与 `build`，断言 stdout/stderr、exit、common JSON schema、Git failure partial blocked report、filesystem bytes/deletion/hash。首个正式 RED 实际为旧 CLI 拒绝 `--root`（`unexpected argument '--root'`），与 brief 预期的 `is not implemented` 不同；不追溯重造 RED，完成状态以最终冻结合同与 fresh gates 为准。
 - [x] 5.2 把 `check`/`build` 接到 project → plan → materializer，保持失败顺序与 exit 1，使 Python black-box GREEN；命令为 `python3 -m unittest discover -s tests/blackbox -p 'test_*.py' -v`。
 - [x] 5.3 在 `tests/differential/test_composition.py` 实现可选 `SHOPIFY_THEME_COMPOSER_GO_ORACLE` harness；只比较 common-contract JSON fields、退出状态、artifact relative path/bytes/mode/root hash，并 normalization 绝对临时路径，同时从 reference side 移除不可复制或泛化的 `repository_hygiene`。未设置 oracle 时明确 skip，设置当前基线 oracle 时必须 GREEN。
-- [x] 5.4 添加 fake `shopify` 与 fake `git` executable 到临时 PATH，运行 composition black-box 并断言零 Shopify 调用、四条精确只读 Git 调用及环境净化；另覆盖 Git 缺失时 registry/theme 与 manifest/registry 已完成、frozen source/store plan 尚未构造的失败顺序，以及 partial blocked JSON 先于 stderr error、exit 1。原实现提交为 `test(contract): 固化组合差异合同`；review 收紧以 successor commit `fix(contract): 收紧 CLI 差异边界` 保留可审计历史。
+- [x] 5.4 添加 fake `shopify` 与 fake `git` executable 到临时 PATH，运行 composition black-box 并断言零 Shopify 调用、四条精确只读 Git 调用及环境净化；另覆盖 Git 缺失时 registry/theme 与 manifest/registry 已完成、frozen source/store plan 尚未构造的失败顺序，以及 partial blocked JSON 先于 stderr error、exit 1。原实现提交为 `test(contract): 固化组合差异合同`；两轮 review 收紧分别以 successor commits `fix(contract): 收紧 CLI 差异边界` 与 `fix(cli): 精确归类缺失参数值` 保留可审计历史。
 
 ## 6. 阶段验证、泄漏审查与 OpenSpec 生命周期
 

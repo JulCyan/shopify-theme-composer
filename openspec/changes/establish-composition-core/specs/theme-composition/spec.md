@@ -33,6 +33,12 @@
 - **THEN** stderr 只输出产品类别 `--store is required` 或 `--out is required`，stdout 为空，进程退出状态为 1
 - **THEN** 不泄露 parser-specific `a value is required` 文本，不调用 Git 或 Shopify
 
+#### Scenario: 单个连字符保持为 flag value
+- **GIVEN** `--store -` 或 `--out -` 已向 parser 提供 exact `-` value，后续 `--root` 自身缺少 value
+- **WHEN** 解析 `check` 或 `build`，无论单个连字符使用独立 token 或 `--flag=-`
+- **THEN** stderr 报告真正的 `--root` 缺值 parser category，stdout 为空，进程退出状态为 1
+- **THEN** 不得把该失败改写为 `--store is required` 或 `--out is required`，不调用 Git 或 Shopify
+
 ### Requirement: Registry 使用严格的当前 YAML 合同
 系统 SHALL 只从项目根目录读取 `stores-config.yaml`，拒绝未知字段、重复 key、多文档、credential-like key、缺失必填值与旧格式旁路。Registry SHALL 包含正版本号、`src`/runtime/dist defaults、至少一个 store、恰好一个已启用 golden store，以及安全且唯一的 store id。
 

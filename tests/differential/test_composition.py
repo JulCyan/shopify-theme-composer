@@ -37,25 +37,35 @@ class PathNormalizationContractTests(unittest.TestCase):
         self.temporary.cleanup()
 
     def test_rejects_lexical_parent_alias_instead_of_resolving_it(self) -> None:
-        alias_ancestor = self.root / "alias-ancestor"
-        alias_ancestor.mkdir()
-        report = copy.deepcopy(self.report)
-        report["source_root"] = str(alias_ancestor / ".." / "src")
+        for field in ("source_root", "store_root"):
+            with self.subTest(field=field):
+                expected = Path(self.report[field])
+                alias_ancestor = expected.parent / f"{field}-alias-ancestor"
+                alias_ancestor.mkdir()
+                report = copy.deepcopy(self.report)
+                report[field] = str(alias_ancestor / ".." / expected.name)
 
-        with self.assertRaisesRegex(AssertionError, "source_root raw path mismatch"):
-            normalize_project_paths(report, self.root)
+                with self.assertRaisesRegex(
+                    AssertionError, f"{field} raw path mismatch"
+                ):
+                    normalize_project_paths(report, self.root)
 
     def test_rejects_symlink_alias_instead_of_resolving_it(self) -> None:
-        alias = self.root / "source-alias"
-        try:
-            alias.symlink_to(self.root / "src", target_is_directory=True)
-        except (NotImplementedError, OSError) as error:
-            self.skipTest(f"directory symlink unavailable: {error}")
-        report = copy.deepcopy(self.report)
-        report["source_root"] = str(alias)
+        for field in ("source_root", "store_root"):
+            with self.subTest(field=field):
+                expected = Path(self.report[field])
+                alias = expected.parent / f"{field}-alias"
+                try:
+                    alias.symlink_to(expected, target_is_directory=True)
+                except (NotImplementedError, OSError) as error:
+                    self.skipTest(f"directory symlink unavailable: {error}")
+                report = copy.deepcopy(self.report)
+                report[field] = str(alias)
 
-        with self.assertRaisesRegex(AssertionError, "source_root raw path mismatch"):
-            normalize_project_paths(report, self.root)
+                with self.assertRaisesRegex(
+                    AssertionError, f"{field} raw path mismatch"
+                ):
+                    normalize_project_paths(report, self.root)
 
 
 class CompositionDifferentialTests(unittest.TestCase):
