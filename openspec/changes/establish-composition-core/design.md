@@ -61,6 +61,7 @@ Graphify 的 EXTRACTED/INFERRED 关系只用于找到上述入口；规范条目
 - `clap` 4.x 负责结构化 argv；不拼接 shell。CLI adapter 显式保留顶层 help=0、命令 help=1 的冻结退出语义。
 - `serde`/`serde_json` 负责 exact wire schema；`serde_yaml_ng` 0.10 是保守维护的 serde-yaml continuation。解析前先走 YAML event/value duplicate/credential scan，derive 使用 `deny_unknown_fields`。
 - `sha2` 只实现已冻结 SHA-256；`thiserror` 维护可分类错误链。
+- `cap-std` 4.x 把用户给定的 theme root 在单一 ambient 边界打开为目录 capability；后续目录枚举、子目录打开、metadata 与文件读取都相对该 capability 完成，并配合 open 前后 identity 检查拒绝 symlink 与替换竞态。它只服务已审计的 filesystem 安全合同，不扩展产品流程；其许可证与传递依赖仍进入 public release 前的独立第三方审查。
 - composition 同步执行，不引入 async runtime。外部长进程所需 signal/PTY crate 必须在对应 behavior audit 后选择。
 - Rust integration tests 使用标准 `Command` 与 `tempfile`，Python 使用标准库 `unittest`，避免为测试安装全局 pytest。
 
