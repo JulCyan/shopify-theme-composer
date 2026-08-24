@@ -41,7 +41,7 @@
 - **THEN** stderr 保留 `validate store registry` 类别和具体字段上下文，退出状态为 1
 
 #### Scenario: Registry 路径绕过 canonical source 模型
-- **GIVEN** `sourcePath` 不是 `src`，或目标 store 的 `overlayPath` 不是 `stores/<store>`
+- **GIVEN** `sourcePath` clean 后未解析到 `<root>/src`，或目标 store 的 `overlayPath` clean 后未解析到 `<root>/stores/<store>`
 - **WHEN** 生成 composition plan
 - **THEN** 系统 fail-closed，不读取或写入该替代路径
 

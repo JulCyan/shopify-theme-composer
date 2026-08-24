@@ -1,9 +1,9 @@
 //! 项目级多店铺 registry 合同。
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     fmt, fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
@@ -51,7 +51,9 @@ pub struct RegistryDefaults {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WorktreeDev {
     pub slot_count: u16,
+    #[serde(default)]
     pub base_port: u16,
+    #[serde(default)]
     pub theme_name_pattern: String,
 }
 
@@ -73,7 +75,7 @@ pub struct StoreConfig {
     pub enabled: bool,
     pub golden: Option<bool>,
     pub overlay_path: String,
-    pub rollout_status: Option<RolloutStatus>,
+    pub rollout_status: RolloutStatus,
     pub live_url: Option<String>,
     pub worktree_dev: Option<WorktreeDev>,
 }
@@ -84,7 +86,17 @@ pub struct StoreRegistry {
     pub meta: RegistryMeta,
     pub defaults: RegistryDefaults,
     pub stores: Vec<StoreConfig>,
-    pub archived: Option<Vec<String>>,
+    pub archived: Option<Vec<ArchivedStore>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ArchivedStore {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub reason: String,
 }
 
 #[derive(Debug, Clone)]
@@ -144,8 +156,12 @@ fn validate_registry(registry: &StoreRegistry) -> Result<(), ProjectError> {
     validate_non_empty(&registry.defaults.source_path, "defaults.sourcePath")?;
     validate_non_empty(&registry.defaults.runtime_path, "defaults.runtimePath")?;
     validate_non_empty(&registry.defaults.dist_path, "defaults.distPath")?;
-    if registry.defaults.source_path != "src" {
-        return Err(ProjectError::registry("defaults.sourcePath must be `src`"));
+    if clean_relative_path(&registry.defaults.source_path, "defaults.sourcePath")?
+        != Path::new("src")
+    {
+        return Err(ProjectError::registry(
+            "defaults.sourcePath must resolve to `src`",
+        ));
     }
     validate_worktree(
         registry.defaults.worktree_dev.as_ref(),
@@ -174,11 +190,12 @@ fn validate_registry(registry: &StoreRegistry) -> Result<(), ProjectError> {
                 entry.id
             )));
         }
-        let canonical_overlay = format!("stores/{}", entry.id);
-        if entry.overlay_path != canonical_overlay {
+        let canonical_overlay = PathBuf::from("stores").join(&entry.id);
+        if clean_relative_path(&entry.overlay_path, "stores[].overlayPath")? != canonical_overlay {
             return Err(ProjectError::registry(format!(
-                "stores[{}].overlayPath must be `{canonical_overlay}`",
-                entry.id
+                "stores[{}].overlayPath must resolve to `{}`",
+                entry.id,
+                canonical_overlay.display()
             )));
         }
         if entry.golden == Some(true) {
@@ -198,17 +215,12 @@ fn validate_registry(registry: &StoreRegistry) -> Result<(), ProjectError> {
         )));
     }
     if let Some(archived) = &registry.archived {
-        let mut archived_ids = HashSet::new();
-        for id in archived {
-            validate_safe_id(id, "archived[]")?;
-            if !archived_ids.insert(id.as_str()) {
+        for entry in archived {
+            validate_safe_id(&entry.id, "archived[].id")?;
+            if ids.contains(entry.id.as_str()) {
                 return Err(ProjectError::registry(format!(
-                    "duplicate archived id `{id}`"
-                )));
-            }
-            if ids.contains(id.as_str()) {
-                return Err(ProjectError::registry(format!(
-                    "store `{id}` cannot also be archived"
+                    "store `{}` cannot also be archived",
+                    entry.id
                 )));
             }
         }
@@ -221,6 +233,35 @@ fn validate_non_empty(value: &str, path: &str) -> Result<(), ProjectError> {
         return Err(ProjectError::registry(format!("{path} must not be empty")));
     }
     Ok(())
+}
+
+fn clean_relative_path(value: &str, field: &str) -> Result<PathBuf, ProjectError> {
+    let path = Path::new(value);
+    if path.is_absolute() {
+        return Err(ProjectError::registry(format!(
+            "{field} must be a relative path"
+        )));
+    }
+    let mut clean = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(segment) => clean.push(segment),
+            Component::ParentDir => {
+                if !clean.pop() {
+                    return Err(ProjectError::registry(format!(
+                        "{field} must not resolve outside the project"
+                    )));
+                }
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(ProjectError::registry(format!(
+                    "{field} must be a relative path"
+                )));
+            }
+        }
+    }
+    Ok(clean)
 }
 
 fn validate_safe_id(value: &str, path: &str) -> Result<(), ProjectError> {
@@ -262,17 +303,22 @@ fn validate_worktree(value: Option<&WorktreeDev>, path: &str) -> Result<(), Proj
 fn scan_yaml_keys(yaml: &str) -> Result<(), ProjectError> {
     let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(yaml)
         .map_err(|error| ProjectError::registry(format!("parse {REGISTRY_FILE}: {error}")))?;
-    scan_value_keys(&value, "root")?;
-    scan_normalized_line_keys(yaml)
+    scan_value_keys(&value, "root")
 }
 
 fn scan_value_keys(value: &serde_yaml_ng::Value, path: &str) -> Result<(), ProjectError> {
     match value {
         serde_yaml_ng::Value::Mapping(mapping) => {
+            let mut normalized_keys = HashSet::new();
             for (key, child) in mapping {
                 let key = key.as_str().ok_or_else(|| {
                     ProjectError::registry(format!("non-string mapping key at {path}"))
                 })?;
+                if !normalized_keys.insert(key.to_ascii_lowercase()) {
+                    return Err(ProjectError::registry(format!(
+                        "duplicate YAML key `{key}` after lowercase normalization at {path}"
+                    )));
+                }
                 if is_credential_like(key) {
                     return Err(ProjectError::registry(format!(
                         "credential-like key `{key}` at {path}"
@@ -287,55 +333,6 @@ fn scan_value_keys(value: &serde_yaml_ng::Value, path: &str) -> Result<(), Proje
             }
         }
         _ => {}
-    }
-    Ok(())
-}
-
-fn scan_normalized_line_keys(yaml: &str) -> Result<(), ProjectError> {
-    let mut scopes: HashMap<(usize, usize), HashSet<String>> = HashMap::new();
-    let mut list_generations: Vec<(usize, usize)> = Vec::new();
-    let mut list_counts: HashMap<usize, usize> = HashMap::new();
-    for line in yaml.lines() {
-        let content = line.trim_start();
-        if content.is_empty()
-            || content.starts_with('#')
-            || content.starts_with("---")
-            || content.starts_with("...")
-        {
-            continue;
-        }
-        let indent = line.len() - content.len();
-        let (key_indent, mapping) = if let Some(rest) = content.strip_prefix("- ") {
-            list_generations.retain(|(level, _)| *level < indent);
-            let next = list_counts
-                .entry(indent)
-                .and_modify(|count| *count += 1)
-                .or_insert(1);
-            list_generations.push((indent, *next));
-            (indent + 1, rest)
-        } else {
-            list_generations.retain(|(level, _)| *level < indent);
-            (indent, content)
-        };
-        let Some((raw_key, _)) = mapping.split_once(':') else {
-            continue;
-        };
-        let key = raw_key.trim().trim_matches(['\'', '"']);
-        if key.is_empty() || key.contains(['{', '}', '[', ']']) {
-            continue;
-        }
-        let generation = list_generations
-            .iter()
-            .filter(|(level, _)| *level < key_indent)
-            .fold(0usize, |value, (_, item)| {
-                value.wrapping_mul(31).wrapping_add(*item)
-            });
-        let seen = scopes.entry((key_indent, generation)).or_default();
-        if !seen.insert(key.to_ascii_lowercase()) {
-            return Err(ProjectError::registry(format!(
-                "duplicate YAML key `{key}` after lowercase normalization"
-            )));
-        }
     }
     Ok(())
 }
