@@ -85,3 +85,29 @@ cargo metadata --no-deps --format-version 1
 
 无阻断项。验证仅覆盖本地 CLI 合同；registry、composition、artifact、Shopify、Git、
 Connector、readback、Publish 与 Live 均未实现或执行，均为 `Cannot Claim`。
+
+## Review 修复与复验
+
+- 勾选重新核验后的 OpenSpec tasks 1.1–1.3，其他 checkbox 未改动。
+- 命令级 help 合同现在显式断言：exit 1、stdout 为空，stderr 同时含
+  `flag: help requested`、`Usage:` 与对应 `check` / `build` 命令名；这证明 help
+  bytes 实际写入 stderr。
+- 未实现的 `check` / `build` 逐命令断言 exit 1 且 stderr 含稳定
+  `<command> is not implemented` 类别。
+- README 补充开源治理事实：当前 private repository 是公开前隔离开发/审查，不是
+  规避归属或隐藏来源；LICENSE、第三方版权、依赖、脱敏与 public release 仍为独立
+  gate。
+
+复验命令：
+
+```sh
+cargo test --test cli_contract
+```
+
+结果：`6 passed; 0 failed`，其中 `check --help` 与 `build --help` 的 stdout/stderr
+通道以及两条未实现命令的 stderr 文案均由黑盒测试覆盖。
+
+完整复验：`cargo fmt --check` 通过；`cargo test` 通过（CLI integration 为 6/6，
+library/main/doc tests 为 0）；`cargo clippy --all-targets --all-features -- -D warnings`
+通过；`npx --yes @fission-ai/openspec@1.10.0 validate establish-composition-core --type change --strict --no-interactive`
+返回 `Change 'establish-composition-core' is valid`；`git diff --check` 通过。

@@ -38,28 +38,41 @@ fn unknown_command_reports_category_to_stderr_and_exits_one() {
 #[test]
 fn check_help_reports_flag_category_to_stderr_and_exits_one() {
     let output = run(&["check", "--help"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
 
     assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("flag: help requested"));
+    assert!(output.stdout.is_empty());
+    assert!(stderr.contains("flag: help requested"));
+    assert!(stderr.contains("Usage:"));
+    assert!(stderr.contains("check"));
 }
 
 #[test]
 fn build_help_reports_flag_category_to_stderr_and_exits_one() {
     let output = run(&["build", "--help"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
 
     assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("flag: help requested"));
+    assert!(output.stdout.is_empty());
+    assert!(stderr.contains("flag: help requested"));
+    assert!(stderr.contains("Usage:"));
+    assert!(stderr.contains("build"));
 }
 
 #[test]
 fn unimplemented_composition_commands_do_not_succeed() {
     for command in ["check", "build"] {
         let output = run(&[command]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
 
         assert_eq!(
             output.status.code(),
             Some(1),
             "{command} must fail explicitly"
+        );
+        assert!(
+            stderr.contains(&format!("{command} is not implemented")),
+            "{command} must report its stable unimplemented category"
         );
     }
 }

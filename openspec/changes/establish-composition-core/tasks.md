@@ -1,8 +1,8 @@
 ## 1. 私有项目骨架与 CLI 合同
 
-- [ ] 1.1 创建 edition 2024 的单 package `Cargo.toml`、`rust-toolchain.toml`、`src/lib.rs`、`src/main.rs` 与最小 README；设置 `publish = false`、单 binary 名称 `shopify-theme-composer`、严格 Clippy lint，并用 `cargo metadata --no-deps` 验证只有一个 package/target 且仓库没有 LICENSE、Node 项目或未来 Skill。
-- [ ] 1.2 在 `tests/cli_contract.rs` 先写 RED contracts：顶层 help=0、缺少/未知命令=1、`check|build --help` 写 stderr 且=1、未实现命令不能成功；运行 `cargo test --test cli_contract`，确认因 CLI 尚未实现而按预期失败。
-- [ ] 1.3 最小实现 `src/cli.rs` 与 process exit adapter，使 1.2 GREEN；运行目标测试与全量 `cargo test`，随后创建 `feat(cli): 建立组合命令入口` 本地 commit。
+- [x] 1.1 创建 edition 2024 的单 package `Cargo.toml`、`rust-toolchain.toml`、`src/lib.rs`、`src/main.rs` 与最小 README；设置 `publish = false`、单 binary 名称 `shopify-theme-composer`、严格 Clippy lint，并用 `cargo metadata --no-deps` 验证只有一个 package/target 且仓库没有 LICENSE、Node 项目或未来 Skill。
+- [x] 1.2 在 `tests/cli_contract.rs` 先写 RED contracts：顶层 help=0、缺少/未知命令=1、`check|build --help` 写 stderr 且=1、未实现命令不能成功；运行 `cargo test --test cli_contract`，确认因 CLI 尚未实现而按预期失败。
+- [x] 1.3 最小实现 `src/cli.rs` 与 process exit adapter，使 1.2 GREEN；运行目标测试与全量 `cargo test`，随后创建 `feat(cli): 建立组合命令入口` 本地 commit。
 
 ## 2. Registry 与项目解析
 
