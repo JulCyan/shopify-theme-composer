@@ -7,7 +7,8 @@ use super::tree::{TreeKind, freeze_opened_tree};
 use cap_std::ambient_authority;
 #[cfg(unix)]
 use cap_std::fs::{
-    Dir, Metadata, MetadataExt, OpenOptions, OpenOptionsExt, Permissions, PermissionsExt,
+    Dir, DirBuilder, DirBuilderExt, Metadata, MetadataExt, OpenOptions, OpenOptionsExt,
+    Permissions, PermissionsExt,
 };
 #[cfg(unix)]
 use sha2::{Digest, Sha256};
@@ -193,10 +194,7 @@ pub fn materialize(
     plan: &CompositionPlan,
     requested_output: impl AsRef<Path>,
 ) -> Result<MaterializationOutcome, MaterializationError> {
-    #[cfg(not(all(
-        unix,
-        any(target_vendor = "apple", target_os = "linux", target_os = "android")
-    )))]
+    #[cfg(not(unix))]
     {
         let _ = plan;
         return Err(MaterializationError::failed(
@@ -206,11 +204,34 @@ pub fn materialize(
         ));
     }
 
-    #[cfg(all(
-        unix,
-        any(target_vendor = "apple", target_os = "linux", target_os = "android")
-    ))]
-    materialize_unix(plan, requested_output.as_ref())
+    #[cfg(unix)]
+    {
+        let requested_output = requested_output.as_ref();
+        ensure_materialization_platform_supported(requested_output)?;
+        materialize_unix(plan, requested_output)
+    }
+}
+
+#[cfg(unix)]
+const MATERIALIZATION_PLATFORM_SUPPORTED: bool = cfg!(any(
+    target_vendor = "apple",
+    target_os = "linux",
+    target_os = "android"
+));
+
+#[cfg(unix)]
+fn ensure_materialization_platform_supported(
+    requested_output: &Path,
+) -> Result<(), MaterializationError> {
+    if MATERIALIZATION_PLATFORM_SUPPORTED {
+        Ok(())
+    } else {
+        Err(MaterializationError::failed(
+            MaterializationStage::Validate,
+            requested_output,
+            "atomic no-replace transaction renames are unsupported on this platform",
+        ))
+    }
 }
 
 fn guidance(stage: MaterializationStage) -> &'static str {
@@ -277,65 +298,62 @@ enum TransactionHookPoint {
     FinalCleanupSync,
 }
 
-#[cfg(unix)]
+#[cfg(all(
+    test,
+    unix,
+    any(target_vendor = "apple", target_os = "linux", target_os = "android")
+))]
 struct HookPaths {
-    #[cfg(test)]
     output: PathBuf,
-    #[cfg(test)]
     lock: PathBuf,
-    #[cfg(test)]
     stage: Option<PathBuf>,
-    #[cfg(test)]
     cleanup_tombstone: Option<PathBuf>,
 }
 
-#[cfg(unix)]
+#[cfg(all(
+    unix,
+    any(
+        not(test),
+        not(any(target_vendor = "apple", target_os = "linux", target_os = "android"))
+    )
+))]
+struct HookPaths;
+
+#[cfg(all(
+    test,
+    unix,
+    any(target_vendor = "apple", target_os = "linux", target_os = "android")
+))]
 impl HookPaths {
     fn new(target: &OutputTarget, stage: Option<&StageObject>) -> Self {
-        #[cfg(test)]
-        {
-            let parent = target
-                .resolved
-                .parent()
-                .expect("validated output has a parent");
-            Self {
-                output: target.resolved.clone(),
-                lock: parent.join(format!(
-                    ".{}.materialize.lock",
-                    target.output_name.to_string_lossy()
-                )),
-                stage: stage.map(|stage| parent.join(&stage.name)),
-                cleanup_tombstone: None,
-            }
-        }
-        #[cfg(not(test))]
-        {
-            let _ = (target, stage);
-            Self {}
+        let parent = target
+            .resolved
+            .parent()
+            .expect("validated output has a parent");
+        Self {
+            output: target.resolved.clone(),
+            lock: parent.join(format!(
+                ".{}.materialize.lock",
+                target.output_name.to_string_lossy()
+            )),
+            stage: stage.map(|stage| parent.join(&stage.name)),
+            cleanup_tombstone: None,
         }
     }
 
     fn with_stage_name(target: &OutputTarget, stage_name: &OsStr) -> Self {
-        #[cfg(test)]
-        {
-            let parent = target
-                .resolved
-                .parent()
-                .expect("validated output has a parent");
-            Self {
-                output: target.resolved.clone(),
-                lock: parent.join(format!(
-                    ".{}.materialize.lock",
-                    target.output_name.to_string_lossy()
-                )),
-                stage: Some(parent.join(stage_name)),
-                cleanup_tombstone: None,
-            }
-        }
-        #[cfg(not(test))]
-        {
-            let _ = (target, stage_name);
-            Self {}
+        let parent = target
+            .resolved
+            .parent()
+            .expect("validated output has a parent");
+        Self {
+            output: target.resolved.clone(),
+            lock: parent.join(format!(
+                ".{}.materialize.lock",
+                target.output_name.to_string_lossy()
+            )),
+            stage: Some(parent.join(stage_name)),
+            cleanup_tombstone: None,
         }
     }
 
@@ -344,44 +362,80 @@ impl HookPaths {
         stage: Option<&StageObject>,
         tombstone: &OsStr,
     ) -> Self {
-        #[cfg(test)]
-        {
-            let parent = target
-                .resolved
-                .parent()
-                .expect("validated output has a parent");
-            Self {
-                output: target.resolved.clone(),
-                lock: parent.join(format!(
-                    ".{}.materialize.lock",
-                    target.output_name.to_string_lossy()
-                )),
-                stage: stage.map(|stage| parent.join(&stage.name)),
-                cleanup_tombstone: Some(parent.join(tombstone)),
-            }
-        }
-        #[cfg(not(test))]
-        {
-            let _ = (target, stage, tombstone);
-            Self {}
+        let parent = target
+            .resolved
+            .parent()
+            .expect("validated output has a parent");
+        Self {
+            output: target.resolved.clone(),
+            lock: parent.join(format!(
+                ".{}.materialize.lock",
+                target.output_name.to_string_lossy()
+            )),
+            stage: stage.map(|stage| parent.join(&stage.name)),
+            cleanup_tombstone: Some(parent.join(tombstone)),
         }
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(
+    unix,
+    any(
+        not(test),
+        not(any(target_vendor = "apple", target_os = "linux", target_os = "android"))
+    )
+))]
+impl HookPaths {
+    fn new(target: &OutputTarget, stage: Option<&StageObject>) -> Self {
+        let _ = (target, stage);
+        Self
+    }
+
+    fn with_stage_name(target: &OutputTarget, stage_name: &OsStr) -> Self {
+        let _ = (target, stage_name);
+        Self
+    }
+
+    fn with_cleanup_tombstone(
+        target: &OutputTarget,
+        stage: Option<&StageObject>,
+        tombstone: &OsStr,
+    ) -> Self {
+        let _ = (target, stage, tombstone);
+        Self
+    }
+}
+
+#[cfg(all(
+    test,
+    unix,
+    any(target_vendor = "apple", target_os = "linux", target_os = "android")
+))]
 type TransactionTestHook = Box<dyn FnMut(TransactionHookPoint, &HookPaths) -> Result<(), String>>;
 
-#[cfg(all(test, unix))]
+#[cfg(all(
+    test,
+    unix,
+    any(target_vendor = "apple", target_os = "linux", target_os = "android")
+))]
 thread_local! {
     static TRANSACTION_TEST_HOOK: std::cell::RefCell<Option<TransactionTestHook>> = const {
         std::cell::RefCell::new(None)
     };
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(
+    test,
+    unix,
+    any(target_vendor = "apple", target_os = "linux", target_os = "android")
+))]
 struct TransactionHookGuard;
 
-#[cfg(all(test, unix))]
+#[cfg(all(
+    test,
+    unix,
+    any(target_vendor = "apple", target_os = "linux", target_os = "android")
+))]
 impl Drop for TransactionHookGuard {
     fn drop(&mut self) {
         TRANSACTION_TEST_HOOK.with(|slot| {
@@ -390,7 +444,11 @@ impl Drop for TransactionHookGuard {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(
+    test,
+    unix,
+    any(target_vendor = "apple", target_os = "linux", target_os = "android")
+))]
 fn materialize_with_hook<F>(
     plan: &CompositionPlan,
     requested_output: &Path,
@@ -410,7 +468,11 @@ where
     materialize(plan, requested_output)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(
+    test,
+    unix,
+    any(target_vendor = "apple", target_os = "linux", target_os = "android")
+))]
 fn call_transaction_hook(point: TransactionHookPoint, paths: &HookPaths) -> Result<(), String> {
     TRANSACTION_TEST_HOOK.with(|slot| {
         if let Some(hook) = slot.borrow_mut().as_deref_mut() {
@@ -421,7 +483,13 @@ fn call_transaction_hook(point: TransactionHookPoint, paths: &HookPaths) -> Resu
     })
 }
 
-#[cfg(all(not(test), unix))]
+#[cfg(all(
+    unix,
+    any(
+        not(test),
+        not(any(target_vendor = "apple", target_os = "linux", target_os = "android"))
+    )
+))]
 fn call_transaction_hook(_point: TransactionHookPoint, _paths: &HookPaths) -> Result<(), String> {
     Ok(())
 }
@@ -653,6 +721,7 @@ struct OldArtifact {
 struct SetupFailure {
     context: String,
     recovery_paths: Vec<PathBuf>,
+    observed_unverified_paths: Vec<PathBuf>,
 }
 
 #[cfg(unix)]
@@ -661,6 +730,19 @@ impl SetupFailure {
         Self {
             context,
             recovery_paths: Vec::new(),
+            observed_unverified_paths: Vec::new(),
+        }
+    }
+
+    fn unverified<'a>(
+        context: String,
+        parent: &ParentContext,
+        names: impl IntoIterator<Item = &'a OsStr>,
+    ) -> Self {
+        Self {
+            context,
+            recovery_paths: Vec::new(),
+            observed_unverified_paths: observe_unverified_paths(parent, names),
         }
     }
 }
@@ -695,17 +777,39 @@ fn setup_failure_error(
     target: &OutputTarget,
     mut failure: SetupFailure,
 ) -> MaterializationError {
-    if failure.recovery_paths.is_empty() {
+    if failure.recovery_paths.is_empty() && failure.observed_unverified_paths.is_empty() {
         return MaterializationError::failed(stage, &target.resolved, failure.context);
     }
     sort_paths(&mut failure.recovery_paths);
+    sort_paths(&mut failure.observed_unverified_paths);
+    let context = setup_failure_context(failure.context, &failure.observed_unverified_paths);
     MaterializationError::RollbackFailed {
         stage,
-        context: format!("{}: {}", target.resolved.display(), failure.context),
+        context: format!("{}: {context}", target.resolved.display()),
         guidance: "preserve and inspect the listed recovery paths; do not retry or overwrite them"
             .to_owned(),
         recovery_paths: failure.recovery_paths,
     }
+}
+
+#[cfg(unix)]
+fn setup_failure_context(context: String, observed_unverified_paths: &[PathBuf]) -> String {
+    if observed_unverified_paths.is_empty() {
+        return context;
+    }
+    let label = if observed_unverified_paths.len() == 1 {
+        "path"
+    } else {
+        "paths"
+    };
+    let paths = observed_unverified_paths
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "{context}; observed unverified setup {label} (non-removable): {paths}; retry is blocked until the observed path is verified and removed manually"
+    )
 }
 
 #[cfg(unix)]
@@ -755,7 +859,10 @@ fn materialize_unix(
     }
     let stage = match allocate_stage(&parent, &target, &lock, plan.store()) {
         Ok(stage) => stage,
-        Err(failure) if failure.recovery_paths.is_empty() => {
+        Err(failure)
+            if failure.recovery_paths.is_empty()
+                && failure.observed_unverified_paths.is_empty() =>
+        {
             return finish_before_publish_failure(
                 MaterializationStage::StageWrite,
                 failure.context,
@@ -772,15 +879,11 @@ fn materialize_unix(
                 lock.identity,
                 IdentityKind::File,
             ));
-            sort_paths(&mut failure.recovery_paths);
-            return Err(MaterializationError::RollbackFailed {
-                stage: MaterializationStage::StageWrite,
-                context: format!("{}: {}", target.resolved.display(), failure.context),
-                guidance:
-                    "preserve and inspect the listed recovery paths; do not retry or overwrite them"
-                        .to_owned(),
-                recovery_paths: failure.recovery_paths,
-            });
+            return Err(setup_failure_error(
+                MaterializationStage::StageWrite,
+                &target,
+                failure,
+            ));
         }
     };
 
@@ -1480,17 +1583,21 @@ fn acquire_lock(
         TransactionHookPoint::BeforeLockCreatedMetadata,
         &HookPaths::new(target, None),
     ) {
-        return Err(SetupFailure::cleaned(context));
-    }
-    let created = file.metadata().map_err(|error| SetupFailure {
-        context: format!("inspect created lock handle: {error}"),
-        recovery_paths: Vec::new(),
-    })?;
-    let created_identity =
-        Identity::capture(&created, IdentityKind::File).map_err(|context| SetupFailure {
+        return Err(SetupFailure::unverified(
             context,
-            recovery_paths: Vec::new(),
-        })?;
+            parent,
+            [name.as_os_str()],
+        ));
+    }
+    let created = file.metadata().map_err(|error| {
+        SetupFailure::unverified(
+            format!("inspect created lock handle: {error}"),
+            parent,
+            [name.as_os_str()],
+        )
+    })?;
+    let created_identity = Identity::capture(&created, IdentityKind::File)
+        .map_err(|context| SetupFailure::unverified(context, parent, [name.as_os_str()]))?;
     let setup = (|| {
         call_transaction_hook(
             TransactionHookPoint::AfterLockPathCreate,
@@ -1541,6 +1648,7 @@ fn acquire_lock(
                 Err(cleanup) => Err(SetupFailure {
                     context: format!("{context}; cleanup created lock: {}", cleanup.context),
                     recovery_paths: cleanup.recovery_paths,
+                    observed_unverified_paths: Vec::new(),
                 }),
             };
         }
@@ -1564,6 +1672,7 @@ fn allocate_stage(
         lock.verify_at(parent).map_err(|context| SetupFailure {
             context,
             recovery_paths: locate_identity_paths(parent, lock.identity, IdentityKind::File),
+            observed_unverified_paths: Vec::new(),
         })?;
         let suffix = transaction_suffix(attempt);
         let name = OsString::from(format!(".{store}.stage-{suffix}"));
@@ -1574,7 +1683,9 @@ fn allocate_stage(
         {
             continue;
         }
-        match parent.directory.create_dir(&name) {
+        let mut directory_builder = DirBuilder::new();
+        directory_builder.mode(0o700);
+        match parent.directory.create_dir_with(&name, &directory_builder) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => {
@@ -1587,21 +1698,21 @@ fn allocate_stage(
             TransactionHookPoint::BeforeStageCreatedMetadata,
             &HookPaths::with_stage_name(target, &name),
         ) {
-            return Err(SetupFailure::cleaned(context));
-        }
-        let created_metadata =
-            parent
-                .directory
-                .symlink_metadata(&name)
-                .map_err(|error| SetupFailure {
-                    context: format!("inspect created sibling stage: {error}"),
-                    recovery_paths: Vec::new(),
-                })?;
-        let created_identity = Identity::capture(&created_metadata, IdentityKind::Directory)
-            .map_err(|context| SetupFailure {
+            return Err(SetupFailure::unverified(
                 context,
-                recovery_paths: Vec::new(),
-            })?;
+                parent,
+                [name.as_os_str()],
+            ));
+        }
+        let created_metadata = parent.directory.symlink_metadata(&name).map_err(|error| {
+            SetupFailure::unverified(
+                format!("inspect created sibling stage: {error}"),
+                parent,
+                [name.as_os_str()],
+            )
+        })?;
+        let created_identity = Identity::capture(&created_metadata, IdentityKind::Directory)
+            .map_err(|context| SetupFailure::unverified(context, parent, [name.as_os_str()]))?;
         let setup = (|| {
             call_transaction_hook(
                 TransactionHookPoint::AfterStagePathCreate,
@@ -1664,6 +1775,7 @@ fn allocate_stage(
                 Err(SetupFailure {
                     context: format!("{context}; cleanup stopped because lock proof failed"),
                     recovery_paths,
+                    observed_unverified_paths: Vec::new(),
                 })
             }
             Err(context) => match cleanup_created_directory(parent, &name, created_identity) {
@@ -1671,6 +1783,7 @@ fn allocate_stage(
                 Err(cleanup) => Err(SetupFailure {
                     context: format!("{context}; cleanup created stage: {}", cleanup.context),
                     recovery_paths: cleanup.recovery_paths,
+                    observed_unverified_paths: Vec::new(),
                 }),
             },
         };
@@ -2858,13 +2971,15 @@ where
     I: IntoIterator<Item = N>,
     N: AsRef<OsStr>,
 {
-    let unproven_conflicts = observed_names
+    let observed_names = observed_names
         .into_iter()
-        .filter(|name| {
-            parent
-                .directory
-                .symlink_metadata(name.as_ref())
-                .map_or_else(|error| error.kind() != io::ErrorKind::NotFound, |_| true)
+        .map(|name| name.as_ref().to_os_string())
+        .collect::<BTreeSet<_>>();
+    let unproven_conflicts = observed_names
+        .iter()
+        .filter(|name| match parent.directory.symlink_metadata(name) {
+            Ok(metadata) => identity.verify_object(&metadata, kind).is_err(),
+            Err(error) => error.kind() != io::ErrorKind::NotFound,
         })
         .count();
     let context = context.into();
@@ -2903,6 +3018,23 @@ fn locate_identity_paths(
             paths.push(parent.absolute(&name));
         }
     }
+    sort_paths(&mut paths);
+    paths
+}
+
+#[cfg(unix)]
+fn observe_unverified_paths<'a>(
+    parent: &ParentContext,
+    names: impl IntoIterator<Item = &'a OsStr>,
+) -> Vec<PathBuf> {
+    let mut paths = names
+        .into_iter()
+        .filter_map(|name| match parent.directory.symlink_metadata(name) {
+            Ok(_) => Some(parent.absolute(name)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(_) => Some(parent.absolute(name)),
+        })
+        .collect::<Vec<_>>();
     sort_paths(&mut paths);
     paths
 }
@@ -3287,7 +3419,35 @@ fn sort_paths(paths: &mut Vec<PathBuf>) {
     paths.extend(unique);
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(
+    test,
+    unix,
+    not(any(target_vendor = "apple", target_os = "linux", target_os = "android"))
+))]
+mod unsupported_unix_tests {
+    use super::*;
+
+    #[test]
+    fn platform_guard_rejects_before_transaction_code_can_run() {
+        let requested = Path::new("dist/alpha-store");
+        let error = ensure_materialization_platform_supported(requested)
+            .expect_err("unsupported Unix must fail at the public entry guard");
+
+        assert_eq!(error.stage(), Some(MaterializationStage::Validate));
+        assert!(!error.committed());
+        assert!(error.recovery_paths().is_empty());
+        assert_eq!(
+            error.to_string(),
+            "materialize validate: dist/alpha-store: atomic no-replace transaction renames are unsupported on this platform"
+        );
+    }
+}
+
+#[cfg(all(
+    test,
+    unix,
+    any(target_vendor = "apple", target_os = "linux", target_os = "android")
+))]
 mod tests {
     use super::*;
     use crate::composition::plan::inspect_composition;
@@ -3380,29 +3540,6 @@ stores:
                 b"last-good\n"
             );
         }
-    }
-
-    #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
-    #[test]
-    fn unsupported_unix_rejects_before_parent_or_transaction_mutation() {
-        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
-
-        let fixture = Fixture::new();
-        let parent_hooks = std::sync::Arc::new(AtomicUsize::new(0));
-        let parent_hooks_hook = parent_hooks.clone();
-        let error = materialize_with_hook(&fixture.plan, &fixture.output(), move |point, _| {
-            if point == TransactionHookPoint::BeforeParentCreate {
-                parent_hooks_hook.fetch_add(1, AtomicOrdering::SeqCst);
-            }
-            Ok(())
-        })
-        .expect_err("unsupported Unix must reject materialization before mutation");
-
-        assert_eq!(error.stage(), Some(MaterializationStage::Validate));
-        assert_eq!(parent_hooks.load(AtomicOrdering::SeqCst), 0);
-        assert!(!fixture.root.join("dist").exists());
-        assert!(!fixture.output().exists());
-        assert!(error.recovery_paths().is_empty());
     }
 
     fn write(root: &Path, relative: &str, bytes: &[u8]) {
@@ -3529,7 +3666,7 @@ stores:
     }
 
     #[test]
-    fn lock_metadata_failure_before_identity_does_not_claim_unproven_path() {
+    fn lock_metadata_failure_before_identity_reports_unverified_residue_and_blocks_retry() {
         let fixture = Fixture::new();
         let error = materialize_with_hook(
             &fixture.plan,
@@ -3539,11 +3676,30 @@ stores:
         .expect_err("lock metadata failure before identity must retain the path");
 
         let lock = fixture.root.join("dist/.alpha-store.materialize.lock");
-        assert!(matches!(error, MaterializationError::Failed { .. }));
+        assert!(matches!(error, MaterializationError::RollbackFailed { .. }));
         assert_eq!(error.stage(), Some(MaterializationStage::Lock));
         assert!(error.recovery_paths().is_empty());
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "materialize lock: rollback failed: {}: injected BeforeLockCreatedMetadata; observed unverified setup path (non-removable): {}; retry is blocked until the observed path is verified and removed manually",
+                fixture.output().display(),
+                lock.display()
+            )
+        );
         assert!(lock.exists());
+        assert!(fs::read(&lock).unwrap().is_empty());
+        assert_eq!(
+            fs::metadata(&lock).unwrap().permissions().mode() & 0o7777,
+            0o600
+        );
         assert_eq!(sibling_paths(&fixture.root.join("dist")), vec![lock]);
+
+        let retry = materialize(&fixture.plan, fixture.output())
+            .expect_err("unverified lock residue must block retry");
+        assert!(matches!(retry, MaterializationError::Failed { .. }));
+        assert_eq!(retry.stage(), Some(MaterializationStage::Lock));
+        assert!(retry.to_string().contains("exclusive materialization lock"));
     }
 
     #[test]
@@ -3612,7 +3768,7 @@ stores:
     }
 
     #[test]
-    fn stage_metadata_failure_before_identity_does_not_claim_unproven_stage() {
+    fn stage_metadata_failure_before_identity_reports_unverified_residue_and_blocks_retry() {
         let fixture = Fixture::new();
         let captured = std::sync::Arc::new(std::sync::Mutex::new(None));
         let captured_hook = captured.clone();
@@ -3627,12 +3783,43 @@ stores:
 
         let stage = captured.lock().unwrap().clone().expect("captured stage");
         let lock = fixture.root.join("dist/.alpha-store.materialize.lock");
-        assert!(matches!(error, MaterializationError::Failed { .. }));
+        assert!(matches!(error, MaterializationError::RollbackFailed { .. }));
         assert_eq!(error.stage(), Some(MaterializationStage::StageWrite));
-        assert!(error.recovery_paths().is_empty());
+        assert_eq!(error.recovery_paths(), std::slice::from_ref(&lock));
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "materialize stage-write: rollback failed: {}: injected stage metadata failure before identity; observed unverified setup path (non-removable): {}; retry is blocked until the observed path is verified and removed manually",
+                fixture.output().display(),
+                stage.display()
+            )
+        );
         assert!(stage.exists());
-        assert!(!lock.exists());
-        assert_eq!(sibling_paths(&fixture.root.join("dist")), vec![stage]);
+        assert!(fs::read_dir(&stage).unwrap().next().is_none());
+        assert_eq!(
+            fs::metadata(&stage).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+        assert_eq!(
+            fs::read_to_string(&lock).unwrap(),
+            format!("{}\n", std::process::id())
+        );
+        assert_eq!(
+            fs::metadata(&lock).unwrap().permissions().mode() & 0o7777,
+            0o600
+        );
+        let mut expected_inventory = vec![stage, lock];
+        expected_inventory.sort();
+        assert_eq!(
+            sibling_paths(&fixture.root.join("dist")),
+            expected_inventory
+        );
+
+        let retry = materialize(&fixture.plan, fixture.output())
+            .expect_err("unverified stage residue and proven lock must block retry");
+        assert!(matches!(retry, MaterializationError::Failed { .. }));
+        assert_eq!(retry.stage(), Some(MaterializationStage::Lock));
+        assert!(retry.to_string().contains("exclusive materialization lock"));
     }
 
     #[test]
@@ -4483,6 +4670,10 @@ stores:
         .expect_err("pre-deletion backup sync failure must report cleanup warning");
 
         assert!(error.committed());
+        assert_eq!(
+            error.to_string(),
+            "materialize cleanup after commit: backup: injected BeforeBackupCleanupMutationSync"
+        );
         assert_eq!(error.recovery_paths().len(), 1);
         assert!(error.recovery_paths()[0].exists());
         assert!(
@@ -5071,6 +5262,10 @@ stores:
         let lock = fixture.root.join("dist/.alpha-store.materialize.lock");
         let moved = lock.with_extension("original-lock");
         assert_eq!(error.recovery_paths(), std::slice::from_ref(&moved));
+        assert_eq!(
+            error.to_string(),
+            "materialize cleanup after commit: lock: filesystem identity or mode changed; observed 1 unproven conflicting path(s) outside recovery targets"
+        );
         assert_eq!(
             fs::read(&lock).expect("read replacement lock"),
             replacement_bytes

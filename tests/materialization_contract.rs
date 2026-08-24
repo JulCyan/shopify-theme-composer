@@ -1,4 +1,7 @@
-#![cfg(unix)]
+#![cfg(all(
+    unix,
+    any(target_vendor = "apple", target_os = "linux", target_os = "android")
+))]
 
 use shopify_theme_composer::composition::materialize::{MaterializationStage, materialize};
 use shopify_theme_composer::composition::plan::{CompositionPlan, inspect_composition};
