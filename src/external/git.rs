@@ -209,6 +209,9 @@ fn canonical_absolute_path(bytes: &[u8], label: &str) -> Result<PathBuf, GitErro
     let canonical = raw
         .canonicalize()
         .map_err(|error| GitError::new(format!("canonicalize {label}: {error}")))?;
+    if raw != canonical {
+        return Err(GitError::new(format!("{label} is not canonical")));
+    }
     Ok(canonical)
 }
 
@@ -313,10 +316,19 @@ esac
                 OsString::from("FAKE_PROJECT_ROOT"),
                 root.as_os_str().to_owned(),
             ),
-            (OsString::from("FAKE_GIT_DIR"), git_dir.into_os_string()),
+            (
+                OsString::from("FAKE_GIT_DIR"),
+                git_dir
+                    .canonicalize()
+                    .expect("canonical fake git dir")
+                    .into_os_string(),
+            ),
             (
                 OsString::from("FAKE_COMMON_DIR"),
-                common_dir.into_os_string(),
+                common_dir
+                    .canonicalize()
+                    .expect("canonical fake common dir")
+                    .into_os_string(),
             ),
             (
                 OsString::from("FAKE_OBJECT_FORMAT"),
@@ -396,6 +408,62 @@ esac
                 canonical.display(),
                 common.display(),
             )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_git_dir_symlink_alias_even_when_it_resolves_to_the_same_directory() {
+        use std::os::unix::fs::symlink;
+
+        let repository = tempfile::tempdir().expect("create repository root");
+        let canonical = repository.path().canonicalize().expect("canonical root");
+        let (fake, _) = fake_git(&canonical, "sha1");
+        let alias = fake.path().join("git-dir-alias");
+        symlink(fake.path().join("git-dir"), &alias).expect("create git dir alias");
+        let mut test_environment = environment(fake.path());
+        set_environment(
+            &mut test_environment,
+            "FAKE_GIT_DIR",
+            alias.into_os_string(),
+        );
+
+        let error = resolve_repository_with_environment(&canonical, test_environment)
+            .expect_err("raw git dir alias must fail");
+
+        assert_eq!(error.category(), "patch-evaluator-unavailable");
+        assert!(
+            error.context.contains("git dir is not canonical"),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_common_dir_dotdot_alias_even_when_it_resolves_to_the_same_directory() {
+        let repository = tempfile::tempdir().expect("create repository root");
+        let canonical = repository.path().canonicalize().expect("canonical root");
+        let (fake, _) = fake_git(&canonical, "sha1");
+        fs::create_dir(fake.path().join("alias-component")).expect("create alias component");
+        let alias = fake
+            .path()
+            .join("alias-component")
+            .join("..")
+            .join("common-dir");
+        let mut test_environment = environment(fake.path());
+        set_environment(
+            &mut test_environment,
+            "FAKE_COMMON_DIR",
+            alias.into_os_string(),
+        );
+
+        let error = resolve_repository_with_environment(&canonical, test_environment)
+            .expect_err("raw common dir dotdot alias must fail");
+
+        assert_eq!(error.category(), "patch-evaluator-unavailable");
+        assert!(
+            error.context.contains("git common dir is not canonical"),
+            "{error}"
         );
     }
 

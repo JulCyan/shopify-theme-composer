@@ -9,11 +9,16 @@ use crate::evidence::{
 };
 use crate::external::git::{GitError, RepositoryIdentity};
 use crate::project::{ProjectStore, resolve_project_store};
+#[cfg(unix)]
+use cap_std::ambient_authority;
+#[cfg(unix)]
+use cap_std::fs::{Dir, Metadata};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs;
+#[cfg(unix)]
+use std::io::Read;
 use std::path::Path;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -221,7 +226,12 @@ where
         .map_err(|error| post_git_tree_error(error.category(), error.to_string(), &partial))?;
 
     let mut findings = Vec::new();
-    validate_frozen_store_json(&store_tree.files, &preliminary_store_json, &mut findings)?;
+    validate_frozen_store_json(&store_tree.files, &preliminary_store_json, &mut findings).map_err(
+        |error| {
+            let category = error.category().to_owned();
+            error.with_fallback_evidence(|| partial(&category))
+        },
+    )?;
     let source_paths = source
         .files
         .iter()
@@ -390,19 +400,91 @@ where
     PlanError::with_evidence(category, context, partial(category))
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PreliminaryHookPoint {
+    ThemeConfigOpen,
+    ThemeFileOpen,
+    StoreDirectoryRecursion,
+    StoreJsonRead,
+}
+
+#[cfg(test)]
+type PreliminaryTestHook = Box<dyn FnMut(PreliminaryHookPoint, &str)>;
+
+#[cfg(test)]
+thread_local! {
+    static PRELIMINARY_TEST_HOOK: std::cell::RefCell<Option<PreliminaryTestHook>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn with_preliminary_hook<T, F, R>(hook: F, run: R) -> T
+where
+    F: FnMut(PreliminaryHookPoint, &str) + 'static,
+    R: FnOnce() -> T,
+{
+    PRELIMINARY_TEST_HOOK.with(|slot| {
+        assert!(
+            slot.borrow().is_none(),
+            "preliminary test hook already installed"
+        );
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+    let result = run();
+    PRELIMINARY_TEST_HOOK.with(|slot| {
+        let _ = slot.borrow_mut().take();
+    });
+    result
+}
+
+#[cfg(test)]
+fn call_preliminary_hook(point: PreliminaryHookPoint, relative: &str) {
+    PRELIMINARY_TEST_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_deref_mut() {
+            hook(point, relative);
+        }
+    });
+}
+
 fn preliminary_theme_identity(source_root: &Path) -> Result<ThemeIdentity, PlanError> {
-    let path = source_root.join("config/settings_schema.json");
-    let metadata = fs::symlink_metadata(&path)
-        .map_err(|error| PlanError::new("theme-identity-invalid", error.to_string()))?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
+    #[cfg(not(unix))]
+    {
+        let _ = source_root;
         return Err(PlanError::new(
             "theme-identity-invalid",
-            "src/config/settings_schema.json must be a regular file",
+            "equivalent filesystem identity is unsupported",
         ));
     }
-    let bytes = fs::read(&path)
-        .map_err(|error| PlanError::new("theme-identity-invalid", error.to_string()))?;
-    parse_theme_identity(&bytes)
+
+    #[cfg(unix)]
+    with_preliminary_root(source_root, "theme-identity-invalid", |source| {
+        with_preliminary_directory(
+            source,
+            "config",
+            "config",
+            "theme-identity-invalid",
+            || {
+                #[cfg(test)]
+                call_preliminary_hook(PreliminaryHookPoint::ThemeConfigOpen, "config");
+            },
+            |config| {
+                let bytes = read_preliminary_file(
+                    config,
+                    "settings_schema.json",
+                    "config/settings_schema.json",
+                    "theme-identity-invalid",
+                    || {
+                        #[cfg(test)]
+                        call_preliminary_hook(
+                            PreliminaryHookPoint::ThemeFileOpen,
+                            "config/settings_schema.json",
+                        );
+                    },
+                )?;
+                parse_theme_identity(&bytes)
+            },
+        )
+    })
 }
 
 fn parse_theme_identity(bytes: &[u8]) -> Result<ThemeIdentity, PlanError> {
@@ -472,79 +554,348 @@ fn verify_theme_identity(
 }
 
 fn validate_preliminary_root(root: &Path, category: &str) -> Result<(), PlanError> {
-    let metadata = fs::symlink_metadata(root)
-        .map_err(|error| PlanError::new(category, format!("root: {error}")))?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+    #[cfg(not(unix))]
+    {
+        let _ = root;
+        return Err(PlanError::new(
+            category,
+            "equivalent filesystem identity is unsupported",
+        ));
+    }
+
+    #[cfg(unix)]
+    with_preliminary_root(root, category, |directory| {
+        let entries = directory
+            .entries()
+            .map_err(|error| preliminary_io_error(category, "root", "list", error))?;
+        let names = entries
+            .map(|entry| {
+                entry
+                    .map(|entry| entry.file_name())
+                    .map_err(|error| preliminary_io_error(category, "root", "read entry", error))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        for name in names {
+            let segment = name
+                .to_str()
+                .ok_or_else(|| PlanError::new(category, "non-UTF-8 top-level entry"))?;
+            if !ALLOWED_ROOTS.contains(&segment) {
+                return Err(PlanError::new(
+                    category,
+                    format!("{segment}: invalid top-level Shopify root"),
+                ));
+            }
+            with_preliminary_directory(directory, &name, segment, category, || {}, |_| Ok(()))?;
+        }
+        Ok(())
+    })
+}
+
+fn preliminary_store_json(root: &Path) -> Result<BTreeMap<String, String>, PlanError> {
+    #[cfg(not(unix))]
+    {
+        let _ = root;
+        return Err(PlanError::new(
+            "store-layer-invalid",
+            "equivalent filesystem identity is unsupported",
+        ));
+    }
+
+    #[cfg(unix)]
+    with_preliminary_root(root, "store-layer-invalid", |directory| {
+        let mut files = BTreeMap::new();
+        scan_preliminary_store_json(directory, "", &mut files)?;
+        Ok(files)
+    })
+}
+
+#[cfg(unix)]
+fn scan_preliminary_store_json(
+    directory: &Dir,
+    parent: &str,
+    files: &mut BTreeMap<String, String>,
+) -> Result<(), PlanError> {
+    let entries = directory
+        .entries()
+        .map_err(|error| preliminary_io_error("store-layer-invalid", parent, "list", error))?;
+    let names = entries
+        .map(|entry| {
+            entry.map(|entry| entry.file_name()).map_err(|error| {
+                preliminary_io_error("store-layer-invalid", parent, "read entry", error)
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    for name in names {
+        let Some(segment) = name.to_str() else {
+            // Nested static path defects are diagnosed by the post-Git freeze.
+            continue;
+        };
+        let relative = preliminary_join_path(parent, segment);
+        let metadata = directory.symlink_metadata(&name).map_err(|error| {
+            preliminary_io_error("store-layer-invalid", &relative, "inspect", error)
+        })?;
+        if metadata.is_symlink() {
+            // Do not follow static nested symlinks before Git availability is known.
+            continue;
+        }
+        if metadata.is_dir() {
+            with_preliminary_directory(
+                directory,
+                &name,
+                &relative,
+                "store-layer-invalid",
+                || {
+                    #[cfg(test)]
+                    call_preliminary_hook(PreliminaryHookPoint::StoreDirectoryRecursion, &relative);
+                },
+                |child| scan_preliminary_store_json(child, &relative, files),
+            )?;
+        } else if metadata.is_file() && segment.ends_with(".json") {
+            let bytes =
+                read_preliminary_file(directory, &name, &relative, "store-layer-invalid", || {
+                    #[cfg(test)]
+                    call_preliminary_hook(PreliminaryHookPoint::StoreJsonRead, &relative);
+                })?;
+            serde_json::from_slice::<Value>(&bytes).map_err(|error| {
+                PlanError::new("store-json-invalid", format!("{relative}: {error}"))
+            })?;
+            files.insert(relative, hex_digest(&bytes));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn with_preliminary_root<T, F>(root: &Path, category: &str, action: F) -> Result<T, PlanError>
+where
+    F: FnOnce(&Dir) -> Result<T, PlanError>,
+{
+    let before = std::fs::symlink_metadata(root)
+        .map(Metadata::from_just_metadata)
+        .map_err(|error| preliminary_io_error(category, "root", "inspect", error))?;
+    if before.is_symlink() || !before.is_dir() {
         return Err(PlanError::new(
             category,
             "root must be a non-symlink directory",
         ));
     }
-    for entry in fs::read_dir(root)
-        .map_err(|error| PlanError::new(category, format!("list root: {error}")))?
-    {
-        let entry = entry.map_err(|error| PlanError::new(category, error.to_string()))?;
-        let name = entry
-            .file_name()
-            .into_string()
-            .map_err(|_| PlanError::new(category, "non-UTF-8 top-level entry"))?;
-        let kind = entry
-            .file_type()
-            .map_err(|error| PlanError::new(category, error.to_string()))?;
-        if !ALLOWED_ROOTS.contains(&name.as_str()) || !kind.is_dir() || kind.is_symlink() {
-            return Err(PlanError::new(
-                category,
-                format!("{name}: invalid top-level Shopify root"),
-            ));
-        }
+    let opened = Dir::open_ambient_dir(root, ambient_authority())
+        .map_err(|error| preliminary_io_error(category, "root", "open", error))?;
+    let opened_metadata = opened
+        .dir_metadata()
+        .map_err(|error| preliminary_io_error(category, "root", "inspect opened handle", error))?;
+    preliminary_same_metadata(&before, &opened_metadata).map_err(|reason| {
+        PlanError::new(category, format!("root: changed during open: {reason}"))
+    })?;
+    let current = std::fs::symlink_metadata(root)
+        .map(Metadata::from_just_metadata)
+        .map_err(|error| preliminary_io_error(category, "root", "verify path", error))?;
+    preliminary_same_metadata(&before, &current).map_err(|reason| {
+        PlanError::new(
+            category,
+            format!("root: path changed during open: {reason}"),
+        )
+    })?;
+
+    let result = action(&opened);
+    let final_handle = opened
+        .dir_metadata()
+        .map_err(|error| preliminary_io_error(category, "root", "verify final handle", error))?;
+    let final_path = std::fs::symlink_metadata(root)
+        .map(Metadata::from_just_metadata)
+        .map_err(|error| preliminary_io_error(category, "root", "verify final path", error))?;
+    preliminary_same_metadata(&before, &final_handle)
+        .map_err(|reason| PlanError::new(category, format!("root: handle changed: {reason}")))?;
+    preliminary_same_metadata(&before, &final_path)
+        .map_err(|reason| PlanError::new(category, format!("root: path changed: {reason}")))?;
+    result
+}
+
+#[cfg(unix)]
+fn with_preliminary_directory<T, N, B, F>(
+    parent: &Dir,
+    name: N,
+    relative: &str,
+    category: &str,
+    before_open: B,
+    action: F,
+) -> Result<T, PlanError>
+where
+    N: AsRef<Path>,
+    B: FnOnce(),
+    F: FnOnce(&Dir) -> Result<T, PlanError>,
+{
+    let name = name.as_ref();
+    let before = parent
+        .symlink_metadata(name)
+        .map_err(|error| preliminary_io_error(category, relative, "inspect directory", error))?;
+    if before.is_symlink() || !before.is_dir() {
+        return Err(PlanError::new(
+            category,
+            format!("{relative}: directory must be regular and non-symlink"),
+        ));
+    }
+    before_open();
+    let opened = parent
+        .open_dir(name)
+        .map_err(|error| preliminary_io_error(category, relative, "open directory", error))?;
+    let opened_metadata = opened.dir_metadata().map_err(|error| {
+        preliminary_io_error(category, relative, "inspect directory handle", error)
+    })?;
+    preliminary_same_metadata(&before, &opened_metadata).map_err(|reason| {
+        PlanError::new(
+            category,
+            format!("{relative}: directory changed during open: {reason}"),
+        )
+    })?;
+    verify_preliminary_path(parent, name, &before, relative, category, "after open")?;
+
+    let result = action(&opened);
+    let final_handle = opened.dir_metadata().map_err(|error| {
+        preliminary_io_error(category, relative, "verify directory handle", error)
+    })?;
+    preliminary_same_metadata(&before, &final_handle).map_err(|reason| {
+        PlanError::new(
+            category,
+            format!("{relative}: directory handle changed: {reason}"),
+        )
+    })?;
+    verify_preliminary_path(parent, name, &before, relative, category, "after recursion")?;
+    result
+}
+
+#[cfg(unix)]
+fn read_preliminary_file<N, B>(
+    parent: &Dir,
+    name: N,
+    relative: &str,
+    category: &str,
+    before_open: B,
+) -> Result<Vec<u8>, PlanError>
+where
+    N: AsRef<Path>,
+    B: FnOnce(),
+{
+    let name = name.as_ref();
+    let before = parent
+        .symlink_metadata(name)
+        .map_err(|error| preliminary_io_error(category, relative, "inspect file", error))?;
+    if before.is_symlink() || !before.is_file() {
+        return Err(PlanError::new(
+            category,
+            format!("{relative}: file must be regular and non-symlink"),
+        ));
+    }
+    before_open();
+    let mut opened = parent
+        .open(name)
+        .map_err(|error| preliminary_io_error(category, relative, "open file", error))?;
+    let opened_metadata = opened
+        .metadata()
+        .map_err(|error| preliminary_io_error(category, relative, "inspect file handle", error))?;
+    preliminary_same_metadata(&before, &opened_metadata).map_err(|reason| {
+        PlanError::new(
+            category,
+            format!("{relative}: file changed during open: {reason}"),
+        )
+    })?;
+    verify_preliminary_path(parent, name, &before, relative, category, "before read")?;
+
+    let mut bytes = Vec::new();
+    let read_result = opened
+        .read_to_end(&mut bytes)
+        .map_err(|error| preliminary_io_error(category, relative, "read file", error));
+    let final_handle = opened
+        .metadata()
+        .map_err(|error| preliminary_io_error(category, relative, "verify file handle", error))?;
+    preliminary_same_metadata(&before, &final_handle).map_err(|reason| {
+        PlanError::new(
+            category,
+            format!("{relative}: file handle changed during read: {reason}"),
+        )
+    })?;
+    verify_preliminary_path(parent, name, &before, relative, category, "after read")?;
+    read_result?;
+    if bytes.len() as u64 != before.len() {
+        return Err(PlanError::new(
+            category,
+            format!("{relative}: file size changed during read"),
+        ));
+    }
+    Ok(bytes)
+}
+
+#[cfg(unix)]
+fn verify_preliminary_path<N>(
+    parent: &Dir,
+    name: N,
+    before: &Metadata,
+    relative: &str,
+    category: &str,
+    stage: &str,
+) -> Result<(), PlanError>
+where
+    N: AsRef<Path>,
+{
+    let current = parent
+        .symlink_metadata(name)
+        .map_err(|error| preliminary_io_error(category, relative, "verify current path", error))?;
+    preliminary_same_metadata(before, &current).map_err(|reason| {
+        PlanError::new(
+            category,
+            format!("{relative}: path changed {stage}: {reason}"),
+        )
+    })
+}
+
+#[cfg(unix)]
+fn preliminary_same_metadata(before: &Metadata, after: &Metadata) -> Result<(), &'static str> {
+    use cap_std::fs::MetadataExt;
+
+    if before.file_type() != after.file_type() {
+        return Err("type changed");
+    }
+    if before.dev() != after.dev() || before.ino() != after.ino() {
+        return Err("identity changed");
+    }
+    if before.mode() != after.mode() {
+        return Err("mode changed");
+    }
+    if before.size() != after.size() {
+        return Err("size changed");
+    }
+    if before.mtime() != after.mtime() || before.mtime_nsec() != after.mtime_nsec() {
+        return Err("mtime changed");
     }
     Ok(())
 }
 
-fn preliminary_store_json(root: &Path) -> Result<BTreeMap<String, String>, PlanError> {
-    let mut files = BTreeMap::new();
-    scan_preliminary_store_json(root, root, &mut files)?;
-    Ok(files)
+#[cfg(unix)]
+fn preliminary_io_error(
+    category: &str,
+    relative: &str,
+    action: &str,
+    error: std::io::Error,
+) -> PlanError {
+    PlanError::new(
+        category,
+        format!(
+            "{}: {action}: {error}",
+            if relative.is_empty() {
+                "root"
+            } else {
+                relative
+            }
+        ),
+    )
 }
 
-fn scan_preliminary_store_json(
-    root: &Path,
-    directory: &Path,
-    files: &mut BTreeMap<String, String>,
-) -> Result<(), PlanError> {
-    for entry in fs::read_dir(directory)
-        .map_err(|error| PlanError::new("store-layer-invalid", error.to_string()))?
-    {
-        let entry =
-            entry.map_err(|error| PlanError::new("store-layer-invalid", error.to_string()))?;
-        let kind = entry
-            .file_type()
-            .map_err(|error| PlanError::new("store-layer-invalid", error.to_string()))?;
-        if kind.is_symlink() {
-            continue;
-        }
-        if kind.is_dir() {
-            scan_preliminary_store_json(root, &entry.path(), files)?;
-        } else if kind.is_file() && entry.path().extension().is_some_and(|ext| ext == "json") {
-            let bytes = fs::read(entry.path())
-                .map_err(|error| PlanError::new("store-layer-invalid", error.to_string()))?;
-            serde_json::from_slice::<Value>(&bytes).map_err(|error| {
-                PlanError::new(
-                    "store-json-invalid",
-                    format!("{}: {error}", entry.path().display()),
-                )
-            })?;
-            let relative = entry
-                .path()
-                .strip_prefix(root)
-                .map_err(|error| PlanError::new("store-layer-invalid", error.to_string()))?
-                .to_str()
-                .ok_or_else(|| PlanError::new("store-layer-invalid", "non-UTF-8 store path"))?
-                .replace(std::path::MAIN_SEPARATOR, "/");
-            files.insert(relative, hex_digest(&bytes));
-        }
+fn preliminary_join_path(parent: &str, segment: &str) -> String {
+    if parent.is_empty() {
+        segment.to_owned()
+    } else {
+        format!("{parent}/{segment}")
     }
-    Ok(())
 }
 
 fn validate_frozen_store_json(
@@ -789,8 +1140,20 @@ esac
                 "FAKE_PROJECT_ROOT".into(),
                 project_root.as_os_str().to_owned(),
             ),
-            ("FAKE_GIT_DIR".into(), git_dir.into_os_string()),
-            ("FAKE_COMMON_DIR".into(), common_dir.into_os_string()),
+            (
+                "FAKE_GIT_DIR".into(),
+                git_dir
+                    .canonicalize()
+                    .expect("canonical plan fake git dir")
+                    .into_os_string(),
+            ),
+            (
+                "FAKE_COMMON_DIR".into(),
+                common_dir
+                    .canonicalize()
+                    .expect("canonical plan fake common dir")
+                    .into_os_string(),
+            ),
         ];
         (fixture, environment, record)
     }
@@ -826,6 +1189,131 @@ esac
             assert!(result.is_err(), "{stage} must fail");
             assert_eq!(calls.get(), 0, "{stage} must prevent Git startup");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preliminary_theme_rejects_same_inode_file_symlink_swap_before_read() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = fixture();
+        let source_root = fixture.path().join("src");
+        let public = source_root.join("config/settings_schema.json");
+        let outside = tempfile::tempdir().expect("create outside theme target");
+        let moved = outside.path().join("settings_schema.json");
+        let hook_public = public.clone();
+        let hook_moved = moved.clone();
+
+        let result = with_preliminary_hook(
+            move |point, relative| {
+                if point == PreliminaryHookPoint::ThemeFileOpen
+                    && relative == "config/settings_schema.json"
+                {
+                    fs::rename(&hook_public, &hook_moved).expect("move theme file outside");
+                    symlink(&hook_moved, &hook_public)
+                        .expect("replace theme file with same-inode symlink");
+                }
+            },
+            || preliminary_theme_identity(&source_root),
+        );
+
+        assert!(
+            result.is_err(),
+            "preliminary theme read must not follow a replacement symlink"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preliminary_theme_rejects_same_inode_config_ancestor_symlink_swap() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = fixture();
+        let source_root = fixture.path().join("src");
+        let public = source_root.join("config");
+        let outside = tempfile::tempdir().expect("create outside config target");
+        let moved = outside.path().join("config");
+        let hook_public = public.clone();
+        let hook_moved = moved.clone();
+
+        let result = with_preliminary_hook(
+            move |point, relative| {
+                if point == PreliminaryHookPoint::ThemeConfigOpen && relative == "config" {
+                    fs::rename(&hook_public, &hook_moved).expect("move config directory outside");
+                    symlink(&hook_moved, &hook_public)
+                        .expect("replace config directory with same-inode symlink");
+                }
+            },
+            || preliminary_theme_identity(&source_root),
+        );
+
+        assert!(
+            result.is_err(),
+            "preliminary theme read must verify its config ancestor capability"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preliminary_store_rejects_same_inode_json_symlink_swap_before_read() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = fixture();
+        let store_root = fixture.path().join("stores/alpha-store");
+        let public = store_root.join("templates/product.json");
+        let outside = tempfile::tempdir().expect("create outside store target");
+        let moved = outside.path().join("product.json");
+        let hook_public = public.clone();
+        let hook_moved = moved.clone();
+
+        let result = with_preliminary_hook(
+            move |point, relative| {
+                if point == PreliminaryHookPoint::StoreJsonRead
+                    && relative == "templates/product.json"
+                {
+                    fs::rename(&hook_public, &hook_moved).expect("move store JSON outside");
+                    symlink(&hook_moved, &hook_public)
+                        .expect("replace store JSON with same-inode symlink");
+                }
+            },
+            || preliminary_store_json(&store_root),
+        );
+
+        assert!(
+            result.is_err(),
+            "preliminary store JSON read must not follow a replacement symlink"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preliminary_store_rejects_same_inode_directory_symlink_swap_before_recursion() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = fixture();
+        let store_root = fixture.path().join("stores/alpha-store");
+        let public = store_root.join("templates");
+        let outside = tempfile::tempdir().expect("create outside store directory target");
+        let moved = outside.path().join("templates");
+        let hook_public = public.clone();
+        let hook_moved = moved.clone();
+
+        let result = with_preliminary_hook(
+            move |point, relative| {
+                if point == PreliminaryHookPoint::StoreDirectoryRecursion && relative == "templates"
+                {
+                    fs::rename(&hook_public, &hook_moved).expect("move store directory outside");
+                    symlink(&hook_moved, &hook_public)
+                        .expect("replace store directory with same-inode symlink");
+                }
+            },
+            || preliminary_store_json(&store_root),
+        );
+
+        assert!(
+            result.is_err(),
+            "preliminary store traversal must verify child directory capability"
+        );
     }
 
     #[cfg(unix)]
@@ -877,6 +1365,11 @@ esac
         let fixture = fixture();
         write(
             fixture.path(),
+            "overlays/templates/additive.json",
+            br#"{"managed":true}"#,
+        );
+        write(
+            fixture.path(),
             "overlays/templates/collection.json",
             br#"{"layer":"overlay"}"#,
         );
@@ -912,6 +1405,11 @@ esac
         );
         assert!(owner.runtime_sync_writable);
         assert_eq!(owner.blocked_reason, None);
+        assert_eq!(
+            owner.source_sha256,
+            "15f80dbcb8e2209606fcefd42d9655274f40cc1abb081d088b934cf98dfff32f"
+        );
+        assert_eq!(owner.source_mode, 0o100644);
         assert_eq!(plan.shopify_store(), "example.myshopify.com");
         let source_owner = plan
             .owners()
@@ -920,6 +1418,11 @@ esac
             .expect("source owner");
         assert_eq!(source_owner.layer.as_str(), "src");
         assert_eq!(source_owner.source_path, "src/assets/base.js");
+        assert_eq!(
+            source_owner.source_sha256,
+            "41cf6794ba4200b839c53531555f0f3998df4cbb01a4d5cb0b94e3ca5e23947d"
+        );
+        assert_eq!(source_owner.source_mode, 0o100644);
         assert!(!source_owner.runtime_sync_writable);
         assert_eq!(
             source_owner.blocked_reason.as_deref(),
@@ -932,11 +1435,33 @@ esac
             .expect("overlay owner");
         assert_eq!(overlay_owner.layer.as_str(), "overlays");
         assert_eq!(overlay_owner.source_path, "overlays/assets/additive.js");
+        assert_eq!(
+            overlay_owner.source_sha256,
+            "b4b33d2441645d4dd0a0694b5989a0a14a5cc22fe9865e6b7b7eae966e0de36c"
+        );
+        assert_eq!(overlay_owner.source_mode, 0o100644);
         assert!(!overlay_owner.runtime_sync_writable);
         assert_eq!(
             overlay_owner.blocked_reason.as_deref(),
             Some("non_json_runtime_sync_unsupported")
         );
+        let managed_json_owner = plan
+            .owners()
+            .iter()
+            .find(|owner| owner.runtime_path == "templates/additive.json")
+            .expect("managed additive JSON owner");
+        assert_eq!(managed_json_owner.layer, OwnerLayer::Overlays);
+        assert_eq!(
+            managed_json_owner.source_path,
+            "overlays/templates/additive.json"
+        );
+        assert_eq!(
+            managed_json_owner.source_sha256,
+            "38a9ceb975cbbf998295dc7388ba1e773d90435d3c37114ddd645b8d6fcdf3fe"
+        );
+        assert_eq!(managed_json_owner.source_mode, 0o100644);
+        assert!(managed_json_owner.runtime_sync_writable);
+        assert_eq!(managed_json_owner.blocked_reason, None);
         assert_eq!(
             plan.owners()
                 .iter()
@@ -1247,7 +1772,19 @@ esac
                         })
                 );
             } else {
-                assert!(error.is_err(), "{layer} drift must fail closed");
+                let blocked = error.expect_err("post-Git drift must fail closed");
+                assert_eq!(
+                    blocked.category(),
+                    if layer == "theme" {
+                        "theme-identity-invalid"
+                    } else {
+                        "store-layer-invalid"
+                    }
+                );
+                assert!(
+                    blocked.evidence().is_some(),
+                    "{layer} drift must preserve available partial evidence"
+                );
             }
         }
     }
