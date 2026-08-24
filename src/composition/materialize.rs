@@ -193,17 +193,23 @@ pub fn materialize(
     plan: &CompositionPlan,
     requested_output: impl AsRef<Path>,
 ) -> Result<MaterializationOutcome, MaterializationError> {
-    #[cfg(not(unix))]
+    #[cfg(not(all(
+        unix,
+        any(target_vendor = "apple", target_os = "linux", target_os = "android")
+    )))]
     {
         let _ = plan;
         return Err(MaterializationError::failed(
             MaterializationStage::Validate,
             requested_output.as_ref(),
-            "equivalent filesystem identity is unsupported on this platform",
+            "atomic no-replace transaction renames are unsupported on this platform",
         ));
     }
 
-    #[cfg(unix)]
+    #[cfg(all(
+        unix,
+        any(target_vendor = "apple", target_os = "linux", target_os = "android")
+    ))]
     materialize_unix(plan, requested_output.as_ref())
 }
 
@@ -243,13 +249,17 @@ enum TransactionHookPoint {
     BeforeStageFileWrite,
     BeforeStageSeal,
     BeforeBackup,
+    BeforeBackupRename,
     AfterBackupRenameBeforeVerify,
     AfterBackup,
     BeforePublish,
+    BeforePublishRename,
     AfterPublishRenameBeforeVerify,
     AfterPublish,
     BeforePublishedValidation,
     BeforeRestore,
+    BeforeRestoreRename,
+    BeforeQuarantineRename,
     BeforeStageCleanup,
     AfterStageCleanupVerify,
     AfterStageCleanupTombstoneVerify,
@@ -757,9 +767,11 @@ fn materialize_unix(
             );
         }
         Err(mut failure) => {
-            failure
-                .recovery_paths
-                .extend(existing_recovery_paths(&parent, [lock.name.as_os_str()]));
+            failure.recovery_paths.extend(locate_identity_paths(
+                &parent,
+                lock.identity,
+                IdentityKind::File,
+            ));
             sort_paths(&mut failure.recovery_paths);
             return Err(MaterializationError::RollbackFailed {
                 stage: MaterializationStage::StageWrite,
@@ -823,7 +835,12 @@ fn materialize_unix(
             None,
         );
     }
-    let old = match backup_existing_output(&parent, &target.output_name, &stage.backup_name) {
+    let old = match backup_existing_output(&parent, &target.output_name, &stage.backup_name, || {
+        call_transaction_hook(
+            TransactionHookPoint::BeforeBackupRename,
+            &HookPaths::new(&target, Some(&stage)),
+        )
+    }) {
         Ok(old) => old,
         Err(context) => {
             return finish_before_publish_failure(
@@ -855,12 +872,9 @@ fn materialize_unix(
         );
     }
 
-    if let Err(context) = verify_transaction(&parent, &lock, &stage, &stage.name)
-        .and_then(|()| {
-            old.as_ref()
-                .map_or(Ok(()), |old| verify_backup(&parent, &stage, old))
-        })
-        .and_then(|()| verify_transaction(&parent, &lock, &stage, &stage.name))
+    if let Err(context) = old
+        .as_ref()
+        .map_or(Ok(()), |old| verify_backup(&parent, &stage, old))
         .and_then(|()| {
             call_transaction_hook(
                 TransactionHookPoint::AfterBackup,
@@ -899,7 +913,12 @@ fn materialize_unix(
             old.as_ref(),
         );
     }
-    if let Err(context) = publish_stage(&parent, &stage, &target.output_name) {
+    if let Err(context) = publish_stage(&parent, &stage, &target.output_name, || {
+        call_transaction_hook(
+            TransactionHookPoint::BeforePublishRename,
+            &HookPaths::new(&target, Some(&stage)),
+        )
+    }) {
         return finish_before_publish_failure(
             MaterializationStage::Publish,
             context,
@@ -927,22 +946,19 @@ fn materialize_unix(
         );
     }
 
-    if let Err(context) = verify_transaction(&parent, &lock, &stage, &target.output_name)
-        .and_then(|()| {
-            call_transaction_hook(
-                TransactionHookPoint::AfterPublish,
-                &HookPaths::new(&target, Some(&stage)),
-            )
-        })
-        .and_then(|()| verify_transaction(&parent, &lock, &stage, &target.output_name))
-        .and_then(|()| {
-            call_transaction_hook(
-                TransactionHookPoint::BeforePublishedValidation,
-                &HookPaths::new(&target, Some(&stage)),
-            )
-        })
-        .and_then(|()| verify_transaction(&parent, &lock, &stage, &target.output_name))
-        .and_then(|()| seal_and_compare(&parent, &stage, &target.output_name, plan))
+    if let Err(context) = call_transaction_hook(
+        TransactionHookPoint::AfterPublish,
+        &HookPaths::new(&target, Some(&stage)),
+    )
+    .and_then(|()| verify_transaction(&parent, &lock, &stage, &target.output_name))
+    .and_then(|()| {
+        call_transaction_hook(
+            TransactionHookPoint::BeforePublishedValidation,
+            &HookPaths::new(&target, Some(&stage)),
+        )
+    })
+    .and_then(|()| verify_transaction(&parent, &lock, &stage, &target.output_name))
+    .and_then(|()| seal_and_compare(&parent, &stage, &target.output_name, plan))
     {
         return finish_after_publish_failure(
             MaterializationStage::PublishedValidation,
@@ -988,9 +1004,10 @@ fn materialize_unix(
         match backup_preflight {
             Err(context) => {
                 cleanup_errors.push(format!("backup: {context}"));
-                recovery_paths.extend(existing_recovery_paths(
+                recovery_paths.extend(locate_identity_paths(
                     &parent,
-                    [stage.backup_name.as_os_str()],
+                    old.identity,
+                    IdentityKind::Directory,
                 ));
             }
             Ok(()) => {
@@ -1046,7 +1063,11 @@ fn materialize_unix(
     match lock_preflight {
         Err(context) => {
             cleanup_errors.push(format!("lock: {context}"));
-            recovery_paths.extend(existing_recovery_paths(&parent, [lock.name.as_os_str()]));
+            recovery_paths.extend(locate_identity_paths(
+                &parent,
+                lock.identity,
+                IdentityKind::File,
+            ));
         }
         Ok(()) => {
             if let Err(failure) = remove_verified_lock(
@@ -1459,19 +1480,16 @@ fn acquire_lock(
         TransactionHookPoint::BeforeLockCreatedMetadata,
         &HookPaths::new(target, None),
     ) {
-        return Err(SetupFailure {
-            context,
-            recovery_paths: existing_recovery_paths(parent, [name.as_os_str()]),
-        });
+        return Err(SetupFailure::cleaned(context));
     }
     let created = file.metadata().map_err(|error| SetupFailure {
         context: format!("inspect created lock handle: {error}"),
-        recovery_paths: existing_recovery_paths(parent, [name.as_os_str()]),
+        recovery_paths: Vec::new(),
     })?;
     let created_identity =
         Identity::capture(&created, IdentityKind::File).map_err(|context| SetupFailure {
             context,
-            recovery_paths: existing_recovery_paths(parent, [name.as_os_str()]),
+            recovery_paths: Vec::new(),
         })?;
     let setup = (|| {
         call_transaction_hook(
@@ -1545,7 +1563,7 @@ fn allocate_stage(
         parent.verify().map_err(SetupFailure::cleaned)?;
         lock.verify_at(parent).map_err(|context| SetupFailure {
             context,
-            recovery_paths: existing_recovery_paths(parent, [lock.name.as_os_str()]),
+            recovery_paths: locate_identity_paths(parent, lock.identity, IdentityKind::File),
         })?;
         let suffix = transaction_suffix(attempt);
         let name = OsString::from(format!(".{store}.stage-{suffix}"));
@@ -1569,10 +1587,7 @@ fn allocate_stage(
             TransactionHookPoint::BeforeStageCreatedMetadata,
             &HookPaths::with_stage_name(target, &name),
         ) {
-            return Err(SetupFailure {
-                context,
-                recovery_paths: existing_recovery_paths(parent, [name.as_os_str()]),
-            });
+            return Err(SetupFailure::cleaned(context));
         }
         let created_metadata =
             parent
@@ -1580,12 +1595,12 @@ fn allocate_stage(
                 .symlink_metadata(&name)
                 .map_err(|error| SetupFailure {
                     context: format!("inspect created sibling stage: {error}"),
-                    recovery_paths: existing_recovery_paths(parent, [name.as_os_str()]),
+                    recovery_paths: Vec::new(),
                 })?;
         let created_identity = Identity::capture(&created_metadata, IdentityKind::Directory)
             .map_err(|context| SetupFailure {
                 context,
-                recovery_paths: existing_recovery_paths(parent, [name.as_os_str()]),
+                recovery_paths: Vec::new(),
             })?;
         let setup = (|| {
             call_transaction_hook(
@@ -1637,13 +1652,20 @@ fn allocate_stage(
         })();
         return match setup {
             Ok(stage) => Ok(stage),
-            Err(context) if lock.verify_at(parent).is_err() => Err(SetupFailure {
-                context: format!("{context}; cleanup stopped because lock proof failed"),
-                recovery_paths: existing_recovery_paths(
+            Err(context) if lock.verify_at(parent).is_err() => {
+                let mut recovery_paths =
+                    locate_identity_paths(parent, created_identity, IdentityKind::Directory);
+                recovery_paths.extend(locate_identity_paths(
                     parent,
-                    [name.as_os_str(), lock.name.as_os_str()],
-                ),
-            }),
+                    lock.identity,
+                    IdentityKind::File,
+                ));
+                sort_paths(&mut recovery_paths);
+                Err(SetupFailure {
+                    context: format!("{context}; cleanup stopped because lock proof failed"),
+                    recovery_paths,
+                })
+            }
             Err(context) => match cleanup_created_directory(parent, &name, created_identity) {
                 Ok(()) => Err(SetupFailure::cleaned(context)),
                 Err(cleanup) => Err(SetupFailure {
@@ -1906,11 +1928,15 @@ fn verify_exact_artifact_modes(
 }
 
 #[cfg(unix)]
-fn backup_existing_output(
+fn backup_existing_output<F>(
     parent: &ParentContext,
     output_name: &OsStr,
     backup_name: &OsStr,
-) -> Result<Option<OldArtifact>, String> {
+    before_rename: F,
+) -> Result<Option<OldArtifact>, String>
+where
+    F: FnOnce() -> Result<(), String>,
+{
     parent.verify()?;
     if object_exists(&parent.directory, backup_name)? {
         return Err("reserved backup recovery path is occupied".to_owned());
@@ -1935,9 +1961,8 @@ fn backup_existing_output(
         .symlink_metadata(output_name)
         .map_err(|error| format!("verify prior output root: {error}"))?;
     identity.verify(&current, IdentityKind::Directory)?;
-    parent
-        .directory
-        .rename(output_name, &parent.directory, backup_name)
+    before_rename()?;
+    rename_noreplace(parent, output_name, backup_name)
         .map_err(|error| format!("rename prior output to backup: {error}"))?;
     Ok(Some(OldArtifact {
         identity,
@@ -1966,18 +1991,21 @@ fn verify_backup(
 }
 
 #[cfg(unix)]
-fn publish_stage(
+fn publish_stage<F>(
     parent: &ParentContext,
     stage: &StageObject,
     output_name: &OsStr,
-) -> Result<(), String> {
+    before_rename: F,
+) -> Result<(), String>
+where
+    F: FnOnce() -> Result<(), String>,
+{
     stage.verify_at(parent, &stage.name)?;
     if object_exists(&parent.directory, output_name)? {
         return Err("output path became occupied before publish".to_owned());
     }
-    parent
-        .directory
-        .rename(&stage.name, &parent.directory, output_name)
+    before_rename()?;
+    rename_noreplace(parent, &stage.name, output_name)
         .map_err(|error| format!("rename stage to output: {error}"))?;
     Ok(())
 }
@@ -1993,12 +2021,7 @@ fn finish_before_publish_failure(
     old: Option<&OldArtifact>,
 ) -> Result<MaterializationOutcome, MaterializationError> {
     if let Err(error) = lock.verify_at(parent) {
-        let mut names = vec![lock.name.as_os_str(), target.output_name.as_os_str()];
-        if let Some(stage) = stage {
-            names.push(stage.name.as_os_str());
-            names.push(stage.backup_name.as_os_str());
-        }
-        let recovery_paths = existing_recovery_paths(parent, names);
+        let recovery_paths = transaction_recovery_paths(parent, lock, stage, old);
         return Err(MaterializationError::RollbackFailed {
             stage: stage_name,
             context: format!(
@@ -2023,15 +2046,7 @@ fn finish_before_publish_failure(
         )
     {
         let stage = stage.expect("backup requires allocated stage");
-        let recovery_paths = existing_recovery_paths(
-            parent,
-            [
-                &stage.backup_name,
-                &stage.name,
-                &lock.name,
-                target.output_name.as_os_str(),
-            ],
-        );
+        let recovery_paths = transaction_recovery_paths(parent, lock, Some(stage), Some(old));
         return Err(MaterializationError::RollbackFailed {
             stage: stage_name,
             context: format!(
@@ -2054,8 +2069,7 @@ fn finish_before_publish_failure(
             })
             .and_then(|()| verify_transaction(parent, lock, stage, &stage.name));
         if let Err(error) = cleanup_preflight {
-            let recovery_paths =
-                existing_recovery_paths(parent, [stage.name.as_os_str(), lock.name.as_os_str()]);
+            let recovery_paths = transaction_recovery_paths(parent, lock, Some(stage), None);
             return Err(rollback_cleanup_error(
                 stage_name,
                 target,
@@ -2087,9 +2101,11 @@ fn finish_before_publish_failure(
                 || Ok(()),
             ),
         ) {
-            failure
-                .recovery_paths
-                .extend(existing_recovery_paths(parent, [lock.name.as_os_str()]));
+            failure.recovery_paths.extend(locate_identity_paths(
+                parent,
+                lock.identity,
+                IdentityKind::File,
+            ));
             return Err(rollback_cleanup_error(
                 stage_name,
                 target,
@@ -2111,7 +2127,7 @@ fn finish_before_publish_failure(
             &context,
             "remove lock",
             &error,
-            existing_recovery_paths(parent, [lock.name.as_os_str()]),
+            locate_identity_paths(parent, lock.identity, IdentityKind::File),
         ));
     }
     if let Err(failure) = remove_verified_lock(
@@ -2186,15 +2202,7 @@ fn finish_after_publish_failure(
     old: Option<&OldArtifact>,
 ) -> Result<MaterializationOutcome, MaterializationError> {
     if let Err(error) = lock.verify_at(parent) {
-        let recovery_paths = existing_recovery_paths(
-            parent,
-            [
-                &lock.name,
-                &stage.backup_name,
-                &stage.quarantine_name,
-                target.output_name.as_os_str(),
-            ],
-        );
+        let recovery_paths = transaction_recovery_paths(parent, lock, Some(stage), old);
         return Err(MaterializationError::RollbackFailed {
             stage: stage_name,
             context: format!(
@@ -2207,16 +2215,8 @@ fn finish_after_publish_failure(
             recovery_paths,
         });
     }
-    if let Err(error) = quarantine_published(parent, &target.output_name, lock, stage) {
-        let recovery_paths = existing_recovery_paths(
-            parent,
-            [
-                target.output_name.as_os_str(),
-                &stage.quarantine_name,
-                &stage.backup_name,
-                &lock.name,
-            ],
-        );
+    if let Err(error) = quarantine_published(parent, target, &target.output_name, lock, stage) {
+        let recovery_paths = transaction_recovery_paths(parent, lock, Some(stage), old);
         return Err(MaterializationError::RollbackFailed {
             stage: stage_name,
             context: format!(
@@ -2240,15 +2240,7 @@ fn finish_after_publish_failure(
             old,
         )
     {
-        let recovery_paths = existing_recovery_paths(
-            parent,
-            [
-                &stage.backup_name,
-                &stage.quarantine_name,
-                &lock.name,
-                target.output_name.as_os_str(),
-            ],
-        );
+        let recovery_paths = transaction_recovery_paths(parent, lock, Some(stage), Some(old));
         return Err(MaterializationError::RollbackFailed {
             stage: stage_name,
             context: format!(
@@ -2270,10 +2262,7 @@ fn finish_after_publish_failure(
         })
         .and_then(|()| verify_transaction(parent, lock, stage, &stage.quarantine_name));
     if let Err(error) = cleanup_preflight {
-        let recovery_paths = existing_recovery_paths(
-            parent,
-            [stage.quarantine_name.as_os_str(), lock.name.as_os_str()],
-        );
+        let recovery_paths = transaction_recovery_paths(parent, lock, Some(stage), None);
         return Err(rollback_cleanup_error(
             stage_name,
             target,
@@ -2305,9 +2294,11 @@ fn finish_after_publish_failure(
             || Ok(()),
         ),
     ) {
-        failure
-            .recovery_paths
-            .extend(existing_recovery_paths(parent, [lock.name.as_os_str()]));
+        failure.recovery_paths.extend(locate_identity_paths(
+            parent,
+            lock.identity,
+            IdentityKind::File,
+        ));
         return Err(rollback_cleanup_error(
             stage_name,
             target,
@@ -2328,7 +2319,7 @@ fn finish_after_publish_failure(
             &context,
             "remove lock",
             &error,
-            existing_recovery_paths(parent, [lock.name.as_os_str()]),
+            locate_identity_paths(parent, lock.identity, IdentityKind::File),
         ));
     }
     if let Err(failure) = remove_verified_lock(
@@ -2399,9 +2390,11 @@ fn restore_backup(
         .dir_metadata()
         .map_err(|error| format!("inspect backup handle before restore: {error}"))?;
     old.identity.verify(&opened, IdentityKind::Directory)?;
-    parent
-        .directory
-        .rename(&stage.backup_name, &parent.directory, output_name)
+    call_transaction_hook(
+        TransactionHookPoint::BeforeRestoreRename,
+        &HookPaths::new(target, Some(stage)),
+    )?;
+    rename_noreplace(parent, &stage.backup_name, output_name)
         .map_err(|error| format!("rename backup to output: {error}"))?;
     let restored = parent
         .directory
@@ -2416,6 +2409,7 @@ fn restore_backup(
 #[cfg(unix)]
 fn quarantine_published(
     parent: &ParentContext,
+    target: &OutputTarget,
     output_name: &OsStr,
     lock: &LockObject,
     stage: &StageObject,
@@ -2424,9 +2418,11 @@ fn quarantine_published(
     if object_exists(&parent.directory, &stage.quarantine_name)? {
         return Err("reserved quarantine recovery path is occupied".to_owned());
     }
-    parent
-        .directory
-        .rename(output_name, &parent.directory, &stage.quarantine_name)
+    call_transaction_hook(
+        TransactionHookPoint::BeforeQuarantineRename,
+        &HookPaths::new(target, Some(stage)),
+    )?;
+    rename_noreplace(parent, output_name, &stage.quarantine_name)
         .map_err(|error| format!("rename new output to quarantine: {error}"))?;
     verify_transaction(parent, lock, stage, &stage.quarantine_name)?;
     parent.sync()?;
@@ -2856,25 +2852,32 @@ fn cleanup_failure_for_identity<I, N>(
     context: impl Into<String>,
     identity: Identity,
     kind: IdentityKind,
-    unproven_names: I,
+    observed_names: I,
 ) -> CleanupFailure
 where
     I: IntoIterator<Item = N>,
     N: AsRef<OsStr>,
 {
-    let mut recovery_paths = locate_identity_paths(parent, identity, kind);
-    recovery_paths.extend(unproven_names.into_iter().filter_map(|name| {
-        let name = name.as_ref();
-        match parent.directory.symlink_metadata(name) {
-            Ok(_) => Some(parent.absolute(name)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(_) => Some(parent.absolute(name)),
-        }
-    }));
-    sort_paths(&mut recovery_paths);
+    let unproven_conflicts = observed_names
+        .into_iter()
+        .filter(|name| {
+            parent
+                .directory
+                .symlink_metadata(name.as_ref())
+                .map_or_else(|error| error.kind() != io::ErrorKind::NotFound, |_| true)
+        })
+        .count();
+    let context = context.into();
+    let context = if unproven_conflicts == 0 {
+        context
+    } else {
+        format!(
+            "{context}; observed {unproven_conflicts} unproven conflicting path(s) outside recovery targets"
+        )
+    };
     CleanupFailure {
-        context: context.into(),
-        recovery_paths,
+        context,
+        recovery_paths: locate_identity_paths(parent, identity, kind),
     }
 }
 
@@ -2899,6 +2902,32 @@ fn locate_identity_paths(
         if identity.verify_object(&metadata, kind).is_ok() {
             paths.push(parent.absolute(&name));
         }
+    }
+    sort_paths(&mut paths);
+    paths
+}
+
+#[cfg(unix)]
+fn transaction_recovery_paths(
+    parent: &ParentContext,
+    lock: &LockObject,
+    stage: Option<&StageObject>,
+    old: Option<&OldArtifact>,
+) -> Vec<PathBuf> {
+    let mut paths = locate_identity_paths(parent, lock.identity, IdentityKind::File);
+    if let Some(stage) = stage {
+        paths.extend(locate_identity_paths(
+            parent,
+            stage.identity,
+            IdentityKind::Directory,
+        ));
+    }
+    if let Some(old) = old {
+        paths.extend(locate_identity_paths(
+            parent,
+            old.identity,
+            IdentityKind::Directory,
+        ));
     }
     sort_paths(&mut paths);
     paths
@@ -3258,23 +3287,6 @@ fn sort_paths(paths: &mut Vec<PathBuf>) {
     paths.extend(unique);
 }
 
-#[cfg(unix)]
-fn existing_recovery_paths<'a>(
-    parent: &ParentContext,
-    names: impl IntoIterator<Item = &'a OsStr>,
-) -> Vec<PathBuf> {
-    let mut paths = names
-        .into_iter()
-        .filter_map(|name| match parent.directory.symlink_metadata(name) {
-            Ok(_) => Some(parent.absolute(name)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(_) => Some(parent.absolute(name)),
-        })
-        .collect::<Vec<_>>();
-    sort_paths(&mut paths);
-    paths
-}
-
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -3368,6 +3380,29 @@ stores:
                 b"last-good\n"
             );
         }
+    }
+
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+    #[test]
+    fn unsupported_unix_rejects_before_parent_or_transaction_mutation() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        let fixture = Fixture::new();
+        let parent_hooks = std::sync::Arc::new(AtomicUsize::new(0));
+        let parent_hooks_hook = parent_hooks.clone();
+        let error = materialize_with_hook(&fixture.plan, &fixture.output(), move |point, _| {
+            if point == TransactionHookPoint::BeforeParentCreate {
+                parent_hooks_hook.fetch_add(1, AtomicOrdering::SeqCst);
+            }
+            Ok(())
+        })
+        .expect_err("unsupported Unix must reject materialization before mutation");
+
+        assert_eq!(error.stage(), Some(MaterializationStage::Validate));
+        assert_eq!(parent_hooks.load(AtomicOrdering::SeqCst), 0);
+        assert!(!fixture.root.join("dist").exists());
+        assert!(!fixture.output().exists());
+        assert!(error.recovery_paths().is_empty());
     }
 
     fn write(root: &Path, relative: &str, bytes: &[u8]) {
@@ -3494,7 +3529,7 @@ stores:
     }
 
     #[test]
-    fn lock_metadata_failure_before_identity_retains_exact_unproven_path() {
+    fn lock_metadata_failure_before_identity_does_not_claim_unproven_path() {
         let fixture = Fixture::new();
         let error = materialize_with_hook(
             &fixture.plan,
@@ -3504,10 +3539,11 @@ stores:
         .expect_err("lock metadata failure before identity must retain the path");
 
         let lock = fixture.root.join("dist/.alpha-store.materialize.lock");
-        assert!(matches!(error, MaterializationError::RollbackFailed { .. }));
+        assert!(matches!(error, MaterializationError::Failed { .. }));
         assert_eq!(error.stage(), Some(MaterializationStage::Lock));
-        assert_eq!(error.recovery_paths(), std::slice::from_ref(&lock));
+        assert!(error.recovery_paths().is_empty());
         assert!(lock.exists());
+        assert_eq!(sibling_paths(&fixture.root.join("dist")), vec![lock]);
     }
 
     #[test]
@@ -3529,12 +3565,16 @@ stores:
 
         let lock = fixture.root.join("dist/.alpha-store.materialize.lock");
         let original = lock.with_extension("setup-original-lock");
-        let mut expected = vec![lock.clone(), original.clone()];
-        expected.sort();
+        let expected_recovery = vec![original.clone()];
         assert!(matches!(error, MaterializationError::RollbackFailed { .. }));
         assert_eq!(error.stage(), Some(MaterializationStage::Lock));
-        assert_eq!(error.recovery_paths(), expected);
-        assert_eq!(sibling_paths(&fixture.root.join("dist")), expected);
+        assert_eq!(error.recovery_paths(), expected_recovery);
+        let mut expected_inventory = vec![lock.clone(), original.clone()];
+        expected_inventory.sort();
+        assert_eq!(
+            sibling_paths(&fixture.root.join("dist")),
+            expected_inventory
+        );
         assert_eq!(fs::read(lock).unwrap(), replacement);
         assert!(fs::read(original).unwrap().is_empty());
     }
@@ -3572,7 +3612,7 @@ stores:
     }
 
     #[test]
-    fn stage_metadata_failure_before_identity_retains_exact_stage_and_lock_paths() {
+    fn stage_metadata_failure_before_identity_does_not_claim_unproven_stage() {
         let fixture = Fixture::new();
         let captured = std::sync::Arc::new(std::sync::Mutex::new(None));
         let captured_hook = captured.clone();
@@ -3587,13 +3627,12 @@ stores:
 
         let stage = captured.lock().unwrap().clone().expect("captured stage");
         let lock = fixture.root.join("dist/.alpha-store.materialize.lock");
-        let mut expected = vec![stage.clone(), lock.clone()];
-        expected.sort();
-        assert!(matches!(error, MaterializationError::RollbackFailed { .. }));
+        assert!(matches!(error, MaterializationError::Failed { .. }));
         assert_eq!(error.stage(), Some(MaterializationStage::StageWrite));
-        assert_eq!(error.recovery_paths(), expected);
+        assert!(error.recovery_paths().is_empty());
         assert!(stage.exists());
-        assert!(lock.exists());
+        assert!(!lock.exists());
+        assert_eq!(sibling_paths(&fixture.root.join("dist")), vec![stage]);
     }
 
     #[test]
@@ -3619,12 +3658,17 @@ stores:
         let stage = captured.lock().unwrap().clone().expect("captured stage");
         let original = stage.with_extension("setup-original-stage");
         let lock = fixture.root.join("dist/.alpha-store.materialize.lock");
-        let mut expected = vec![stage.clone(), original.clone(), lock];
-        expected.sort();
+        let mut expected_recovery = vec![original.clone(), lock.clone()];
+        expected_recovery.sort();
         assert!(matches!(error, MaterializationError::RollbackFailed { .. }));
         assert_eq!(error.stage(), Some(MaterializationStage::StageWrite));
-        assert_eq!(error.recovery_paths(), expected);
-        assert_eq!(sibling_paths(&fixture.root.join("dist")), expected);
+        assert_eq!(error.recovery_paths(), expected_recovery);
+        let mut expected_inventory = vec![stage.clone(), original.clone(), lock];
+        expected_inventory.sort();
+        assert_eq!(
+            sibling_paths(&fixture.root.join("dist")),
+            expected_inventory
+        );
         assert_eq!(fs::read(stage.join("replacement")).unwrap(), replacement);
         assert!(fs::read_dir(original).unwrap().next().is_none());
     }
@@ -3710,20 +3754,27 @@ stores:
 
     #[test]
     fn lock_is_reverified_at_every_forward_transaction_boundary() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
         for boundary in [
             TransactionHookPoint::BeforeStageSeal,
             TransactionHookPoint::BeforeBackup,
+            TransactionHookPoint::AfterBackupRenameBeforeVerify,
             TransactionHookPoint::AfterBackup,
             TransactionHookPoint::BeforePublish,
+            TransactionHookPoint::AfterPublishRenameBeforeVerify,
             TransactionHookPoint::AfterPublish,
             TransactionHookPoint::BeforePublishedValidation,
         ] {
             let fixture = Fixture::new();
             fixture.create_old();
             let mut replaced = false;
+            let calls = std::sync::Arc::new(AtomicUsize::new(0));
+            let calls_hook = calls.clone();
             let error =
                 materialize_with_hook(&fixture.plan, &fixture.output(), move |point, paths| {
                     if point == boundary && !replaced {
+                        calls_hook.fetch_add(1, AtomicOrdering::SeqCst);
                         fs::rename(
                             &paths.lock,
                             paths.lock.with_extension("boundary-original-lock"),
@@ -3737,6 +3788,11 @@ stores:
                 })
                 .expect_err("lost lock must abort before commit");
 
+            assert_eq!(
+                calls.load(AtomicOrdering::SeqCst),
+                1,
+                "boundary {boundary:?}"
+            );
             assert!(!error.committed(), "boundary {boundary:?}");
             assert_eq!(
                 fs::read(fixture.root.join("dist/.alpha-store.materialize.lock")).unwrap(),
@@ -3874,20 +3930,74 @@ stores:
 
     #[test]
     fn backup_rename_success_is_remembered_when_first_postcheck_fails() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
         let fixture = Fixture::new();
         fixture.create_old();
-        let error = materialize_with_hook(
-            &fixture.plan,
-            &fixture.output(),
-            injected(TransactionHookPoint::AfterBackupRenameBeforeVerify),
-        )
+        let stage = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let stage_hook = stage.clone();
+        let after_backup_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let after_backup_calls_hook = after_backup_calls.clone();
+        let error = materialize_with_hook(&fixture.plan, &fixture.output(), move |point, paths| {
+            if point == TransactionHookPoint::AfterBackupRenameBeforeVerify {
+                let stage = paths.stage.as_ref().expect("stage path").clone();
+                let backup = transaction_sibling(&stage, "backup");
+                assert!(
+                    !paths.output.exists(),
+                    "output moved before post-rename hook"
+                );
+                assert!(stage.exists(), "stage remains before publish");
+                assert_eq!(
+                    fs::read(backup.join("layout/theme.liquid")).unwrap(),
+                    b"last-good\n"
+                );
+                fs::rename(
+                    &paths.lock,
+                    paths.lock.with_extension("post-backup-original-lock"),
+                )
+                .expect("move lock after backup rename");
+                fs::write(&paths.lock, b"post-backup-replacement-lock\n")
+                    .expect("replace lock after backup rename");
+                *stage_hook.lock().expect("capture stage") = Some(stage);
+            }
+            if point == TransactionHookPoint::AfterBackup {
+                after_backup_calls_hook.fetch_add(1, AtomicOrdering::SeqCst);
+            }
+            Ok(())
+        })
         .expect_err("post-backup verification failure must roll back");
 
+        let stage = stage.lock().unwrap().clone().expect("captured stage");
+        let backup = transaction_sibling(&stage, "backup");
+        let lock = fixture.root.join("dist/.alpha-store.materialize.lock");
+        let moved_lock = lock.with_extension("post-backup-original-lock");
+        let mut expected_recovery = vec![stage.clone(), backup.clone(), moved_lock.clone()];
+        expected_recovery.sort();
         assert_eq!(error.stage(), Some(MaterializationStage::Backup));
         assert!(!error.committed());
-        fixture.assert_old();
-        assert!(error.recovery_paths().is_empty());
-        assert!(transaction_paths(&fixture.root.join("dist")).is_empty());
+        assert_eq!(error.recovery_paths(), expected_recovery);
+        assert_eq!(after_backup_calls.load(AtomicOrdering::SeqCst), 0);
+        assert!(!fixture.output().exists());
+        assert_eq!(
+            fs::read(backup.join("layout/theme.liquid")).unwrap(),
+            b"last-good\n"
+        );
+        assert_eq!(
+            fs::read(stage.join("layout/theme.liquid")).unwrap(),
+            b"new-theme\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&moved_lock).unwrap(),
+            format!("{}\n", std::process::id())
+        );
+        assert_eq!(fs::read(&lock).unwrap(), b"post-backup-replacement-lock\n");
+        let mut expected_inventory = expected_recovery;
+        expected_inventory.push(lock);
+        expected_inventory.sort();
+        assert_eq!(
+            sibling_paths(&fixture.root.join("dist")),
+            expected_inventory
+        );
     }
 
     #[test]
@@ -3907,21 +4017,304 @@ stores:
     }
 
     #[test]
-    fn publish_rename_success_enters_published_rollback_before_first_postcheck() {
+    fn occupied_forward_rename_backup_destination_is_never_overwritten() {
         let fixture = Fixture::new();
         fixture.create_old();
-        let error = materialize_with_hook(
-            &fixture.plan,
-            &fixture.output(),
-            injected(TransactionHookPoint::AfterPublishRenameBeforeVerify),
-        )
+        let occupied = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let occupied_hook = occupied.clone();
+        let error = materialize_with_hook(&fixture.plan, &fixture.output(), move |point, paths| {
+            if point == TransactionHookPoint::BeforeBackupRename {
+                let backup =
+                    transaction_sibling(paths.stage.as_ref().expect("stage path"), "backup");
+                assert!(!backup.exists(), "backup destination was validated absent");
+                fs::create_dir(&backup).expect("occupy backup destination");
+                fs::set_permissions(&backup, fs::Permissions::from_mode(0o711))
+                    .expect("set backup occupant mode");
+                let inode = fs::metadata(&backup)
+                    .expect("inspect backup occupant")
+                    .ino();
+                *occupied_hook.lock().expect("capture backup occupant") = Some((backup, inode));
+            }
+            Ok(())
+        })
+        .expect_err("occupied backup destination must abort without overwrite");
+
+        let (backup, inode) = occupied.lock().unwrap().clone().expect("occupied backup");
+        assert_eq!(error.stage(), Some(MaterializationStage::Backup));
+        assert!(!error.committed());
+        assert!(error.recovery_paths().is_empty());
+        fixture.assert_old();
+        assert_eq!(fs::metadata(&backup).unwrap().ino(), inode);
+        assert_eq!(
+            fs::metadata(&backup).unwrap().permissions().mode() & 0o7777,
+            0o711
+        );
+        let mut expected_inventory = vec![fixture.output(), backup];
+        expected_inventory.sort();
+        assert_eq!(
+            sibling_paths(&fixture.root.join("dist")),
+            expected_inventory
+        );
+    }
+
+    #[test]
+    fn occupied_forward_rename_publish_destination_is_never_overwritten() {
+        let fixture = Fixture::new();
+        fixture.create_old();
+        let stage = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let stage_hook = stage.clone();
+        let occupied_inode = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let occupied_inode_hook = occupied_inode.clone();
+        let error = materialize_with_hook(&fixture.plan, &fixture.output(), move |point, paths| {
+            if point == TransactionHookPoint::BeforePublishRename {
+                let stage = paths.stage.as_ref().expect("stage path").clone();
+                assert!(stage.exists(), "stage source exists before publish rename");
+                assert!(
+                    !paths.output.exists(),
+                    "output destination was validated absent"
+                );
+                fs::create_dir(&paths.output).expect("occupy publish destination");
+                fs::set_permissions(&paths.output, fs::Permissions::from_mode(0o711))
+                    .expect("set publish occupant mode");
+                *occupied_inode_hook.lock().expect("capture output inode") =
+                    Some(fs::metadata(&paths.output).unwrap().ino());
+                *stage_hook.lock().expect("capture stage") = Some(stage);
+            }
+            Ok(())
+        })
+        .expect_err("occupied publish destination must abort without overwrite");
+
+        let stage = stage.lock().unwrap().clone().expect("captured stage");
+        let backup = transaction_sibling(&stage, "backup");
+        let lock = fixture.root.join("dist/.alpha-store.materialize.lock");
+        let inode = occupied_inode
+            .lock()
+            .unwrap()
+            .expect("occupied output inode");
+        let mut expected_recovery = vec![stage.clone(), backup.clone(), lock.clone()];
+        expected_recovery.sort();
+        assert_eq!(error.stage(), Some(MaterializationStage::Publish));
+        assert_eq!(error.recovery_paths(), expected_recovery);
+        assert_eq!(fs::metadata(fixture.output()).unwrap().ino(), inode);
+        assert_eq!(
+            fs::metadata(fixture.output()).unwrap().permissions().mode() & 0o7777,
+            0o711
+        );
+        assert_eq!(
+            fs::read(stage.join("layout/theme.liquid")).unwrap(),
+            b"new-theme\n"
+        );
+        assert_eq!(
+            fs::read(backup.join("layout/theme.liquid")).unwrap(),
+            b"last-good\n"
+        );
+        let mut expected_inventory = expected_recovery;
+        expected_inventory.push(fixture.output());
+        expected_inventory.sort();
+        assert_eq!(
+            sibling_paths(&fixture.root.join("dist")),
+            expected_inventory
+        );
+    }
+
+    #[test]
+    fn occupied_forward_rename_restore_destination_is_never_overwritten() {
+        let fixture = Fixture::new();
+        fixture.create_old();
+        let stage = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let stage_hook = stage.clone();
+        let occupied_inode = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let occupied_inode_hook = occupied_inode.clone();
+        let error = materialize_with_hook(&fixture.plan, &fixture.output(), move |point, paths| {
+            if point == TransactionHookPoint::BeforePublish {
+                *stage_hook.lock().expect("capture stage") = paths.stage.clone();
+                return Err("force restore rollback".to_owned());
+            }
+            if point == TransactionHookPoint::BeforeRestoreRename {
+                assert!(
+                    !paths.output.exists(),
+                    "restore destination was validated absent"
+                );
+                fs::create_dir(&paths.output).expect("occupy restore destination");
+                fs::set_permissions(&paths.output, fs::Permissions::from_mode(0o711))
+                    .expect("set restore occupant mode");
+                *occupied_inode_hook.lock().expect("capture output inode") =
+                    Some(fs::metadata(&paths.output).unwrap().ino());
+            }
+            Ok(())
+        })
+        .expect_err("occupied restore destination must retain rollback state");
+
+        let stage = stage.lock().unwrap().clone().expect("captured stage");
+        let backup = transaction_sibling(&stage, "backup");
+        let lock = fixture.root.join("dist/.alpha-store.materialize.lock");
+        let inode = occupied_inode
+            .lock()
+            .unwrap()
+            .expect("occupied output inode");
+        let mut expected_recovery = vec![stage.clone(), backup.clone(), lock.clone()];
+        expected_recovery.sort();
+        assert_eq!(error.stage(), Some(MaterializationStage::Publish));
+        assert_eq!(error.recovery_paths(), expected_recovery);
+        assert_eq!(fs::metadata(fixture.output()).unwrap().ino(), inode);
+        assert_eq!(
+            fs::metadata(fixture.output()).unwrap().permissions().mode() & 0o7777,
+            0o711
+        );
+        assert_eq!(
+            fs::read(stage.join("layout/theme.liquid")).unwrap(),
+            b"new-theme\n"
+        );
+        assert_eq!(
+            fs::read(backup.join("layout/theme.liquid")).unwrap(),
+            b"last-good\n"
+        );
+        let mut expected_inventory = expected_recovery;
+        expected_inventory.push(fixture.output());
+        expected_inventory.sort();
+        assert_eq!(
+            sibling_paths(&fixture.root.join("dist")),
+            expected_inventory
+        );
+    }
+
+    #[test]
+    fn occupied_forward_rename_quarantine_destination_is_never_overwritten() {
+        let fixture = Fixture::new();
+        fixture.create_old();
+        let stage = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let stage_hook = stage.clone();
+        let occupied = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let occupied_hook = occupied.clone();
+        let error = materialize_with_hook(&fixture.plan, &fixture.output(), move |point, paths| {
+            if point == TransactionHookPoint::AfterPublish {
+                *stage_hook.lock().expect("capture stage") = paths.stage.clone();
+                return Err("force published rollback".to_owned());
+            }
+            if point == TransactionHookPoint::BeforeQuarantineRename {
+                let quarantine =
+                    transaction_sibling(paths.stage.as_ref().expect("stage path"), "quarantine");
+                assert!(
+                    !quarantine.exists(),
+                    "quarantine destination was validated absent"
+                );
+                fs::create_dir(&quarantine).expect("occupy quarantine destination");
+                fs::set_permissions(&quarantine, fs::Permissions::from_mode(0o711))
+                    .expect("set quarantine occupant mode");
+                let inode = fs::metadata(&quarantine).unwrap().ino();
+                *occupied_hook.lock().expect("capture quarantine occupant") =
+                    Some((quarantine, inode));
+            }
+            Ok(())
+        })
+        .expect_err("occupied quarantine destination must retain published rollback state");
+
+        let stage = stage.lock().unwrap().clone().expect("captured stage");
+        let backup = transaction_sibling(&stage, "backup");
+        let lock = fixture.root.join("dist/.alpha-store.materialize.lock");
+        let (quarantine, inode) = occupied
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("occupied quarantine");
+        let mut expected_recovery = vec![fixture.output(), backup.clone(), lock.clone()];
+        expected_recovery.sort();
+        assert_eq!(
+            error.stage(),
+            Some(MaterializationStage::PublishedValidation)
+        );
+        assert_eq!(error.recovery_paths(), expected_recovery);
+        assert_eq!(fs::metadata(&quarantine).unwrap().ino(), inode);
+        assert_eq!(
+            fs::metadata(&quarantine).unwrap().permissions().mode() & 0o7777,
+            0o711
+        );
+        assert_eq!(
+            fs::read(fixture.output().join("layout/theme.liquid")).unwrap(),
+            b"new-theme\n"
+        );
+        assert_eq!(
+            fs::read(backup.join("layout/theme.liquid")).unwrap(),
+            b"last-good\n"
+        );
+        let mut expected_inventory = expected_recovery;
+        expected_inventory.push(quarantine);
+        expected_inventory.sort();
+        assert_eq!(
+            sibling_paths(&fixture.root.join("dist")),
+            expected_inventory
+        );
+    }
+
+    #[test]
+    fn publish_rename_success_enters_published_rollback_before_first_postcheck() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        let fixture = Fixture::new();
+        fixture.create_old();
+        let stage = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let stage_hook = stage.clone();
+        let after_publish_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let after_publish_calls_hook = after_publish_calls.clone();
+        let error = materialize_with_hook(&fixture.plan, &fixture.output(), move |point, paths| {
+            if point == TransactionHookPoint::AfterPublishRenameBeforeVerify {
+                let stage = paths.stage.as_ref().expect("stage path").clone();
+                let backup = transaction_sibling(&stage, "backup");
+                assert!(!stage.exists(), "stage name is absent after publish rename");
+                assert_eq!(
+                    fs::read(paths.output.join("layout/theme.liquid")).unwrap(),
+                    b"new-theme\n"
+                );
+                assert_eq!(
+                    fs::read(backup.join("layout/theme.liquid")).unwrap(),
+                    b"last-good\n"
+                );
+                fs::rename(
+                    &paths.lock,
+                    paths.lock.with_extension("post-publish-original-lock"),
+                )
+                .expect("move lock after publish rename");
+                fs::write(&paths.lock, b"post-publish-replacement-lock\n")
+                    .expect("replace lock after publish rename");
+                *stage_hook.lock().expect("capture stage") = Some(stage);
+            }
+            if point == TransactionHookPoint::AfterPublish {
+                after_publish_calls_hook.fetch_add(1, AtomicOrdering::SeqCst);
+            }
+            Ok(())
+        })
         .expect_err("post-publish verification failure must use published rollback");
 
+        let stage = stage.lock().unwrap().clone().expect("captured stage");
+        let backup = transaction_sibling(&stage, "backup");
+        let lock = fixture.root.join("dist/.alpha-store.materialize.lock");
+        let moved_lock = lock.with_extension("post-publish-original-lock");
+        let mut expected_recovery = vec![fixture.output(), backup.clone(), moved_lock.clone()];
+        expected_recovery.sort();
         assert_eq!(error.stage(), Some(MaterializationStage::Publish));
         assert!(!error.committed());
-        fixture.assert_old();
-        assert!(error.recovery_paths().is_empty());
-        assert!(transaction_paths(&fixture.root.join("dist")).is_empty());
+        assert_eq!(error.recovery_paths(), expected_recovery);
+        assert_eq!(after_publish_calls.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(
+            fs::read(fixture.output().join("layout/theme.liquid")).unwrap(),
+            b"new-theme\n"
+        );
+        assert_eq!(
+            fs::read(backup.join("layout/theme.liquid")).unwrap(),
+            b"last-good\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&moved_lock).unwrap(),
+            format!("{}\n", std::process::id())
+        );
+        assert_eq!(fs::read(&lock).unwrap(), b"post-publish-replacement-lock\n");
+        let mut expected_inventory = expected_recovery;
+        expected_inventory.push(lock);
+        expected_inventory.sort();
+        assert_eq!(
+            sibling_paths(&fixture.root.join("dist")),
+            expected_inventory
+        );
     }
 
     #[test]
@@ -4175,11 +4568,15 @@ stores:
     fn replaced_stage_is_retained_instead_of_deleted_by_failure_cleanup() {
         let fixture = Fixture::new();
         let replacement_bytes = b"do-not-delete\n";
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let captured_hook = captured.clone();
         let error = materialize_with_hook(&fixture.plan, &fixture.output(), move |point, paths| {
             if point == TransactionHookPoint::BeforeStageSeal {
                 let stage = paths.stage.as_ref().expect("stage path");
                 let moved = stage.with_extension("original-stage");
-                fs::rename(stage, moved).expect("move original stage");
+                *captured_hook.lock().expect("capture stage paths") =
+                    Some((stage.clone(), moved.clone()));
+                fs::rename(stage, &moved).expect("move original stage");
                 fs::create_dir(stage).expect("create replacement stage");
                 fs::write(stage.join("replacement"), replacement_bytes)
                     .expect("write replacement stage marker");
@@ -4189,33 +4586,43 @@ stores:
         .expect_err("stage identity swap must fail");
 
         assert!(matches!(error, MaterializationError::RollbackFailed { .. }));
-        let stage_path = error
-            .recovery_paths()
-            .iter()
-            .find(|path| {
-                path.file_name()
-                    .and_then(OsStr::to_str)
-                    .is_some_and(|name| name.contains(".stage-"))
-            })
-            .expect("replacement stage recovery path");
+        let (stage, moved) = captured
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("captured stage paths");
+        let lock = fixture.root.join("dist/.alpha-store.materialize.lock");
+        let mut expected_recovery = vec![moved.clone(), lock.clone()];
+        expected_recovery.sort();
+        assert_eq!(error.recovery_paths(), expected_recovery);
+        let mut expected_inventory = vec![stage.clone(), moved.clone(), lock];
+        expected_inventory.sort();
         assert_eq!(
-            fs::read(stage_path.join("replacement")).expect("read replacement marker"),
+            sibling_paths(&fixture.root.join("dist")),
+            expected_inventory
+        );
+        assert_eq!(
+            fs::read(stage.join("replacement")).expect("read replacement marker"),
             replacement_bytes
         );
+        assert!(moved.join("layout/theme.liquid").exists());
     }
 
     #[test]
     fn stage_replacement_between_cleanup_verification_and_mutation_survives() {
         let fixture = Fixture::new();
         let replacement = b"replacement-stage\n";
+        let moved = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let moved_hook = moved.clone();
         let error = materialize_with_hook(&fixture.plan, &fixture.output(), move |point, paths| {
             if point == TransactionHookPoint::BeforeStageSeal {
                 return Err("force stage cleanup".to_owned());
             }
             if point == TransactionHookPoint::AfterStageCleanupVerify {
                 let stage = paths.stage.as_ref().expect("stage path");
-                fs::rename(stage, stage.with_extension("verified-original-stage"))
-                    .expect("move verified stage");
+                let original = stage.with_extension("verified-original-stage");
+                *moved_hook.lock().expect("capture original stage") = Some(original.clone());
+                fs::rename(stage, &original).expect("move verified stage");
                 fs::create_dir(stage).expect("create replacement stage");
                 fs::write(stage.join("replacement"), replacement).expect("write replacement stage");
             }
@@ -4224,12 +4631,27 @@ stores:
         .expect_err("cleanup identity replacement must be reported");
 
         assert!(!error.committed());
-        let stage = error
-            .recovery_paths()
+        let moved = moved.lock().unwrap().clone().expect("moved original stage");
+        let lock = fixture.root.join("dist/.alpha-store.materialize.lock");
+        let mut expected_recovery = vec![moved.clone(), lock.clone()];
+        expected_recovery.sort();
+        assert_eq!(error.recovery_paths(), expected_recovery);
+        let replacement_stage = sibling_paths(&fixture.root.join("dist"))
             .iter()
             .find(|path| path.join("replacement").exists())
-            .expect("replacement stage recovery path");
-        assert_eq!(fs::read(stage.join("replacement")).unwrap(), replacement);
+            .cloned()
+            .expect("replacement stage inventory path");
+        assert!(!error.recovery_paths().contains(&replacement_stage));
+        let mut expected_inventory = vec![moved, lock, replacement_stage.clone()];
+        expected_inventory.sort();
+        assert_eq!(
+            sibling_paths(&fixture.root.join("dist")),
+            expected_inventory
+        );
+        assert_eq!(
+            fs::read(replacement_stage.join("replacement")).unwrap(),
+            replacement
+        );
     }
 
     #[test]
@@ -4237,12 +4659,15 @@ stores:
         let fixture = Fixture::new();
         fixture.create_old();
         let replacement = b"replacement-backup\n";
+        let moved = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let moved_hook = moved.clone();
         let error = materialize_with_hook(&fixture.plan, &fixture.output(), move |point, paths| {
             if point == TransactionHookPoint::AfterBackupCleanupVerify {
                 let backup =
                     transaction_sibling(paths.stage.as_ref().expect("stage path"), "backup");
-                fs::rename(&backup, backup.with_extension("verified-original-backup"))
-                    .expect("move verified backup");
+                let original = backup.with_extension("verified-original-backup");
+                *moved_hook.lock().expect("capture original backup") = Some(original.clone());
+                fs::rename(&backup, &original).expect("move verified backup");
                 fs::create_dir(&backup).expect("create replacement backup");
                 fs::write(backup.join("replacement"), replacement)
                     .expect("write replacement backup");
@@ -4252,12 +4677,28 @@ stores:
         .expect_err("cleanup identity replacement must be reported after commit");
 
         assert!(error.committed());
-        let backup = error
-            .recovery_paths()
+        let moved = moved
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("moved original backup");
+        assert_eq!(error.recovery_paths(), std::slice::from_ref(&moved));
+        let replacement_backup = sibling_paths(&fixture.root.join("dist"))
             .iter()
             .find(|path| path.join("replacement").exists())
-            .expect("replacement backup recovery path");
-        assert_eq!(fs::read(backup.join("replacement")).unwrap(), replacement);
+            .cloned()
+            .expect("replacement backup inventory path");
+        assert!(!error.recovery_paths().contains(&replacement_backup));
+        let mut expected_inventory = vec![fixture.output(), moved, replacement_backup.clone()];
+        expected_inventory.sort();
+        assert_eq!(
+            sibling_paths(&fixture.root.join("dist")),
+            expected_inventory
+        );
+        assert_eq!(
+            fs::read(replacement_backup.join("replacement")).unwrap(),
+            replacement
+        );
     }
 
     #[test]
@@ -4278,7 +4719,24 @@ stores:
         .expect_err("cleanup identity replacement must be reported after commit");
 
         assert!(error.committed());
-        assert_eq!(fs::read(&error.recovery_paths()[0]).unwrap(), replacement);
+        let lock = fixture.root.join("dist/.alpha-store.materialize.lock");
+        let moved = lock.with_extension("verified-original-lock");
+        assert_eq!(error.recovery_paths(), std::slice::from_ref(&moved));
+        let replacement_lock = sibling_paths(&fixture.root.join("dist"))
+            .into_iter()
+            .find(|path| fs::read(path).is_ok_and(|bytes| bytes == replacement))
+            .expect("replacement lock inventory path");
+        assert!(!error.recovery_paths().contains(&replacement_lock));
+        let mut expected_inventory = vec![fixture.output(), moved.clone(), replacement_lock];
+        expected_inventory.sort();
+        assert_eq!(
+            sibling_paths(&fixture.root.join("dist")),
+            expected_inventory
+        );
+        assert_eq!(
+            fs::read_to_string(moved).unwrap(),
+            format!("{}\n", std::process::id())
+        );
     }
 
     #[test]
@@ -4314,10 +4772,16 @@ stores:
         let (tombstone, moved, original_inode) =
             captured.lock().unwrap().clone().expect("captured paths");
         let lock = fixture.root.join("dist/.alpha-store.materialize.lock");
-        let mut expected_recovery = vec![tombstone.clone(), moved.clone(), lock.clone()];
+        let mut expected_recovery = vec![moved.clone(), lock.clone()];
         expected_recovery.sort();
         assert_eq!(error.recovery_paths(), expected_recovery);
-        assert_eq!(sibling_paths(&fixture.root.join("dist")), expected_recovery);
+        let mut expected_inventory = expected_recovery.clone();
+        expected_inventory.push(tombstone.clone());
+        expected_inventory.sort();
+        assert_eq!(
+            sibling_paths(&fixture.root.join("dist")),
+            expected_inventory
+        );
         assert_eq!(
             fs::read(tombstone.join("replacement")).unwrap(),
             replacement
@@ -4372,11 +4836,11 @@ stores:
         assert!(error.committed());
         let (tombstone, moved, original_inode) =
             captured.lock().unwrap().clone().expect("captured paths");
-        let mut expected_recovery = vec![tombstone.clone(), moved.clone()];
-        expected_recovery.sort();
+        let expected_recovery = vec![moved.clone()];
         assert_eq!(error.recovery_paths(), expected_recovery);
         let mut expected_inventory = expected_recovery.clone();
         expected_inventory.push(fixture.output());
+        expected_inventory.push(tombstone.clone());
         expected_inventory.sort();
         assert_eq!(
             sibling_paths(&fixture.root.join("dist")),
@@ -4421,11 +4885,11 @@ stores:
         assert!(error.committed());
         let (tombstone, moved, original_inode) =
             captured.lock().unwrap().clone().expect("captured paths");
-        let mut expected_recovery = vec![tombstone.clone(), moved.clone()];
-        expected_recovery.sort();
+        let expected_recovery = vec![moved.clone()];
         assert_eq!(error.recovery_paths(), expected_recovery);
         let mut expected_inventory = expected_recovery.clone();
         expected_inventory.push(fixture.output());
+        expected_inventory.push(tombstone.clone());
         expected_inventory.sort();
         assert_eq!(
             sibling_paths(&fixture.root.join("dist")),
@@ -4604,15 +5068,18 @@ stores:
         .expect_err("replaced lock must yield committed cleanup failure");
 
         assert!(error.committed());
+        let lock = fixture.root.join("dist/.alpha-store.materialize.lock");
+        let moved = lock.with_extension("original-lock");
+        assert_eq!(error.recovery_paths(), std::slice::from_ref(&moved));
         assert_eq!(
-            fs::read(fixture.root.join("dist/.alpha-store.materialize.lock"))
-                .expect("read replacement lock"),
+            fs::read(&lock).expect("read replacement lock"),
             replacement_bytes
         );
-        assert!(
-            error
-                .recovery_paths()
-                .contains(&fixture.root.join("dist/.alpha-store.materialize.lock"))
+        let mut expected_inventory = vec![fixture.output(), lock, moved];
+        expected_inventory.sort();
+        assert_eq!(
+            sibling_paths(&fixture.root.join("dist")),
+            expected_inventory
         );
     }
 
@@ -4643,10 +5110,16 @@ stores:
     fn published_output_identity_swap_fails_closed_with_recovery_paths() {
         let fixture = Fixture::new();
         fixture.create_old();
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let captured_hook = captured.clone();
         let error = materialize_with_hook(&fixture.plan, &fixture.output(), move |point, paths| {
             if point == TransactionHookPoint::BeforePublishedValidation {
                 let moved = paths.output.with_extension("published-original");
-                fs::rename(&paths.output, moved).expect("move published output");
+                let backup =
+                    transaction_sibling(paths.stage.as_ref().expect("stage path"), "backup");
+                *captured_hook.lock().expect("capture published paths") =
+                    Some((moved.clone(), backup));
+                fs::rename(&paths.output, &moved).expect("move published output");
                 fs::create_dir(&paths.output).expect("create replacement output");
                 fs::write(paths.output.join("replacement"), b"replacement\n")
                     .expect("write replacement output marker");
@@ -4665,11 +5138,20 @@ stores:
             fs::read(fixture.output().join("replacement")).expect("read replacement output"),
             b"replacement\n"
         );
-        assert!(error.recovery_paths().contains(&fixture.output()));
-        assert!(error.recovery_paths().iter().any(|path| {
-            path.file_name()
-                .and_then(OsStr::to_str)
-                .is_some_and(|name| name.contains(".backup-"))
-        }));
+        let (moved, backup) = captured
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("captured published paths");
+        let lock = fixture.root.join("dist/.alpha-store.materialize.lock");
+        let mut expected_recovery = vec![moved.clone(), backup.clone(), lock.clone()];
+        expected_recovery.sort();
+        assert_eq!(error.recovery_paths(), expected_recovery);
+        let mut expected_inventory = vec![fixture.output(), moved, backup, lock];
+        expected_inventory.sort();
+        assert_eq!(
+            sibling_paths(&fixture.root.join("dist")),
+            expected_inventory
+        );
     }
 }
