@@ -98,8 +98,37 @@ Canonical path MUST 拒绝 empty/absolute path、backslash、NUL、LF、empty se
 #### Scenario: 尚未冻结的 patch entry fail-closed
 - **GIVEN** patch registry 含非空 entry
 - **WHEN** 当前 change 的实现生成 plan
-- **THEN** 系统返回 `patch-registry-entry-not-supported`，退出状态为 1
+- **THEN** manifest/registry module 只把 exact version-2 内容解析为 unsupported marker，不解释 entry 字段
+- **THEN** 系统先完成只读 Git resolver startup，再返回 `patch-registry-entry-not-supported`，退出状态为 1
 - **THEN** 不把 entry 当作 additive、ready 或已审查
+
+### Requirement: 外部进程边界只支持 captured Git resolver startup
+系统 SHALL 在本 slice 只通过 `external::process` 执行 captured short commands。`external::git` SHALL 使用 `std::process::Command` 和结构化 argv，绝不拼接 shell；Git executable lookup SHALL 使用维护中的 `which` 8.x，而不是手写 PATH parser。Interactive inherited-stdio、long-lived signal forwarding 与 PTY 模式 MUST deferred 到各自 behavior audit，当前不得创建 stub。
+
+每次 Git 启动 SHALL 以大小写不敏感比较移除 inherited environment 中 key 以 `GIT_` 开头的所有 entry，再设置 `GIT_NO_REPLACE_OBJECTS=1`、`GIT_NO_LAZY_FETCH=1`、`GIT_TERMINAL_PROMPT=0`、`GIT_CONFIG_NOSYSTEM=1` 与 `GIT_CONFIG_GLOBAL=<platform null device>`。系统 SHALL 验证 project root 精确等于 repository/worktree root，冻结 canonical root、git-dir 与 common-dir identity，并且只接受 storage object format `sha1` 或 `sha256`。
+
+#### Scenario: 空 registry 仍初始化只读 Git resolver
+- **GIVEN** preliminary registry/theme validation、manifest selection 与 version-2 `patches: []` registry parse 均成功
+- **WHEN** composition 初始化 patch evaluator
+- **THEN** fake `git` 按顺序只收到以下 structured argv：
+  1. `git --no-replace-objects -C <canonical-root> rev-parse --show-toplevel`
+  2. `git --no-replace-objects -C <canonical-root> rev-parse --absolute-git-dir`
+  3. `git --no-replace-objects -C <canonical-root> rev-parse --path-format=absolute --git-common-dir`
+  4. `git --no-replace-objects --git-dir=<canonical-common-dir> rev-parse --show-object-format=storage`
+- **THEN** 不调用 `shopify`、shell、Git write/remote、网络、Connector、Publish 或 Live action
+
+#### Scenario: Git resolver startup 失败保留 partial evidence
+- **GIVEN** registry/theme validation、manifest selection 与 patch registry parse 已成功，但 Git executable 不可用
+- **WHEN** 执行 `check --json`
+- **THEN** frozen source/store plan construction 与 materialization 尚未开始
+- **THEN** stdout 先输出 governance status blocked、error code `patch-evaluator-unavailable` 的两空格缩进 partial JSON，并保留结尾换行
+- **THEN** categorized error 随后写入 stderr，进程退出状态为 1
+
+#### Scenario: repository identity 或 object format 不受支持
+- **GIVEN** Git 返回的 project root 不是 exact repository/worktree root，identity 不一致，或 storage object format 不是 `sha1`/`sha256`
+- **WHEN** 初始化 resolver
+- **THEN** 系统以 `patch-evaluator-unavailable` fail-closed
+- **THEN** 不构造 frozen source/store plan，不执行 materialization
 
 ### Requirement: Layer precedence 与 store data 冲突可判定
 系统 SHALL 以 `src -> selected overlays -> stores/<store>` 的固定顺序构造虚拟 artifact。Store layer 只可覆盖 `config/settings_data.json`、顶层 `sections/*.json`、`locales/*.json` 与 `templates/**/*.json`；其它 overlay/store 同路径冲突 SHALL 阻断。
@@ -108,7 +137,7 @@ Canonical path MUST 拒绝 empty/absolute path、backslash、NUL、LF、empty se
 - **GIVEN** 三层都提供允许的同一路径 JSON
 - **WHEN** 生成 plan
 - **THEN** artifact 使用 store bytes
-- **THEN** owner evidence 记录 `stores` layer、原始 source path、SHA-256、mode 与 runtime-sync-writable=true
+- **THEN** `CompositionPlan` owner 记录 `stores` layer、原始 source path、SHA-256、mode 与 runtime-sync-writable=true
 
 #### Scenario: store 尝试覆盖 runtime code
 - **GIVEN** store layer 与 source 或 overlay 的 Liquid/asset 路径冲突
@@ -128,14 +157,22 @@ Canonical path MUST 拒绝 empty/absolute path、backslash、NUL、LF、empty se
 - **GIVEN** 合法合成项目
 - **WHEN** 执行 `check --root <root> --store alpha-store --json`
 - **THEN** stdout 只包含缩进 JSON 与结尾换行，退出状态为 0
-- **THEN** JSON 包含 registry、theme identity、allowed roots、selected/excluded、findings、owner 与 hash-algorithm 合同
+- **THEN** JSON 包含 common registry、theme identity、allowed roots、selected/excluded、findings、evaluation 与 hash-algorithm fields
+- **THEN** JSON 不包含 materialized owner 或 `repository_hygiene`
 - **THEN** preflight evidence 标记 `deliverable=false` 且不声称已经 materialize
+
+#### Scenario: owners 保留为 structured plan API
+- **GIVEN** source、selected overlay 与 store JSON layer 已完成 Git resolver startup 和 frozen plan construction
+- **WHEN** composition consumer 读取 `CompositionPlan`
+- **THEN** owners 以 path 稳定排序，并包含 layer、原始 source path、SHA-256、mode 与 runtime-sync-writable
+- **THEN** 后续 materialization/dev/backfill tests 可消费该 structured API，不要求 `check --json` 序列化 owners
 
 #### Scenario: plan 阶段无副作用
 - **GIVEN** `.runtime` 与 `dist` 均不存在
 - **WHEN** 执行 `check`
 - **THEN** 两个目录保持不存在
-- **THEN** 不调用 `shopify`、`git` 或 shell
+- **THEN** 不调用 `shopify`、shell、Git write/remote、网络、Connector、Publish 或 Live action
+- **THEN** 只执行已冻结的四条只读 Git resolver startup 命令
 
 #### Scenario: 同 bytes 不受遍历顺序影响
 - **GIVEN** 两个项目包含相同 path、mode 与 bytes，但创建顺序不同
@@ -170,10 +207,10 @@ Canonical path MUST 拒绝 empty/absolute path、backslash、NUL、LF、empty se
 - **THEN** 输入与已有输出均不变
 
 ### Requirement: 本 change 的证据层级保持本地
-系统 SHALL 把本 change 的成功声明限定为 config、plan、artifact 与本地测试证据；不得从这些结果推导 Shopify CLI、Git、Connector、readback、Publish 或 Live 状态。
+系统 SHALL 把本 change 的成功声明限定为 config、只读 Git resolver identity、plan、artifact 与本地测试证据；不得从这些结果推导 Shopify CLI、Git write/remote、网络、Connector、readback、Publish 或 Live 状态。
 
 #### Scenario: 本地 composition 全部通过
 - **GIVEN** Rust、Python 与 differential tests 全部通过
 - **WHEN** 生成阶段交付报告
-- **THEN** 报告可声明 local artifact contract 已验证
-- **THEN** deploy、readback、Connector、Publish 与 Live 均标记 `Cannot Claim`
+- **THEN** 报告可声明 local artifact contract 与已测试的只读 Git resolver startup 已验证
+- **THEN** Shopify、Git write/remote、网络、deploy、readback、Connector、Publish 与 Live 均标记 `Cannot Claim`
