@@ -48,6 +48,13 @@ pub struct FrozenTree {
     pub root_sha256: Option<String>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct OverlayInventory {
+    pub manifest_json: Vec<u8>,
+    pub patches_json: Vec<u8>,
+    pub payloads: Vec<String>,
+}
+
 #[derive(Debug)]
 pub struct TreeError {
     category: &'static str,
@@ -84,6 +91,220 @@ pub fn freeze_tree(root: &Path, kind: TreeKind) -> Result<FrozenTree, TreeError>
         lifetime: std::marker::PhantomData,
     };
     scanner.freeze(root)
+}
+
+pub(crate) fn inspect_overlay(root: &Path) -> Result<OverlayInventory, TreeError> {
+    #[cfg(not(unix))]
+    {
+        let _ = root;
+        return Err(TreeError::new(
+            "overlay-layer-invalid",
+            "equivalent filesystem identity is unsupported",
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        let pre = std::fs::symlink_metadata(root)
+            .map(Metadata::from_just_metadata)
+            .map_err(|error| TreeError::new("overlay-layer-invalid", format!("root: inspect: {error}")))?;
+        if pre.is_symlink() || !pre.is_dir() {
+            return Err(TreeError::new(
+                "overlay-layer-invalid",
+                "root: must be a non-symlink directory",
+            ));
+        }
+        let directory = Dir::open_ambient_dir(root, ambient_authority()).map_err(|error| {
+            TreeError::new("overlay-layer-invalid", format!("root: open: {error}"))
+        })?;
+        let opened = directory.dir_metadata().map_err(|error| {
+            TreeError::new(
+                "overlay-layer-invalid",
+                format!("root: inspect opened handle: {error}"),
+            )
+        })?;
+        ensure_same_metadata(&pre, &opened).map_err(|reason| {
+            TreeError::new(
+                "overlay-layer-invalid",
+                format!("root: changed during open: {reason}"),
+            )
+        })?;
+
+        let mut inspector = OverlayInspector {
+            manifest_json: None,
+            patches_json: None,
+            payloads: Vec::new(),
+        };
+        inspector.scan_directory(&directory, "")?;
+
+        let final_handle = directory.dir_metadata().map_err(|error| {
+            TreeError::new(
+                "overlay-layer-invalid",
+                format!("root: verify final handle: {error}"),
+            )
+        })?;
+        let final_path = std::fs::symlink_metadata(root)
+            .map(Metadata::from_just_metadata)
+            .map_err(|error| {
+                TreeError::new(
+                    "overlay-layer-invalid",
+                    format!("root: verify final path: {error}"),
+                )
+            })?;
+        ensure_same_metadata(&pre, &final_handle).map_err(|reason| {
+            TreeError::new(
+                "overlay-layer-invalid",
+                format!("root: handle changed during scan: {reason}"),
+            )
+        })?;
+        ensure_same_metadata(&pre, &final_path).map_err(|reason| {
+            TreeError::new(
+                "overlay-layer-invalid",
+                format!("root: path changed during scan: {reason}"),
+            )
+        })?;
+
+        let manifest_json = inspector.manifest_json.ok_or_else(|| {
+            TreeError::new("overlay-layer-invalid", "manifest.json: required control file is missing")
+        })?;
+        let patches_json = inspector.patches_json.ok_or_else(|| {
+            TreeError::new("overlay-layer-invalid", "patches.json: required control file is missing")
+        })?;
+        inspector
+            .payloads
+            .sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
+        Ok(OverlayInventory {
+            manifest_json,
+            patches_json,
+            payloads: inspector.payloads,
+        })
+    }
+}
+
+#[cfg(unix)]
+struct OverlayInspector {
+    manifest_json: Option<Vec<u8>>,
+    patches_json: Option<Vec<u8>>,
+    payloads: Vec<String>,
+}
+
+#[cfg(unix)]
+impl OverlayInspector {
+    fn scan_directory(&mut self, directory: &Dir, parent: &str) -> Result<(), TreeError> {
+        let entries = directory.entries().map_err(|error| self.io_error(parent, "list", error))?;
+        let mut entries = entries
+            .map(|entry| {
+                entry
+                    .map(|entry| (entry.file_name(), entry))
+                    .map_err(|error| self.io_error(parent, "read entry", error))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        entries.sort_by(|left, right| os_bytes(&left.0).cmp(os_bytes(&right.0)));
+
+        for (name, entry) in entries {
+            let segment = name
+                .to_str()
+                .ok_or_else(|| self.error(parent, "non-UTF-8 path segment"))?;
+            let relative = join_path(parent, segment);
+            let pre = directory
+                .symlink_metadata(&name)
+                .map_err(|error| self.io_error(&relative, "inspect", error))?;
+            if pre.is_symlink() {
+                return Err(self.error(&relative, "symlink is forbidden"));
+            }
+
+            if parent.is_empty() && matches!(segment, "manifest.json" | "patches.json") {
+                if !pre.is_file() {
+                    return Err(self.error(&relative, "control file must be regular"));
+                }
+                let bytes = self.read_control(&entry, &pre, &relative)?;
+                match segment {
+                    "manifest.json" => self.manifest_json = Some(bytes),
+                    "patches.json" => self.patches_json = Some(bytes),
+                    _ => unreachable!("matched control file name"),
+                }
+                continue;
+            }
+
+            validate_segment(segment).map_err(|reason| self.error(&relative, reason))?;
+            if parent.is_empty() && !ALLOWED_ROOTS.contains(&segment) {
+                return Err(self.error(&relative, "top-level entry is not an allowed root"));
+            }
+            if pre.is_dir() {
+                let child = entry
+                    .open_dir()
+                    .map_err(|error| self.io_error(&relative, "open directory", error))?;
+                let opened = child
+                    .dir_metadata()
+                    .map_err(|error| self.io_error(&relative, "inspect directory handle", error))?;
+                ensure_same_metadata(&pre, &opened).map_err(|reason| {
+                    self.error(&relative, format!("directory changed during open: {reason}"))
+                })?;
+                self.scan_directory(&child, &relative)?;
+                let post_handle = child
+                    .dir_metadata()
+                    .map_err(|error| self.io_error(&relative, "verify directory handle", error))?;
+                let post_path = directory
+                    .symlink_metadata(&name)
+                    .map_err(|error| self.io_error(&relative, "verify directory path", error))?;
+                ensure_same_metadata(&pre, &post_handle).map_err(|reason| {
+                    self.error(&relative, format!("directory handle changed: {reason}"))
+                })?;
+                ensure_same_metadata(&pre, &post_path).map_err(|reason| {
+                    self.error(&relative, format!("directory path changed: {reason}"))
+                })?;
+            } else if pre.is_file() {
+                if parent.is_empty() {
+                    return Err(self.error(&relative, "top-level ordinary file is forbidden"));
+                }
+                let post_path = directory
+                    .symlink_metadata(&name)
+                    .map_err(|error| self.io_error(&relative, "verify payload path", error))?;
+                ensure_same_metadata(&pre, &post_path).map_err(|reason| {
+                    self.error(&relative, format!("payload changed during inspect: {reason}"))
+                })?;
+                self.payloads.push(relative);
+            } else {
+                return Err(self.error(&relative, "non-regular filesystem entry is forbidden"));
+            }
+        }
+        Ok(())
+    }
+
+    fn read_control(
+        &self,
+        entry: &cap_std::fs::DirEntry,
+        before: &Metadata,
+        relative: &str,
+    ) -> Result<Vec<u8>, TreeError> {
+        let mut opened = entry.open().map_err(|error| self.io_error(relative, "open", error))?;
+        let opened_metadata = opened
+            .metadata()
+            .map_err(|error| self.io_error(relative, "inspect file handle", error))?;
+        ensure_same_metadata(before, &opened_metadata)
+            .map_err(|reason| self.error(relative, format!("file changed during open: {reason}")))?;
+        let mut bytes = Vec::new();
+        opened
+            .read_to_end(&mut bytes)
+            .map_err(|error| self.io_error(relative, "read file", error))?;
+        let post = opened
+            .metadata()
+            .map_err(|error| self.io_error(relative, "verify file handle", error))?;
+        ensure_same_metadata(before, &post)
+            .map_err(|reason| self.error(relative, format!("file changed during read: {reason}")))?;
+        Ok(bytes)
+    }
+
+    fn error(&self, path: impl AsRef<str>, reason: impl AsRef<str>) -> TreeError {
+        TreeError::new(
+            "overlay-layer-invalid",
+            format!("{}: {}", display_path(path.as_ref()), reason.as_ref()),
+        )
+    }
+
+    fn io_error(&self, path: impl AsRef<str>, action: &str, error: std::io::Error) -> TreeError {
+        self.error(path, format!("{action}: {error}"))
+    }
 }
 
 pub fn root_hash(files: &[FrozenFile]) -> Result<String, TreeError> {
