@@ -6,9 +6,9 @@
 
 ## 2. Registry 与项目解析
 
-- [ ] 2.1 在 `src/project.rs` 单元测试先冻结有效 registry、duplicate/unknown/multiple-doc/credential-like key、golden/enabled/status/safe-id、canonical `src`/`stores/<store>` 与 legacy JSON 拒绝；逐项运行 RED 并确认失败原因来自缺少 production parser。
-- [ ] 2.2 使用 `serde_yaml_ng` typed parse + 独立 key scan 实现严格 YAML registry 与 store resolution；运行 project 单元测试 GREEN，并运行 `cargo clippy --all-targets --all-features -- -D warnings` 验证无弱化解析或 lint 例外。
-- [ ] 2.3 在 `tests/fixtures/minimal-project/` 添加只含 `alpha-store`/`beta-store`/`example.myshopify.com` 的中性 fixture，并在 `tests/project_contract.rs` 覆盖错误发生在 theme scan 前；运行目标测试后创建 `feat(project): 冻结多站点配置合同` 本地 commit。
+- [x] 2.1 在 `src/project.rs` 单元测试先冻结有效 registry、duplicate/unknown/multiple-doc/credential-like key、golden/enabled/status/safe-id、canonical `src`/`stores/<store>` 与 legacy JSON 拒绝；逐项运行 RED 并确认失败原因来自缺少 production parser。
+- [x] 2.2 使用 `serde_yaml_ng` typed parse + 独立 key scan 实现严格 YAML registry 与 store resolution；运行 project 单元测试 GREEN，并运行 `cargo clippy --all-targets --all-features -- -D warnings` 验证无弱化解析或 lint 例外。
+- [x] 2.3 在 `tests/fixtures/minimal-project/` 添加只含 `alpha-store`/`beta-store`/`example.myshopify.com` 的中性 fixture，并在 `tests/project_contract.rs` 覆盖错误发生在 theme scan 前；运行目标测试后创建 `feat(project): 冻结多站点配置合同` 本地 commit。
 
 ## 3. Frozen tree、overlay selection 与 composition plan
 
