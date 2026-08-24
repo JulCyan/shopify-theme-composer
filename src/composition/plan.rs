@@ -407,6 +407,10 @@ enum PreliminaryHookPoint {
     ThemeFileOpen,
     StoreDirectoryRecursion,
     StoreJsonRead,
+    DirectoryOpened,
+    FileOpened,
+    DirectoryAction,
+    FileRead,
 }
 
 #[cfg(test)]
@@ -698,17 +702,27 @@ where
     })?;
 
     let result = action(&opened);
-    let final_handle = opened
-        .dir_metadata()
-        .map_err(|error| preliminary_io_error(category, "root", "verify final handle", error))?;
-    let final_path = std::fs::symlink_metadata(root)
-        .map(Metadata::from_just_metadata)
-        .map_err(|error| preliminary_io_error(category, "root", "verify final path", error))?;
-    preliminary_same_metadata(&before, &final_handle)
-        .map_err(|reason| PlanError::new(category, format!("root: handle changed: {reason}")))?;
-    preliminary_same_metadata(&before, &final_path)
-        .map_err(|reason| PlanError::new(category, format!("root: path changed: {reason}")))?;
-    result
+    let final_verification = (|| {
+        let final_handle = opened.dir_metadata().map_err(|error| {
+            preliminary_io_error(category, "root", "verify final handle", error)
+        })?;
+        let final_path = std::fs::symlink_metadata(root)
+            .map(Metadata::from_just_metadata)
+            .map_err(|error| preliminary_io_error(category, "root", "verify final path", error))?;
+        preliminary_same_metadata(&before, &final_handle).map_err(|reason| {
+            PlanError::new(category, format!("root: handle changed: {reason}"))
+        })?;
+        preliminary_same_metadata(&before, &final_path)
+            .map_err(|reason| PlanError::new(category, format!("root: path changed: {reason}")))?;
+        Ok(())
+    })();
+    match result {
+        Err(error) => Err(error),
+        Ok(value) => {
+            final_verification?;
+            Ok(value)
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -736,9 +750,18 @@ where
         ));
     }
     before_open();
-    let opened = parent
-        .open_dir(name)
-        .map_err(|error| preliminary_io_error(category, relative, "open directory", error))?;
+    let opened = match parent.open_dir(name) {
+        Ok(opened) => opened,
+        Err(open_error) => {
+            verify_preliminary_path(parent, name, &before, relative, category, "after open")?;
+            return Err(preliminary_io_error(
+                category,
+                relative,
+                "open directory",
+                open_error,
+            ));
+        }
+    };
     let opened_metadata = opened.dir_metadata().map_err(|error| {
         preliminary_io_error(category, relative, "inspect directory handle", error)
     })?;
@@ -748,20 +771,33 @@ where
             format!("{relative}: directory changed during open: {reason}"),
         )
     })?;
+    #[cfg(test)]
+    call_preliminary_hook(PreliminaryHookPoint::DirectoryOpened, relative);
     verify_preliminary_path(parent, name, &before, relative, category, "after open")?;
 
+    #[cfg(test)]
+    call_preliminary_hook(PreliminaryHookPoint::DirectoryAction, relative);
     let result = action(&opened);
-    let final_handle = opened.dir_metadata().map_err(|error| {
-        preliminary_io_error(category, relative, "verify directory handle", error)
-    })?;
-    preliminary_same_metadata(&before, &final_handle).map_err(|reason| {
-        PlanError::new(
-            category,
-            format!("{relative}: directory handle changed: {reason}"),
-        )
-    })?;
-    verify_preliminary_path(parent, name, &before, relative, category, "after recursion")?;
-    result
+    let final_verification = (|| {
+        let final_handle = opened.dir_metadata().map_err(|error| {
+            preliminary_io_error(category, relative, "verify directory handle", error)
+        })?;
+        preliminary_same_metadata(&before, &final_handle).map_err(|reason| {
+            PlanError::new(
+                category,
+                format!("{relative}: directory handle changed: {reason}"),
+            )
+        })?;
+        verify_preliminary_path(parent, name, &before, relative, category, "after recursion")?;
+        Ok(())
+    })();
+    match result {
+        Err(error) => Err(error),
+        Ok(value) => {
+            final_verification?;
+            Ok(value)
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -787,9 +823,18 @@ where
         ));
     }
     before_open();
-    let mut opened = parent
-        .open(name)
-        .map_err(|error| preliminary_io_error(category, relative, "open file", error))?;
+    let mut opened = match parent.open(name) {
+        Ok(opened) => opened,
+        Err(open_error) => {
+            verify_preliminary_path(parent, name, &before, relative, category, "before read")?;
+            return Err(preliminary_io_error(
+                category,
+                relative,
+                "open file",
+                open_error,
+            ));
+        }
+    };
     let opened_metadata = opened
         .metadata()
         .map_err(|error| preliminary_io_error(category, relative, "inspect file handle", error))?;
@@ -799,8 +844,12 @@ where
             format!("{relative}: file changed during open: {reason}"),
         )
     })?;
+    #[cfg(test)]
+    call_preliminary_hook(PreliminaryHookPoint::FileOpened, relative);
     verify_preliminary_path(parent, name, &before, relative, category, "before read")?;
 
+    #[cfg(test)]
+    call_preliminary_hook(PreliminaryHookPoint::FileRead, relative);
     let mut bytes = Vec::new();
     let read_result = opened
         .read_to_end(&mut bytes)
@@ -1203,23 +1252,35 @@ esac
         let moved = outside.path().join("settings_schema.json");
         let hook_public = public.clone();
         let hook_moved = moved.clone();
+        let crossed_read_gate = Rc::new(Cell::new(false));
+        let observed_crossed_read_gate = Rc::clone(&crossed_read_gate);
 
         let result = with_preliminary_hook(
             move |point, relative| {
-                if point == PreliminaryHookPoint::ThemeFileOpen
+                if point == PreliminaryHookPoint::FileOpened
                     && relative == "config/settings_schema.json"
                 {
                     fs::rename(&hook_public, &hook_moved).expect("move theme file outside");
                     symlink(&hook_moved, &hook_public)
                         .expect("replace theme file with same-inode symlink");
                 }
+                if point == PreliminaryHookPoint::FileRead
+                    && relative == "config/settings_schema.json"
+                {
+                    observed_crossed_read_gate.set(true);
+                }
             },
             || preliminary_theme_identity(&source_root),
         );
 
+        let error = result.expect_err("preliminary theme file swap must fail before read");
+        assert_eq!(
+            error.to_string(),
+            "theme-identity-invalid: config/settings_schema.json: path changed before read: type changed"
+        );
         assert!(
-            result.is_err(),
-            "preliminary theme read must not follow a replacement symlink"
+            !crossed_read_gate.get(),
+            "theme file bytes must not be read"
         );
     }
 
@@ -1235,21 +1296,31 @@ esac
         let moved = outside.path().join("config");
         let hook_public = public.clone();
         let hook_moved = moved.clone();
+        let crossed_directory_gate = Rc::new(Cell::new(false));
+        let observed_crossed_directory_gate = Rc::clone(&crossed_directory_gate);
 
         let result = with_preliminary_hook(
             move |point, relative| {
-                if point == PreliminaryHookPoint::ThemeConfigOpen && relative == "config" {
+                if point == PreliminaryHookPoint::DirectoryOpened && relative == "config" {
                     fs::rename(&hook_public, &hook_moved).expect("move config directory outside");
                     symlink(&hook_moved, &hook_public)
                         .expect("replace config directory with same-inode symlink");
+                }
+                if point == PreliminaryHookPoint::DirectoryAction && relative == "config" {
+                    observed_crossed_directory_gate.set(true);
                 }
             },
             || preliminary_theme_identity(&source_root),
         );
 
+        let error = result.expect_err("preliminary config swap must fail before directory action");
+        assert_eq!(
+            error.to_string(),
+            "theme-identity-invalid: config: path changed after open: type changed"
+        );
         assert!(
-            result.is_err(),
-            "preliminary theme read must verify its config ancestor capability"
+            !crossed_directory_gate.get(),
+            "theme config action must not run"
         );
     }
 
@@ -1265,23 +1336,32 @@ esac
         let moved = outside.path().join("product.json");
         let hook_public = public.clone();
         let hook_moved = moved.clone();
+        let crossed_read_gate = Rc::new(Cell::new(false));
+        let observed_crossed_read_gate = Rc::clone(&crossed_read_gate);
 
         let result = with_preliminary_hook(
             move |point, relative| {
-                if point == PreliminaryHookPoint::StoreJsonRead
-                    && relative == "templates/product.json"
+                if point == PreliminaryHookPoint::FileOpened && relative == "templates/product.json"
                 {
                     fs::rename(&hook_public, &hook_moved).expect("move store JSON outside");
                     symlink(&hook_moved, &hook_public)
                         .expect("replace store JSON with same-inode symlink");
                 }
+                if point == PreliminaryHookPoint::FileRead && relative == "templates/product.json" {
+                    observed_crossed_read_gate.set(true);
+                }
             },
             || preliminary_store_json(&store_root),
         );
 
+        let error = result.expect_err("preliminary store JSON swap must fail before read");
+        assert_eq!(
+            error.to_string(),
+            "store-layer-invalid: templates/product.json: path changed before read: type changed"
+        );
         assert!(
-            result.is_err(),
-            "preliminary store JSON read must not follow a replacement symlink"
+            !crossed_read_gate.get(),
+            "store JSON bytes must not be read"
         );
     }
 
@@ -1297,22 +1377,32 @@ esac
         let moved = outside.path().join("templates");
         let hook_public = public.clone();
         let hook_moved = moved.clone();
+        let crossed_directory_gate = Rc::new(Cell::new(false));
+        let observed_crossed_directory_gate = Rc::clone(&crossed_directory_gate);
 
         let result = with_preliminary_hook(
             move |point, relative| {
-                if point == PreliminaryHookPoint::StoreDirectoryRecursion && relative == "templates"
-                {
+                if point == PreliminaryHookPoint::DirectoryOpened && relative == "templates" {
                     fs::rename(&hook_public, &hook_moved).expect("move store directory outside");
                     symlink(&hook_moved, &hook_public)
                         .expect("replace store directory with same-inode symlink");
+                }
+                if point == PreliminaryHookPoint::DirectoryAction && relative == "templates" {
+                    observed_crossed_directory_gate.set(true);
                 }
             },
             || preliminary_store_json(&store_root),
         );
 
+        let error =
+            result.expect_err("preliminary store directory swap must fail before recursion");
+        assert_eq!(
+            error.to_string(),
+            "store-layer-invalid: templates: path changed after open: type changed"
+        );
         assert!(
-            result.is_err(),
-            "preliminary store traversal must verify child directory capability"
+            !crossed_directory_gate.get(),
+            "store directory recursion must not run"
         );
     }
 

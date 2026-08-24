@@ -76,7 +76,7 @@ pub(crate) fn resolve_repository_with_environment(
     if !reported_root.is_absolute() {
         return Err(GitError::new("project root is not absolute"));
     }
-    if reported_root != canonical_root {
+    if reported_root.as_os_str() != canonical_root.as_os_str() {
         return Err(GitError::new(format!(
             "project root mismatch: expected {}, got {}",
             canonical_root.display(),
@@ -209,7 +209,7 @@ fn canonical_absolute_path(bytes: &[u8], label: &str) -> Result<PathBuf, GitErro
     let canonical = raw
         .canonicalize()
         .map_err(|error| GitError::new(format!("canonicalize {label}: {error}")))?;
-    if raw != canonical {
+    if raw.as_os_str() != canonical.as_os_str() {
         return Err(GitError::new(format!("{label} is not canonical")));
     }
     Ok(canonical)
@@ -408,6 +408,109 @@ esac
                 canonical.display(),
                 common.display(),
             )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_project_root_dot_alias_with_component_equal_raw_text() {
+        let repository = tempfile::tempdir().expect("create repository root");
+        let canonical = repository.path().canonicalize().expect("canonical root");
+        let raw_alias = PathBuf::from(format!("{}/.", canonical.display()));
+        assert_eq!(raw_alias, canonical, "fixture must be component-equal");
+        assert_ne!(
+            raw_alias.as_os_str(),
+            canonical.as_os_str(),
+            "fixture must preserve distinct raw text"
+        );
+        let (fake, _) = fake_git(&canonical, "sha1");
+        let mut test_environment = environment(fake.path());
+        set_environment(
+            &mut test_environment,
+            "FAKE_PROJECT_ROOT",
+            raw_alias.into_os_string(),
+        );
+
+        let error = resolve_repository_with_environment(&canonical, test_environment)
+            .expect_err("raw project root dot alias must fail");
+
+        assert_eq!(error.category(), "patch-evaluator-unavailable");
+        assert!(error.context.contains("project root mismatch"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_git_dir_dot_alias_with_component_equal_raw_text() {
+        let repository = tempfile::tempdir().expect("create repository root");
+        let canonical = repository.path().canonicalize().expect("canonical root");
+        let (fake, _) = fake_git(&canonical, "sha1");
+        let canonical_git_dir = fake
+            .path()
+            .join("git-dir")
+            .canonicalize()
+            .expect("canonical fake git dir");
+        let raw_alias = PathBuf::from(format!("{}/.", canonical_git_dir.display()));
+        assert_eq!(
+            raw_alias, canonical_git_dir,
+            "fixture must be component-equal"
+        );
+        assert_ne!(
+            raw_alias.as_os_str(),
+            canonical_git_dir.as_os_str(),
+            "fixture must preserve distinct raw text"
+        );
+        let mut test_environment = environment(fake.path());
+        set_environment(
+            &mut test_environment,
+            "FAKE_GIT_DIR",
+            raw_alias.into_os_string(),
+        );
+
+        let error = resolve_repository_with_environment(&canonical, test_environment)
+            .expect_err("raw git dir dot alias must fail");
+
+        assert_eq!(error.category(), "patch-evaluator-unavailable");
+        assert!(
+            error.context.contains("git dir is not canonical"),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_common_dir_duplicate_separator_with_component_equal_raw_text() {
+        let repository = tempfile::tempdir().expect("create repository root");
+        let canonical = repository.path().canonicalize().expect("canonical root");
+        let (fake, _) = fake_git(&canonical, "sha1");
+        let canonical_common_dir = fake
+            .path()
+            .join("common-dir")
+            .canonicalize()
+            .expect("canonical fake common dir");
+        let raw_alias = PathBuf::from(format!("{}//", canonical_common_dir.display()));
+        assert_eq!(
+            raw_alias, canonical_common_dir,
+            "fixture must be component-equal"
+        );
+        assert_ne!(
+            raw_alias.as_os_str(),
+            canonical_common_dir.as_os_str(),
+            "fixture must preserve distinct raw text"
+        );
+        let mut test_environment = environment(fake.path());
+        set_environment(
+            &mut test_environment,
+            "FAKE_COMMON_DIR",
+            raw_alias.into_os_string(),
+        );
+
+        let error = resolve_repository_with_environment(&canonical, test_environment)
+            .expect_err("raw common dir duplicate separator must fail");
+
+        assert_eq!(error.category(), "patch-evaluator-unavailable");
+        assert!(
+            error.context.contains("git common dir is not canonical"),
+            "{error}"
         );
     }
 
