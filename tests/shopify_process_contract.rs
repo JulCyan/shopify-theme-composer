@@ -1,10 +1,12 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::io::Write as _;
+use std::io::{self, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use shopify_theme_composer::external::shopify::{
     DevCommand, ListCommand, PullCommand, PushCommand, run_list, run_pull, run_push, spawn_dev,
@@ -21,6 +23,9 @@ struct FakeShopify {
     bin: PathBuf,
     log: PathBuf,
     shell_marker: PathBuf,
+    dev_started: PathBuf,
+    dev_returned: PathBuf,
+    dev_release: PathBuf,
 }
 
 impl FakeShopify {
@@ -49,6 +54,10 @@ family="$2"
     printf 'STDIN\t<eof>\n'
   fi
 } > "$FAKE_SHOPIFY_LOG"
+if [ "$family" = dev ] && [ "$SHOPIFY_PROCESS_SCENARIO" = dev-live-gate ]; then
+  printf started > "$FAKE_DEV_STARTED"
+  while [ ! -e "$FAKE_DEV_RELEASE" ]; do :; done
+fi
 printf 'fake-stdout-%s' "$family"
 printf 'fake-stderr-%s' "$family" >&2
 case "$family" in
@@ -69,51 +78,22 @@ esac
             bin,
             log: temp.path().join("shopify.log"),
             shell_marker: temp.path().join("shell-marker"),
+            dev_started: temp.path().join("dev-started"),
+            dev_returned: temp.path().join("dev-returned"),
+            dev_release: temp.path().join("dev-release"),
             _temp: temp,
         }
     }
 
     fn run(&self, scenario: &str) -> Output {
-        run_isolated(
-            scenario,
-            &self.bin,
-            &self.project_root,
-            &self.runtime_root,
-            &self.log,
-            &self.shell_marker,
-        )
+        run_isolated(scenario, &self.bin, self)
     }
 }
 
-fn run_isolated(
-    scenario: &str,
-    bin: &Path,
-    project_root: &Path,
-    runtime_root: &Path,
-    log: &Path,
-    shell_marker: &Path,
-) -> Output {
-    let mut child = Command::new(std::env::current_exe().expect("resolve integration test binary"));
-    child
-        .arg("shopify_process_child_entry")
-        .arg("--exact")
-        .arg("--nocapture")
-        .arg("--test-threads=1")
-        .env(CHILD_MODE, CHILD_MODE_VALUE)
-        .env("SHOPIFY_PROCESS_SCENARIO", scenario)
-        .env("SHOPIFY_PROCESS_PROJECT_ROOT", project_root)
-        .env("SHOPIFY_PROCESS_RUNTIME_ROOT", runtime_root)
-        .env("SHOPIFY_PROCESS_LOG", log)
-        .env("SHOPIFY_PROCESS_SHELL_MARKER", shell_marker)
-        .env("PATH", bin)
-        .env("FAKE_SHOPIFY_LOG", log)
-        .env(PARENT_SENTINEL, "inherited-parent")
-        .env("SHOPIFY_CLI_AGENT_INFO", "poison-info")
-        .env("SHOPIFY_CLI_AGENT_IDS", "poison-ids")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = child.spawn().expect("start isolated process-adapter test");
+fn run_isolated(scenario: &str, bin: &Path, fixture: &FakeShopify) -> Output {
+    let mut child = isolated_command(scenario, bin, fixture)
+        .spawn()
+        .expect("start isolated process-adapter test");
     child
         .stdin
         .take()
@@ -123,6 +103,113 @@ fn run_isolated(
     child
         .wait_with_output()
         .expect("wait for isolated process-adapter test")
+}
+
+fn isolated_command(scenario: &str, bin: &Path, fixture: &FakeShopify) -> Command {
+    let mut command =
+        Command::new(std::env::current_exe().expect("resolve integration test binary"));
+    command
+        .arg("shopify_process_child_entry")
+        .arg("--exact")
+        .arg("--nocapture")
+        .arg("--test-threads=1")
+        .env(CHILD_MODE, CHILD_MODE_VALUE)
+        .env("SHOPIFY_PROCESS_SCENARIO", scenario)
+        .env("SHOPIFY_PROCESS_PROJECT_ROOT", &fixture.project_root)
+        .env("SHOPIFY_PROCESS_RUNTIME_ROOT", &fixture.runtime_root)
+        .env("SHOPIFY_PROCESS_LOG", &fixture.log)
+        .env("SHOPIFY_PROCESS_SHELL_MARKER", &fixture.shell_marker)
+        .env("SHOPIFY_PROCESS_DEV_RETURNED", &fixture.dev_returned)
+        .env("PATH", bin)
+        .env("FAKE_SHOPIFY_LOG", &fixture.log)
+        .env("FAKE_DEV_STARTED", &fixture.dev_started)
+        .env("FAKE_DEV_RELEASE", &fixture.dev_release)
+        .env(PARENT_SENTINEL, "inherited-parent")
+        .env("SHOPIFY_CLI_AGENT_INFO", "poison-info")
+        .env("SHOPIFY_CLI_AGENT_IDS", "poison-ids")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+fn wait_or_kill(child: &mut Child, timeout: Duration) -> io::Result<ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if Instant::now() >= deadline {
+            child.kill()?;
+            let _ = child.wait();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "test-owned child did not exit after release",
+            ));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+struct ReleasingChild {
+    child: Option<Child>,
+    release: PathBuf,
+}
+
+impl ReleasingChild {
+    fn write_stdin(&mut self, bytes: &[u8]) {
+        self.child
+            .as_mut()
+            .expect("isolated child present")
+            .stdin
+            .take()
+            .expect("isolated child stdin")
+            .write_all(bytes)
+            .expect("write isolated child stdin");
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.child
+            .as_mut()
+            .expect("isolated child present")
+            .try_wait()
+    }
+
+    fn release(&self) {
+        fs::write(&self.release, b"release").expect("release fake dev child");
+    }
+
+    fn finish(mut self) -> Output {
+        self.release();
+        wait_or_kill(
+            self.child.as_mut().expect("isolated child present"),
+            Duration::from_secs(5),
+        )
+        .expect("isolated test process exits after release");
+        self.child
+            .take()
+            .expect("isolated child present")
+            .wait_with_output()
+            .expect("collect isolated process-adapter output")
+    }
+
+    fn wait(mut self) -> io::Result<ExitStatus> {
+        let status = wait_or_kill(
+            self.child.as_mut().expect("direct child present"),
+            Duration::from_secs(5),
+        )?;
+        self.child.take();
+        Ok(status)
+    }
+}
+
+impl Drop for ReleasingChild {
+    fn drop(&mut self) {
+        let _ = fs::write(&self.release, b"release");
+        if let Some(child) = &mut self.child {
+            let _ = wait_or_kill(child, Duration::from_secs(1));
+        }
+    }
 }
 
 fn expected_info() -> String {
@@ -289,6 +376,45 @@ fn dev_without_explicit_theme_omits_the_optional_pair() {
 }
 
 #[test]
+fn spawn_dev_returns_while_the_direct_child_is_still_live() {
+    let fixture = FakeShopify::new();
+    let child = isolated_command("dev-live-gate", &fixture.bin, &fixture)
+        .spawn()
+        .expect("start isolated live-child observation");
+    let mut child = ReleasingChild {
+        child: Some(child),
+        release: fixture.dev_release.clone(),
+    };
+    child.write_stdin(b"input-for-dev-live-gate\n");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut returned_while_started = false;
+    let mut early_middle_exit = None;
+    while Instant::now() < deadline {
+        if fixture.dev_started.exists() && fixture.dev_returned.exists() {
+            returned_while_started = true;
+            break;
+        }
+        if let Some(status) = child.try_wait().expect("inspect isolated test process") {
+            early_middle_exit = Some(status);
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let output = child.finish();
+    assert!(
+        returned_while_started,
+        "spawn_dev did not return a live direct child before release; early_status={early_middle_exit:?}\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_child_success(&output);
+    assert!(fixture.dev_started.exists());
+    assert!(fixture.dev_returned.exists());
+}
+
+#[test]
 fn shell_looking_context_remains_one_literal_argument() {
     let fixture = FakeShopify::new();
     let output = fixture.run("list-shell-literal");
@@ -313,14 +439,7 @@ fn missing_executable_fails_only_when_each_family_executes() {
         let fixture = FakeShopify::new();
         let empty_bin = fixture._temp.path().join("empty-bin");
         fs::create_dir(&empty_bin).expect("create empty PATH");
-        let output = run_isolated(
-            scenario,
-            &empty_bin,
-            &fixture.project_root,
-            &fixture.runtime_root,
-            &fixture.log,
-            &fixture.shell_marker,
-        );
+        let output = run_isolated(scenario, &empty_bin, &fixture);
         assert_child_success(&output);
         assert!(
             !fixture.log.exists(),
@@ -375,6 +494,7 @@ fn shopify_process_child_entry() {
         .map(|status| {
             assert_eq!(status.code(), Some(0));
         }),
+        "dev-live-gate" => run_live_dev_child(&project_root, &runtime_root),
         "list" | "list-shell-literal" => run_list(&ListCommand::new(
             &project_root,
             "example.myshopify.com",
@@ -437,4 +557,32 @@ fn shopify_process_child_entry() {
     } else {
         result.expect("fake Shopify family execution");
     }
+}
+
+fn run_live_dev_child(project_root: &Path, runtime_root: &Path) -> io::Result<()> {
+    let release =
+        PathBuf::from(std::env::var_os("FAKE_DEV_RELEASE").expect("live dev release marker path"));
+    let returned = PathBuf::from(
+        std::env::var_os("SHOPIFY_PROCESS_DEV_RETURNED").expect("dev returned marker path"),
+    );
+    let child = spawn_dev(&DevCommand::new(
+        project_root,
+        "alpha-preview",
+        Some("424242".to_owned()),
+        runtime_root,
+        9296,
+        "hot-reload",
+    ))?;
+    let mut child = ReleasingChild {
+        child: Some(child),
+        release,
+    };
+    assert!(
+        child.try_wait()?.is_none(),
+        "spawn_dev returned only after the direct child had exited"
+    );
+    fs::write(returned, b"returned")?;
+    let status = child.wait()?;
+    assert_eq!(status.code(), Some(0));
+    Ok(())
 }
