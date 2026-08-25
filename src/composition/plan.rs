@@ -48,6 +48,23 @@ pub enum CompositionPurpose {
     Backfill,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PreflightStatus {
+    Ready,
+    ReviewOnly,
+    Blocked,
+}
+
+impl PreflightStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::ReviewOnly => "review-only",
+            Self::Blocked => "blocked",
+        }
+    }
+}
+
 impl CompositionPurpose {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -133,6 +150,14 @@ impl CompositionPlan {
     pub fn expected_evaluation(&self) -> &EvaluationEvidence {
         &self.expected_evaluation
     }
+
+    pub fn preflight_status(&self) -> PreflightStatus {
+        if self.expected_evaluation.deliverable {
+            PreflightStatus::Ready
+        } else {
+            PreflightStatus::ReviewOnly
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -215,11 +240,26 @@ pub fn inspect_composition_for_purpose(
     store: &str,
     purpose: CompositionPurpose,
 ) -> Result<CompositionPlan, PlanError> {
-    inspect_composition_with_patch_resolver(root, store, purpose, |canonical_root| {
-        let resolver = GitObjectResolver::open(canonical_root, Box::new(|| false))?;
-        let identity = resolver.identity().clone();
-        Ok((identity, resolver))
-    })
+    inspect_composition_with_review_intent(root, store, purpose, None)
+}
+
+pub fn inspect_composition_with_review_intent(
+    root: &Path,
+    store: &str,
+    purpose: CompositionPurpose,
+    review_intent: Option<&str>,
+) -> Result<CompositionPlan, PlanError> {
+    inspect_composition_with_patch_resolver_and_intent(
+        root,
+        store,
+        purpose,
+        review_intent,
+        |canonical_root| {
+            let resolver = GitObjectResolver::open(canonical_root, Box::new(|| false))?;
+            let identity = resolver.identity().clone();
+            Ok((identity, resolver))
+        },
+    )
 }
 
 #[allow(dead_code, reason = "retained identity-only empty-registry test seam")]
@@ -251,6 +291,21 @@ where
     R: PatchObjectResolver,
     F: FnOnce(&Path) -> Result<(RepositoryIdentity, R), GitError>,
 {
+    inspect_composition_with_patch_resolver_and_intent(root, store, purpose, None, resolver)
+}
+
+pub(crate) fn inspect_composition_with_patch_resolver_and_intent<R, F>(
+    root: &Path,
+    store: &str,
+    purpose: CompositionPurpose,
+    review_intent: Option<&str>,
+    resolver: F,
+) -> Result<CompositionPlan, PlanError>
+where
+    R: PatchObjectResolver,
+    F: FnOnce(&Path) -> Result<(RepositoryIdentity, R), GitError>,
+{
+    let review_intent = normalize_review_intent(purpose, review_intent)?;
     let project = resolve_project_store(root, store)
         .map_err(|error| PlanError::new("store-registry-invalid", error.to_string()))?;
     let canonical_root = root
@@ -433,8 +488,9 @@ where
         &theme_identity,
         &patch_evaluation.rows,
         findings.clone(),
+        review_intent.as_deref(),
     );
-    let blocked = no_intent_blocked(&patch_evaluation.rows, &findings);
+    let blocked = governance_blocked(&patch_evaluation.rows, &findings, review_intent.is_some());
     if blocked {
         let evidence = common_evidence(
             &project,
@@ -454,6 +510,12 @@ where
             "overlay-governance-blocked",
             "composition contains blocking governance findings",
             evidence,
+        ));
+    }
+    if review_intent.is_some() && !has_applicable_review_target(&patch_evaluation.rows) {
+        return Err(PlanError::new(
+            "overlay-review-intent-no-target",
+            "overlay review intent requires an applicable review-required patch",
         ));
     }
 
@@ -498,7 +560,7 @@ where
         .collect::<BTreeMap<_, _>>();
     let mut materialized_patch_ids = BTreeSet::new();
     for row in &patch_evaluation.rows {
-        if !eligible_registered_patch(row) {
+        if !eligible_registered_patch(row, review_intent.is_some()) {
             continue;
         }
         let patch = patch_by_id.get(row.patch_id.as_str()).ok_or_else(|| {
@@ -547,7 +609,7 @@ where
         PlanError::with_evidence(category, error.to_string(), partial(category))
     })?;
     let mut expected_evaluation = inspection_evaluation.clone();
-    expected_evaluation.deliverable = true;
+    expected_evaluation.deliverable = review_intent.is_none();
     expected_evaluation.materialized_root_sha256 = Some(root_sha256.clone());
     for patch in &mut expected_evaluation.patches {
         patch.materialized = materialized_patch_ids.contains(&patch.patch_id);
@@ -560,7 +622,12 @@ where
         &theme_identity,
         OverlayGovernance {
             schema_version: 1,
-            status: "ready".to_owned(),
+            status: if review_intent.is_some() {
+                "review-only"
+            } else {
+                "ready"
+            }
+            .to_owned(),
             materialization_allowed: true,
             evaluation: Some(inspection_evaluation),
             error_code: None,
@@ -578,21 +645,64 @@ where
     })
 }
 
-fn no_intent_blocked(rows: &[PatchAssessment], findings: &[Finding]) -> bool {
+fn normalize_review_intent(
+    purpose: CompositionPurpose,
+    review_intent: Option<&str>,
+) -> Result<Option<String>, PlanError> {
+    let Some(review_intent) = review_intent.filter(|intent| !intent.is_empty()) else {
+        return Ok(None);
+    };
+    if review_intent.trim().is_empty() {
+        return Err(PlanError::new(
+            "overlay-review-intent-invalid",
+            "overlay review intent must contain non-whitespace text",
+        ));
+    }
+    if !matches!(
+        purpose,
+        CompositionPurpose::Check | CompositionPurpose::Build | CompositionPurpose::Dev
+    ) {
+        return Err(PlanError::new(
+            "overlay-review-intent-invalid",
+            format!(
+                "overlay review intent is forbidden for purpose {}",
+                purpose.as_str()
+            ),
+        ));
+    }
+    Ok(Some(review_intent.to_owned()))
+}
+
+fn governance_blocked(
+    rows: &[PatchAssessment],
+    findings: &[Finding],
+    has_review_intent: bool,
+) -> bool {
     rows.iter().any(|row| {
         row.effective_state == Some(PatchEffectiveState::Invalid)
-            || (row.declared_state == DeclaredState::Active
+            || (!has_review_intent
+                && row.declared_state == DeclaredState::Active
                 && row.applicable
                 && row.effective_state == Some(PatchEffectiveState::ReviewRequired))
     }) || findings.iter().any(|finding| finding.severity == "error")
 }
 
-fn eligible_registered_patch(row: &PatchAssessment) -> bool {
+fn eligible_registered_patch(row: &PatchAssessment, has_review_intent: bool) -> bool {
     row.declared_state == DeclaredState::Active
         && row.placement == Placement::OverlayReplacement
         && row.applicable
         && row.selected
-        && row.effective_state == Some(PatchEffectiveState::Ready)
+        && (row.effective_state == Some(PatchEffectiveState::Ready)
+            || (has_review_intent
+                && row.effective_state == Some(PatchEffectiveState::ReviewRequired)))
+}
+
+fn has_applicable_review_target(rows: &[PatchAssessment]) -> bool {
+    rows.iter().any(|row| {
+        row.declared_state == DeclaredState::Active
+            && row.applicable
+            && row.effective_state == Some(PatchEffectiveState::ReviewRequired)
+    })
 }
 
 impl PlanError {
@@ -1368,6 +1478,7 @@ fn evaluation(
     identity: &ThemeIdentity,
     rows: &[PatchAssessment],
     findings: Vec<Finding>,
+    review_intent: Option<&str>,
 ) -> EvaluationEvidence {
     EvaluationEvidence {
         schema_version: 1,
@@ -1382,7 +1493,7 @@ fn evaluation(
         .to_owned(),
         registry_schema_version: selection.patch_registry.version,
         theme_identity: identity.clone(),
-        review_intent: None,
+        review_intent: review_intent.map(str::to_owned),
         selected_files: selection.selected.clone(),
         excluded_files: selection.excluded.clone(),
         scope_excluded_files: selection.scope_excluded.clone(),
@@ -1458,7 +1569,7 @@ fn hex_digest(bytes: &[u8]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::external::git::GitError;
     use std::cell::{Cell, RefCell};
@@ -1467,6 +1578,7 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
+    use std::process::Command;
     use std::rc::Rc;
 
     fn write(root: &Path, path: &str, bytes: &[u8]) {
@@ -1602,15 +1714,22 @@ mod tests {
 
     impl RecordingObjectResolver {
         fn from_spec(spec: &ReplacementSpec) -> (Self, Rc<RefCell<Vec<String>>>) {
+            Self::from_specs(std::slice::from_ref(spec))
+        }
+
+        fn from_specs(specs: &[ReplacementSpec]) -> (Self, Rc<RefCell<Vec<String>>>) {
             let calls = Rc::new(RefCell::new(Vec::new()));
             (
                 Self {
                     calls: Rc::clone(&calls),
-                    vendor_bytes: BTreeMap::from([(spec.path.clone(), spec.vendor_bytes.clone())]),
-                    payload_bytes: BTreeMap::from([(
-                        spec.path.clone(),
-                        spec.reviewed_payload_bytes.clone(),
-                    )]),
+                    vendor_bytes: specs
+                        .iter()
+                        .map(|spec| (spec.path.clone(), spec.vendor_bytes.clone()))
+                        .collect(),
+                    payload_bytes: specs
+                        .iter()
+                        .map(|spec| (spec.path.clone(), spec.reviewed_payload_bytes.clone()))
+                        .collect(),
                     failures: BTreeMap::new(),
                 },
                 calls,
@@ -1777,6 +1896,27 @@ mod tests {
         );
     }
 
+    fn install_replacements(root: &Path, specs: &[ReplacementSpec]) {
+        let mut patches = Vec::new();
+        for spec in specs {
+            install_replacement(root, spec);
+            let registry = serde_json::from_slice::<Value>(
+                &fs::read(root.join("overlays/patches.json")).expect("read patch fixture"),
+            )
+            .expect("parse patch fixture");
+            patches.push(registry["patches"][0].clone());
+        }
+        write(
+            root,
+            "overlays/patches.json",
+            &serde_json::to_vec(&serde_json::json!({
+                "version": 2,
+                "patches": patches
+            }))
+            .expect("serialize multi-patch fixture"),
+        );
+    }
+
     fn inspect_with_object_resolver(
         root: &Path,
         store: &str,
@@ -1794,6 +1934,25 @@ mod tests {
             .evaluation
             .as_ref()
             .expect("plan inspection evaluation")
+    }
+
+    pub(crate) fn review_only_plan_fixture() -> (tempfile::TempDir, CompositionPlan) {
+        let fixture = fixture();
+        let mut spec = ReplacementSpec::ready("templates/reviewed.json");
+        spec.source_bytes = Some(br#"{"layer":"current-vendor-drift"}"#.to_vec());
+        spec.overlay_bytes = Some(br#"{"layer":"current-overlay-drift"}"#.to_vec());
+        spec.overlay_mode = 0o755;
+        install_replacement(fixture.path(), &spec);
+        let (resolver, _) = RecordingObjectResolver::from_spec(&spec);
+        let plan = inspect_composition_with_patch_resolver_and_intent(
+            fixture.path(),
+            "alpha-store",
+            CompositionPurpose::Build,
+            Some("review current drift locally"),
+            move |canonical_root| Ok((identity(canonical_root), resolver)),
+        )
+        .expect("construct shared review-only plan fixture");
+        (fixture, plan)
     }
 
     fn identity(root: &Path) -> RepositoryIdentity {
@@ -3174,6 +3333,520 @@ esac
     }
 
     #[test]
+    fn selected_review_required_intent_produces_owned_review_only_two_views() {
+        let fixture = fixture();
+        let mut spec = ReplacementSpec::ready("templates/reviewed.json");
+        let current_vendor = br#"{"layer":"current-vendor-drift"}"#.to_vec();
+        let current_overlay = br#"{"layer":"current-overlay-drift"}"#.to_vec();
+        spec.source_bytes = Some(current_vendor.clone());
+        spec.overlay_bytes = Some(current_overlay.clone());
+        spec.overlay_mode = 0o755;
+        install_replacement(fixture.path(), &spec);
+        let (resolver, calls) = RecordingObjectResolver::from_spec(&spec);
+        let intent = "  inspect current drift locally  ";
+
+        let plan = inspect_composition_with_patch_resolver_and_intent(
+            fixture.path(),
+            "alpha-store",
+            CompositionPurpose::Build,
+            Some(intent),
+            move |canonical_root| Ok((identity(canonical_root), resolver)),
+        )
+        .expect("valid local intent authorizes a review-only plan");
+
+        assert_eq!(
+            calls.borrow().as_slice(),
+            [
+                "vendor:templates/reviewed.json",
+                "payload:templates/reviewed.json"
+            ]
+        );
+        assert_eq!(plan.preflight_status(), PreflightStatus::ReviewOnly);
+        assert_eq!(plan.preflight_status().as_str(), "review-only");
+        assert_eq!(plan.evidence().overlay_governance.status, "review-only");
+        assert!(plan.evidence().overlay_governance.materialization_allowed);
+
+        let inspection = inspection_evaluation(&plan);
+        assert_eq!(inspection.review_intent.as_deref(), Some(intent));
+        assert!(!inspection.deliverable);
+        assert_eq!(inspection.materialized_root_sha256, None);
+        assert_eq!(
+            inspection.patches[0].effective_state.as_deref(),
+            Some("review-required")
+        );
+        assert!(!inspection.patches[0].materialized);
+
+        let expected = plan.expected_evaluation();
+        assert_eq!(expected.review_intent.as_deref(), Some(intent));
+        assert!(!expected.deliverable);
+        assert_eq!(
+            expected.materialized_root_sha256.as_deref(),
+            Some(plan.root_sha256())
+        );
+        assert!(expected.patches[0].materialized);
+
+        let compact = crate::evidence::evaluation_to_compact_json(expected)
+            .expect("serialize review-only expected evaluation");
+        assert!(compact.ends_with('\n'));
+        assert!(!compact.ends_with("\n\n"));
+        let compact_wire: Value =
+            serde_json::from_str(&compact).expect("parse compact review-only evaluation");
+        assert_eq!(compact_wire["reviewIntent"], intent);
+        assert_eq!(compact_wire["deliverable"], false);
+        assert_eq!(compact_wire["materializedRootSha256"], plan.root_sha256());
+
+        let pretty = crate::evidence::to_pretty_json(plan.evidence())
+            .expect("serialize outer review-only evidence");
+        assert!(pretty.ends_with('\n'));
+        assert!(!pretty.ends_with("\n\n"));
+        let pretty_wire: Value =
+            serde_json::from_str(&pretty).expect("parse outer review-only evidence");
+        assert_eq!(
+            pretty_wire["overlay_governance"]["evaluation"]["reviewIntent"],
+            intent
+        );
+        assert_eq!(
+            pretty_wire["overlay_governance"]["evaluation"]["deliverable"],
+            false
+        );
+        assert_eq!(
+            pretty_wire["overlay_governance"]["evaluation"]["materializedRootSha256"],
+            Value::Null
+        );
+
+        let file = plan
+            .files()
+            .iter()
+            .find(|file| file.path == spec.path)
+            .expect("selected review payload is in the virtual artifact");
+        assert_eq!(file.bytes, current_overlay);
+        assert_ne!(
+            file.bytes, spec.reviewed_payload_bytes,
+            "review intent materializes the current frozen overlay, not the reviewed Git payload"
+        );
+        assert_eq!(file.mode, 0o100755);
+        let owner = plan
+            .owners()
+            .iter()
+            .find(|owner| owner.runtime_path == spec.path)
+            .expect("selected review payload owner");
+        assert_eq!(owner.layer, OwnerLayer::Overlays);
+        assert_eq!(owner.source_path, "overlays/templates/reviewed.json");
+        assert_eq!(owner.source_sha256, file.sha256());
+        assert_eq!(owner.source_mode, 0o100755);
+        assert!(!owner.runtime_sync_writable);
+        assert_eq!(
+            owner.blocked_reason.as_deref(),
+            Some("registered_overlay_requires_review")
+        );
+
+        let files = plan.files().to_vec();
+        let owners = plan.owners().to_vec();
+        let inspection = inspection.clone();
+        let expected = expected.clone();
+        write(
+            fixture.path(),
+            "src/templates/reviewed.json",
+            br#"{"mutated":"source"}"#,
+        );
+        write(
+            fixture.path(),
+            "overlays/templates/reviewed.json",
+            br#"{"mutated":"overlay"}"#,
+        );
+        write(
+            fixture.path(),
+            "overlays/patches.json",
+            br#"{"version":2,"patches":[]}"#,
+        );
+        assert_eq!(plan.files(), files);
+        assert_eq!(plan.owners(), owners);
+        assert_eq!(inspection_evaluation(&plan), &inspection);
+        assert_eq!(plan.expected_evaluation(), &expected);
+    }
+
+    #[test]
+    fn intent_validation_precedes_manifest_and_resolver_startup() {
+        for (purpose, intent, expected_context) in [
+            (
+                CompositionPurpose::Build,
+                " \t\n",
+                "overlay review intent must contain non-whitespace text",
+            ),
+            (
+                CompositionPurpose::Deploy,
+                "inspect locally",
+                "overlay review intent is forbidden for purpose deploy",
+            ),
+        ] {
+            let fixture = fixture();
+            write(fixture.path(), "overlays/manifest.json", b"invalid");
+            let calls = Rc::new(Cell::new(0));
+            let observed = Rc::clone(&calls);
+
+            let error = inspect_composition_with_patch_resolver_and_intent(
+                fixture.path(),
+                "alpha-store",
+                purpose,
+                Some(intent),
+                move |canonical_root| {
+                    observed.set(observed.get() + 1);
+                    Ok((identity(canonical_root), IdentityOnlyPatchResolver))
+                },
+            )
+            .expect_err("invalid intent must win before manifest and Git");
+
+            assert_eq!(error.category(), "overlay-review-intent-invalid");
+            assert!(error.to_string().contains(expected_context));
+            assert_eq!(calls.get(), 0);
+            assert!(!fixture.path().join(".runtime").exists());
+            assert!(!fixture.path().join("dist").exists());
+        }
+    }
+
+    #[test]
+    fn exact_empty_public_review_intent_is_absent_and_preserves_ready_behavior() {
+        let fixture = fixture();
+        let initialized = Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(fixture.path())
+            .status()
+            .expect("launch local Git fixture init");
+        assert!(initialized.success());
+
+        let plan = inspect_composition_with_review_intent(
+            fixture.path(),
+            "alpha-store",
+            CompositionPurpose::Build,
+            Some(""),
+        )
+        .expect("exact empty intent is absent");
+
+        assert_eq!(plan.preflight_status(), PreflightStatus::Ready);
+        assert_eq!(plan.evidence().overlay_governance.status, "ready");
+        assert_eq!(inspection_evaluation(&plan).review_intent, None);
+        assert!(plan.expected_evaluation().deliverable);
+        assert_eq!(
+            plan.expected_evaluation()
+                .materialized_root_sha256
+                .as_deref(),
+            Some(plan.root_sha256())
+        );
+    }
+
+    #[test]
+    fn unselected_applicable_review_intent_keeps_source_and_does_not_materialize_payload() {
+        let fixture = fixture();
+        let mut spec = ReplacementSpec::ready("templates/unselected.json");
+        let current_vendor = br#"{"layer":"current-source"}"#.to_vec();
+        spec.source_bytes = Some(current_vendor.clone());
+        install_replacement(fixture.path(), &spec);
+        write(
+            fixture.path(),
+            "overlays/manifest.json",
+            br#"{"version":2,"id":"neutral-overlay","includeMode":"selected","includes":["assets/additive.js"],"excludes":[],"stores":[],"allStores":true}"#,
+        );
+        let (resolver, _) = RecordingObjectResolver::from_spec(&spec);
+
+        let plan = inspect_composition_with_patch_resolver_and_intent(
+            fixture.path(),
+            "alpha-store",
+            CompositionPurpose::Build,
+            Some("review unselected drift"),
+            move |canonical_root| Ok((identity(canonical_root), resolver)),
+        )
+        .expect("an unselected applicable review target still authorizes review-only");
+
+        assert_eq!(plan.preflight_status(), PreflightStatus::ReviewOnly);
+        let inspection = inspection_evaluation(&plan);
+        assert!(inspection.patches[0].applicable);
+        assert!(!inspection.patches[0].selected);
+        assert_eq!(
+            inspection.patches[0].effective_state.as_deref(),
+            Some("review-required")
+        );
+        assert!(!inspection.patches[0].materialized);
+        assert!(!plan.expected_evaluation().patches[0].materialized);
+        assert!(!plan.expected_evaluation().deliverable);
+        let file = plan
+            .files()
+            .iter()
+            .find(|file| file.path == spec.path)
+            .expect("current source remains in the artifact");
+        assert_eq!(file.bytes, current_vendor);
+        let owner = plan
+            .owners()
+            .iter()
+            .find(|owner| owner.runtime_path == spec.path)
+            .expect("current source owner remains");
+        assert_eq!(owner.layer, OwnerLayer::Src);
+        assert_eq!(owner.source_path, "src/templates/unselected.json");
+    }
+
+    #[test]
+    fn review_intent_without_applicable_review_target_errors_after_full_evaluation() {
+        let fixture = fixture();
+        let mut spec = ReplacementSpec::ready("templates/nonapplicable-intent.json");
+        spec.source_bytes = Some(br#"{"layer":"current-drift"}"#.to_vec());
+        spec.all_stores = false;
+        spec.stores = vec!["beta-store".to_owned()];
+        install_replacement(fixture.path(), &spec);
+        let (resolver, calls) = RecordingObjectResolver::from_spec(&spec);
+
+        let error = inspect_composition_with_patch_resolver_and_intent(
+            fixture.path(),
+            "alpha-store",
+            CompositionPurpose::Build,
+            Some("review nonapplicable drift"),
+            move |canonical_root| Ok((identity(canonical_root), resolver)),
+        )
+        .expect_err("intent without an applicable review target must fail");
+
+        assert_eq!(error.category(), "overlay-review-intent-no-target");
+        assert!(
+            error
+                .to_string()
+                .contains("requires an applicable review-required patch")
+        );
+        assert_eq!(
+            calls.borrow().as_slice(),
+            [
+                "vendor:templates/nonapplicable-intent.json",
+                "payload:templates/nonapplicable-intent.json"
+            ],
+            "no-target is decided only after full patch evaluation"
+        );
+        assert!(!fixture.path().join(".runtime").exists());
+        assert!(!fixture.path().join("dist").exists());
+    }
+
+    #[test]
+    fn invalid_patch_dominates_review_intent_and_keeps_blocked_evidence() {
+        let fixture = fixture();
+        let mut spec = ReplacementSpec::ready("templates/invalid-intent.json");
+        spec.overlay_bytes = None;
+        install_replacement(fixture.path(), &spec);
+        let (resolver, _) = RecordingObjectResolver::from_spec(&spec);
+        let intent = "inspect invalid patch locally";
+
+        let error = inspect_composition_with_patch_resolver_and_intent(
+            fixture.path(),
+            "alpha-store",
+            CompositionPurpose::Build,
+            Some(intent),
+            move |canonical_root| Ok((identity(canonical_root), resolver)),
+        )
+        .expect_err("intent must not bypass invalid governance");
+
+        assert_eq!(error.category(), "overlay-governance-blocked");
+        let evidence = error.evidence().expect("blocked evidence");
+        assert_eq!(evidence.overlay_governance.status, "blocked");
+        assert!(!evidence.overlay_governance.materialization_allowed);
+        assert_eq!(
+            evidence.overlay_governance.error_code.as_deref(),
+            Some("overlay-governance-blocked")
+        );
+        let evaluation = evidence
+            .overlay_governance
+            .evaluation
+            .as_ref()
+            .expect("full blocked evaluation");
+        assert_eq!(evaluation.review_intent.as_deref(), Some(intent));
+        assert_eq!(
+            evaluation.patches[0].effective_state.as_deref(),
+            Some("invalid")
+        );
+        assert!(!evaluation.patches[0].materialized);
+        assert!(!evaluation.deliverable);
+        assert_eq!(evaluation.materialized_root_sha256, None);
+    }
+
+    #[test]
+    fn global_blocking_finding_dominates_review_intent_with_a_valid_review_target() {
+        let fixture = fixture();
+        let mut spec = ReplacementSpec::ready("templates/global-blocked.json");
+        spec.source_bytes = Some(br#"{"layer":"current-vendor-drift"}"#.to_vec());
+        install_replacement(fixture.path(), &spec);
+        write(
+            fixture.path(),
+            "stores/alpha-store/assets/runtime.js",
+            b"unsupported runtime code\n",
+        );
+        let (resolver, _) = RecordingObjectResolver::from_spec(&spec);
+        let intent = "inspect valid patch despite global blocker";
+
+        let error = inspect_composition_with_patch_resolver_and_intent(
+            fixture.path(),
+            "alpha-store",
+            CompositionPurpose::Build,
+            Some(intent),
+            move |canonical_root| Ok((identity(canonical_root), resolver)),
+        )
+        .expect_err("review intent must not bypass a global blocking finding");
+
+        assert_eq!(error.category(), "overlay-governance-blocked");
+        let evaluation = error
+            .evidence()
+            .and_then(|evidence| evidence.overlay_governance.evaluation.as_ref())
+            .expect("blocked error keeps the full evaluation");
+        assert_eq!(evaluation.review_intent.as_deref(), Some(intent));
+        assert_eq!(
+            evaluation.patches[0].effective_state.as_deref(),
+            Some("review-required")
+        );
+        assert!(evaluation.patches[0].applicable);
+        assert!(!evaluation.patches[0].materialized);
+        assert!(evaluation.findings.iter().any(|finding| {
+            finding.path == "assets/runtime.js" && finding.code == "store_runtime_code"
+        }));
+        assert!(!evaluation.deliverable);
+        assert_eq!(evaluation.materialized_root_sha256, None);
+    }
+
+    #[test]
+    fn direct_source_review_target_authorizes_review_only_without_replacement_materialization() {
+        let fixture = fixture();
+        let mut spec = ReplacementSpec::ready("snippets/direct-review.liquid");
+        spec.id = "direct-review".to_owned();
+        spec.placement = "direct-src";
+        spec.vendor_bytes = b"vendor source\n".to_vec();
+        spec.reviewed_payload_bytes =
+            b"lp-patch:direct-review:begin\nreviewed\nlp-patch:direct-review:end\n".to_vec();
+        let current =
+            b"lp-patch:direct-review:begin\ncurrent drift\nlp-patch:direct-review:end\n".to_vec();
+        spec.source_bytes = Some(current.clone());
+        spec.overlay_bytes = None;
+        install_replacement(fixture.path(), &spec);
+        let (resolver, _) = RecordingObjectResolver::from_spec(&spec);
+
+        let plan = inspect_composition_with_patch_resolver_and_intent(
+            fixture.path(),
+            "alpha-store",
+            CompositionPurpose::Build,
+            Some("review direct source drift"),
+            move |canonical_root| Ok((identity(canonical_root), resolver)),
+        )
+        .expect("direct-src can satisfy the applicable review gate");
+
+        assert_eq!(plan.preflight_status(), PreflightStatus::ReviewOnly);
+        let inspection = inspection_evaluation(&plan);
+        let row = &inspection.patches[0];
+        assert_eq!(row.placement.as_deref(), Some("direct-src"));
+        assert!(row.applicable);
+        assert!(!row.selected);
+        assert_eq!(row.effective_state.as_deref(), Some("review-required"));
+        assert!(!row.materialized);
+        assert!(!plan.expected_evaluation().patches[0].materialized);
+        let file = plan
+            .files()
+            .iter()
+            .find(|file| file.path == spec.path)
+            .expect("direct source remains in artifact");
+        assert_eq!(file.bytes, current);
+        assert_eq!(
+            plan.owners()
+                .iter()
+                .find(|owner| owner.runtime_path == spec.path)
+                .expect("direct source owner")
+                .layer,
+            OwnerLayer::Src
+        );
+    }
+
+    #[test]
+    fn store_override_keeps_review_patch_intermediate_materialized() {
+        let fixture = fixture();
+        let mut spec = ReplacementSpec::ready("templates/product.json");
+        spec.source_bytes = Some(br#"{"layer":"current-vendor-drift"}"#.to_vec());
+        install_replacement(fixture.path(), &spec);
+        let (resolver, _) = RecordingObjectResolver::from_spec(&spec);
+
+        let plan = inspect_composition_with_patch_resolver_and_intent(
+            fixture.path(),
+            "alpha-store",
+            CompositionPurpose::Build,
+            Some("review store precedence"),
+            move |canonical_root| Ok((identity(canonical_root), resolver)),
+        )
+        .expect("store override review-only plan");
+
+        assert!(plan.expected_evaluation().patches[0].materialized);
+        assert!(!plan.expected_evaluation().deliverable);
+        let file = plan
+            .files()
+            .iter()
+            .find(|file| file.path == spec.path)
+            .expect("store final file");
+        assert_eq!(file.bytes, br#"{"layer":"store"}"#);
+        let owner = plan
+            .owners()
+            .iter()
+            .find(|owner| owner.runtime_path == spec.path)
+            .expect("store final owner");
+        assert_eq!(owner.layer, OwnerLayer::Stores);
+        assert_eq!(
+            owner.source_path,
+            "stores/alpha-store/templates/product.json"
+        );
+        assert!(owner.runtime_sync_writable);
+    }
+
+    #[test]
+    fn ready_patch_still_materializes_when_another_patch_authorizes_review_only() {
+        let fixture = fixture();
+        let mut ready = ReplacementSpec::ready("templates/ready-with-review.json");
+        ready.id = "a-ready".to_owned();
+        let mut review = ReplacementSpec::ready("templates/review-target.json");
+        review.id = "b-review".to_owned();
+        review.source_bytes = Some(br#"{"layer":"current-vendor-drift"}"#.to_vec());
+        install_replacements(fixture.path(), &[ready.clone(), review.clone()]);
+        let (resolver, _) = RecordingObjectResolver::from_specs(&[ready.clone(), review.clone()]);
+
+        let plan = inspect_composition_with_patch_resolver_and_intent(
+            fixture.path(),
+            "alpha-store",
+            CompositionPurpose::Build,
+            Some("review one patch without dropping ready patches"),
+            move |canonical_root| Ok((identity(canonical_root), resolver)),
+        )
+        .expect("ready and review-required patches form one review-only artifact");
+
+        assert_eq!(plan.preflight_status(), PreflightStatus::ReviewOnly);
+        let expected = plan.expected_evaluation();
+        assert_eq!(
+            expected
+                .patches
+                .iter()
+                .map(|patch| (
+                    patch.patch_id.as_str(),
+                    patch.effective_state.as_deref(),
+                    patch.materialized
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                ("a-ready", Some("ready"), true),
+                ("b-review", Some("review-required"), true),
+            ]
+        );
+        assert_eq!(
+            plan.files()
+                .iter()
+                .find(|file| file.path == ready.path)
+                .expect("ready patch file")
+                .bytes,
+            ready.overlay_bytes.unwrap()
+        );
+        assert_eq!(
+            plan.files()
+                .iter()
+                .find(|file| file.path == review.path)
+                .expect("review patch file")
+                .bytes,
+            review.overlay_bytes.unwrap()
+        );
+    }
+
+    #[test]
     fn no_intent_gate_blocks_an_invalid_row_even_without_an_error_finding() {
         let row = PatchAssessment {
             patch_id: "synthetic-invalid".to_owned(),
@@ -3189,7 +3862,14 @@ esac
             findings: Vec::new(),
         };
 
-        assert!(no_intent_blocked(std::slice::from_ref(&row), &[]));
+        assert!(governance_blocked(std::slice::from_ref(&row), &[], false));
+    }
+
+    #[test]
+    fn preflight_status_wire_literals_are_stable() {
+        assert_eq!(PreflightStatus::Ready.as_str(), "ready");
+        assert_eq!(PreflightStatus::ReviewOnly.as_str(), "review-only");
+        assert_eq!(PreflightStatus::Blocked.as_str(), "blocked");
     }
 
     #[test]
@@ -3207,7 +3887,7 @@ esac
             current_payload_hashes: BTreeMap::new(),
             findings: Vec::new(),
         };
-        assert!(eligible_registered_patch(&ready));
+        assert!(eligible_registered_patch(&ready, false));
 
         let mut cases = Vec::new();
         let mut retired = ready.clone();
@@ -3228,7 +3908,7 @@ esac
 
         for (case, row) in cases {
             assert!(
-                !eligible_registered_patch(&row),
+                !eligible_registered_patch(&row, false),
                 "{case} row must not materialize"
             );
         }

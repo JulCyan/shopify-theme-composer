@@ -8,7 +8,9 @@ use clap::{
 };
 
 use crate::composition::materialize::{MaterializationError, MaterializationOutcome, materialize};
-use crate::composition::plan::{CompositionPurpose, inspect_composition_for_purpose};
+use crate::composition::plan::{
+    CompositionPurpose, inspect_composition_for_purpose, inspect_composition_with_review_intent,
+};
 use crate::evidence::{pre_report_evidence, to_pretty_json};
 
 #[derive(Parser)]
@@ -60,6 +62,9 @@ struct BuildArguments {
     /// 输出 theme root。
     #[arg(long)]
     out: Option<PathBuf>,
+    /// 本地审查 non-deliverable overlay artifact 的意图。
+    #[arg(long)]
+    overlay_review_intent: Option<String>,
 }
 
 /// Runs the process-facing CLI and returns its required exit status.
@@ -235,14 +240,19 @@ where
     let Some(output) = arguments.out.filter(|path| !path.as_os_str().is_empty()) else {
         return required_flag(stderr, "--out");
     };
-    let plan = match inspect_composition_for_purpose(&arguments.root, &store, purpose) {
+    let plan = match inspect_composition_with_review_intent(
+        &arguments.root,
+        &store,
+        purpose,
+        arguments.overlay_review_intent.as_deref(),
+    ) {
         Ok(plan) => plan,
         Err(error) => {
             let _ = writeln!(stderr, "error: {error}");
             return error.exit_code();
         }
     };
-    let preflight_status = plan.evidence().overlay_governance.status.clone();
+    let preflight_status = plan.preflight_status().as_str().to_owned();
 
     report_materialization(
         materialize(&plan, &output),
@@ -374,7 +384,7 @@ fn top_level_help_to_stdout(stdout: &mut impl Write, stderr: &mut impl Write) ->
 mod tests {
     use super::*;
     use crate::composition::materialize::MaterializationError;
-    use crate::composition::plan::inspect_composition_with;
+    use crate::composition::plan::{inspect_composition_with, tests::review_only_plan_fixture};
     use crate::external::git::RepositoryIdentity;
     use std::cell::RefCell;
     use std::fs;
@@ -441,6 +451,7 @@ mod tests {
             root: PathBuf::from("."),
             store: Some("alpha-store".to_owned()),
             out: Some(PathBuf::from("dist/alpha-store")),
+            overlay_review_intent: None,
         });
 
         assert_eq!(check.purpose(), CompositionPurpose::Check);
@@ -500,6 +511,190 @@ mod tests {
 
         assert_eq!(run_from_with_io(arguments, &mut stdout, &mut stderr), 1);
         assert!(stderr.text().contains("output-failed"));
+    }
+
+    #[test]
+    fn build_review_intent_reaches_composition_validation_unchanged() {
+        let fixture = tempfile::tempdir().expect("create CLI output fixture");
+        let output = fixture.path().join(".runtime/review/alpha-store");
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mut stdout = TraceWriter::new("stdout", Rc::clone(&events));
+        let mut stderr = TraceWriter::new("stderr", events);
+        let arguments = vec![
+            OsString::from("shopify-theme-composer"),
+            OsString::from("build"),
+            OsString::from("--root"),
+            OsString::from("/path-that-does-not-exist"),
+            OsString::from("--store"),
+            OsString::from("alpha-store"),
+            OsString::from("--out"),
+            output.as_os_str().to_owned(),
+            OsString::from("--overlay-review-intent"),
+            OsString::from(" \t\n"),
+        ];
+
+        assert_eq!(run_from_with_io(arguments, &mut stdout, &mut stderr), 1);
+        assert!(stdout.text().is_empty());
+        assert!(stderr.text().contains(
+            "overlay-review-intent-invalid: overlay review intent must contain non-whitespace text"
+        ));
+        assert!(!stderr.text().contains("unexpected argument"));
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn build_parser_preserves_nonempty_intent_and_exact_empty_value() {
+        for (argument, expected) in [
+            ("  inspect current drift  ", "  inspect current drift  "),
+            ("", ""),
+        ] {
+            let parsed = Cli::try_parse_from([
+                "shopify-theme-composer",
+                "build",
+                "--store",
+                "alpha-store",
+                "--out",
+                ".runtime/review/alpha-store",
+                "--overlay-review-intent",
+                argument,
+            ])
+            .expect("parse build review intent");
+            let Some(CompositionCommand::Build(arguments)) = parsed.command else {
+                panic!("expected build command");
+            };
+            assert_eq!(arguments.overlay_review_intent.as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn exact_empty_cli_intent_is_absent_at_composition_boundary() {
+        let fixture = tempfile::tempdir().expect("create CLI output fixture");
+        let output = fixture.path().join("dist/alpha-store");
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mut stdout = TraceWriter::new("stdout", Rc::clone(&events));
+        let mut stderr = TraceWriter::new("stderr", events);
+        let arguments = vec![
+            OsString::from("shopify-theme-composer"),
+            OsString::from("build"),
+            OsString::from("--root"),
+            OsString::from("/path-that-does-not-exist"),
+            OsString::from("--store"),
+            OsString::from("alpha-store"),
+            OsString::from("--out"),
+            output.as_os_str().to_owned(),
+            OsString::from("--overlay-review-intent="),
+        ];
+
+        assert_eq!(run_from_with_io(arguments, &mut stdout, &mut stderr), 1);
+        assert!(stdout.text().is_empty());
+        assert!(stderr.text().contains("store-registry-invalid"));
+        assert!(!stderr.text().contains("overlay-review-intent-invalid"));
+        assert!(!stderr.text().contains("unexpected argument"));
+        assert!(!output.exists());
+    }
+
+    #[cfg(all(
+        unix,
+        any(target_vendor = "apple", target_os = "linux", target_os = "android")
+    ))]
+    #[test]
+    fn review_only_success_and_dist_failure_keep_cli_output_contract() {
+        let (runtime_fixture, runtime_plan) = review_only_plan_fixture();
+        let runtime_output = runtime_plan
+            .repository()
+            .project_root
+            .join(".runtime/review/alpha-store");
+        let outcome = materialize(&runtime_plan, &runtime_output)
+            .expect("publish review-only runtime for CLI report");
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mut stdout = TraceWriter::new("stdout", Rc::clone(&events));
+        let mut stderr = TraceWriter::new("stderr", events);
+
+        assert_eq!(
+            report_materialization(Ok(outcome), "review-only", &mut stdout, &mut stderr),
+            0
+        );
+        assert_eq!(
+            stdout.text(),
+            format!(
+                "built theme for alpha-store at {} overlays=true status=review-only deliverable=false root_sha256={}\n",
+                runtime_output.display(),
+                runtime_plan.root_sha256()
+            )
+        );
+        assert!(stderr.text().is_empty());
+        drop(runtime_fixture);
+
+        let (dist_fixture, dist_plan) = review_only_plan_fixture();
+        let dist_output = dist_plan.repository().project_root.join("dist/alpha-store");
+        let error = materialize(&dist_plan, &dist_output)
+            .expect_err("review-only dist must fail before CLI success output");
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mut stdout = TraceWriter::new("stdout", Rc::clone(&events));
+        let mut stderr = TraceWriter::new("stderr", events);
+
+        assert_eq!(
+            report_materialization(Err(error), "review-only", &mut stdout, &mut stderr),
+            1
+        );
+        assert!(stdout.text().is_empty());
+        assert!(stderr.text().contains("materialize validate"));
+        assert!(
+            stderr
+                .text()
+                .contains("review-only output must stay in the project .runtime tree")
+        );
+        assert!(stderr.text().contains("guidance="));
+        assert!(!dist_output.exists());
+        drop(dist_fixture);
+    }
+
+    #[cfg(all(
+        unix,
+        any(target_vendor = "apple", target_os = "linux", target_os = "android")
+    ))]
+    #[test]
+    fn review_only_committed_cleanup_reports_fact_before_error_with_false_deliverability() {
+        let (fixture, plan) = review_only_plan_fixture();
+        let output = plan
+            .repository()
+            .project_root
+            .join(".runtime/review/alpha-store");
+        let outcome = materialize(&plan, &output).expect("publish review-only outcome");
+        let error = MaterializationError::PublishedCleanup {
+            outcome: Box::new(outcome),
+            context: "backup: injected cleanup failure".to_owned(),
+            guidance: "inspect committed cleanup residue".to_owned(),
+            recovery_paths: Vec::new(),
+        };
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mut stdout = TraceWriter::new("stdout", Rc::clone(&events));
+        let mut stderr = TraceWriter::new("stderr", Rc::clone(&events));
+
+        assert_eq!(
+            report_materialization(Err(error), "review-only", &mut stdout, &mut stderr),
+            1
+        );
+        assert!(stdout.text().contains("status=review-only"));
+        assert!(stdout.text().contains("deliverable=false"));
+        assert!(
+            stdout
+                .text()
+                .contains("cleanup_warning=\"materialize cleanup after commit:")
+        );
+        assert!(!stdout.text().contains("deliverable=true"));
+        assert!(stderr.text().contains("materialize cleanup after commit"));
+        let events = events.borrow();
+        let flush = events
+            .iter()
+            .position(|event| event == "stdout:flush")
+            .expect("stdout flush event");
+        let stderr_write = events
+            .iter()
+            .position(|event| event == "stderr:write")
+            .expect("stderr write event");
+        assert!(flush < stderr_write);
+        drop(fixture);
     }
 
     #[cfg(all(

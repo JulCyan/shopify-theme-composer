@@ -1,6 +1,6 @@
 //! 不可变 composition plan 的 replacement materialization 边界。
 
-use super::plan::CompositionPlan;
+use super::plan::{CompositionPlan, PreflightStatus};
 #[cfg(unix)]
 use super::tree::{TreeKind, freeze_opened_tree};
 #[cfg(unix)]
@@ -73,7 +73,7 @@ impl MaterializationOutcome {
             store: plan.store().to_owned(),
             hash_algorithm: plan.root_hash_algorithm().to_owned(),
             root_sha256: plan.root_sha256().to_owned(),
-            deliverable: true,
+            deliverable: plan.expected_evaluation().deliverable,
             committed: true,
         }
     }
@@ -1317,6 +1317,15 @@ fn validate_target(
             requested_output,
             &resolved,
             "output must end with the evaluated store",
+        ));
+    }
+    if plan.preflight_status() == PreflightStatus::ReviewOnly
+        && components[0] != OsStr::new(".runtime")
+    {
+        return Err(resolved_validation_error(
+            requested_output,
+            &resolved,
+            "review-only output must stay in the project .runtime tree",
         ));
     }
     let output_name = components
@@ -3450,7 +3459,7 @@ mod unsupported_unix_tests {
 ))]
 mod tests {
     use super::*;
-    use crate::composition::plan::inspect_composition;
+    use crate::composition::plan::{inspect_composition, tests::review_only_plan_fixture};
     use std::fs;
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
     use std::process::Command;
@@ -3592,6 +3601,129 @@ stores:
                 Ok(())
             }
         }
+    }
+
+    #[test]
+    fn review_only_runtime_replacement_deletes_stale_and_reports_non_deliverable() {
+        let (fixture, plan) = review_only_plan_fixture();
+        let root = plan.repository().project_root.clone();
+        let output = root.join(".runtime/review/alpha-store");
+        write(
+            &root,
+            ".runtime/review/alpha-store/assets/stale.js",
+            b"stale\n",
+        );
+        write(
+            &root,
+            ".runtime/review/alpha-store/templates/reviewed.json",
+            b"last-good\n",
+        );
+        write(
+            &root,
+            "overlays/templates/reviewed.json",
+            br#"{"layer":"ambient-after-plan"}"#,
+        );
+        write(
+            &root,
+            "overlays/patches.json",
+            br#"{"version":2,"patches":[]}"#,
+        );
+
+        let outcome = materialize(&plan, &output).expect("publish review-only runtime");
+
+        assert!(outcome.committed());
+        assert!(!outcome.deliverable());
+        assert_eq!(outcome.root_sha256(), plan.root_sha256());
+        assert_eq!(outcome.hash_algorithm(), "theme-tree-sha256-v2");
+        assert_eq!(outcome.store(), "alpha-store");
+        assert!(!output.join("assets/stale.js").exists());
+        let reviewed = output.join("templates/reviewed.json");
+        assert_eq!(
+            fs::read(&reviewed).expect("read current frozen review payload"),
+            br#"{"layer":"current-overlay-drift"}"#
+        );
+        assert_eq!(
+            fs::metadata(reviewed)
+                .expect("inspect review payload mode")
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o755
+        );
+        assert!(!plan.expected_evaluation().deliverable);
+        drop(fixture);
+    }
+
+    #[test]
+    fn review_only_dist_is_rejected_before_any_transaction_side_effect() {
+        let (fixture, plan) = review_only_plan_fixture();
+        let root = plan.repository().project_root.clone();
+        let output = root.join("dist/alpha-store");
+        let sentinel = output.join("sentinel.txt");
+        let sibling = root.join("dist/.alpha-store.unrelated");
+        write(&root, "dist/alpha-store/sentinel.txt", b"last-good\n");
+        write(&root, "dist/.alpha-store.unrelated", b"unrelated\n");
+        let before_output = fs::read(&sentinel).expect("read existing output sentinel");
+        let before_sibling = fs::read(&sibling).expect("read existing transaction sibling");
+
+        let error = materialize(&plan, &output).expect_err("review-only dist must be rejected");
+
+        assert_eq!(error.stage(), Some(MaterializationStage::Validate));
+        assert!(!error.committed());
+        assert!(error.recovery_paths().is_empty());
+        assert!(
+            error
+                .to_string()
+                .contains("review-only output must stay in the project .runtime tree")
+        );
+        assert_eq!(fs::read(sentinel).unwrap(), before_output);
+        assert_eq!(fs::read(sibling).unwrap(), before_sibling);
+        assert_eq!(
+            sibling_paths(&root.join("dist")),
+            vec![root.join("dist/.alpha-store.unrelated"), output]
+        );
+
+        let wrong_store = root.join(".runtime/review/beta-store");
+        let error = materialize(&plan, &wrong_store)
+            .expect_err("review-only output must retain the wrong-store validation contract");
+        assert_eq!(error.stage(), Some(MaterializationStage::Validate));
+        assert!(
+            error
+                .to_string()
+                .contains("output must end with the evaluated store")
+        );
+        assert!(!wrong_store.exists());
+        drop(fixture);
+    }
+
+    #[test]
+    fn review_only_committed_cleanup_outcome_retains_false_deliverability() {
+        let (fixture, plan) = review_only_plan_fixture();
+        let output = plan
+            .repository()
+            .project_root
+            .join(".runtime/review/alpha-store");
+
+        let error = materialize_with_hook(
+            &plan,
+            &output,
+            injected(TransactionHookPoint::BeforeLockCleanupMutationSync),
+        )
+        .expect_err("committed cleanup failure must retain successful review-only outcome");
+
+        assert!(error.committed());
+        let outcome = error.committed_outcome().expect("committed review outcome");
+        assert!(outcome.committed());
+        assert!(!outcome.deliverable());
+        assert_eq!(outcome.root_sha256(), plan.root_sha256());
+        assert_eq!(outcome.requested_output(), output);
+        assert!(output.exists());
+        assert!(
+            error
+                .to_string()
+                .contains("materialize cleanup after commit")
+        );
+        drop(fixture);
     }
 
     #[test]

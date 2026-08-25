@@ -57,6 +57,16 @@ fn build_help_reports_flag_category_to_stderr_and_exits_one() {
     assert!(stderr.contains("flag: help requested"));
     assert!(stderr.contains("Usage:"));
     assert!(stderr.contains("build"));
+    assert!(stderr.contains("--overlay-review-intent"));
+}
+
+#[test]
+fn check_help_does_not_expose_overlay_review_intent() {
+    let output = run(&["check", "--help"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(!stderr.contains("--overlay-review-intent"));
 }
 
 #[test]
