@@ -11,8 +11,11 @@ use crate::composition::materialize::{MaterializationError, MaterializationOutco
 use crate::composition::plan::{
     CompositionPurpose, inspect_composition_for_purpose, inspect_composition_with_review_intent,
 };
+#[cfg(unix)]
+use crate::dev::orchestrate_dev;
 use crate::dev::{
-    DevArguments, DevError, PlatformSupport, run_dev_boundary, truncate_dev_arguments,
+    DevArguments, DevError, PlatformSupport, render_dev_live_declaration, render_dev_plan_human,
+    render_dev_plan_json, run_dev_boundary, truncate_dev_arguments,
 };
 use crate::evidence::{pre_report_evidence, to_pretty_json};
 
@@ -138,24 +141,70 @@ where
     match command {
         CompositionCommand::Check(arguments) => run_check(arguments, purpose, stdout, stderr),
         CompositionCommand::Build(arguments) => run_build(arguments, purpose, stdout, stderr),
-        CompositionCommand::Dev(arguments) => run_dev(arguments, stderr),
+        CompositionCommand::Dev(arguments) => run_dev(arguments, stdout, stderr),
     }
 }
 
-fn run_dev(arguments: DevArguments, stderr: &mut impl Write) -> i32 {
-    let result = run_dev_boundary(
-        arguments.into_options(),
-        PlatformSupport::current(),
-        |_options| {
-            // Task 4 replaces this fail-closed handoff with the audited Prepare flow.
-            Err::<(), _>(DevError::new(
-                "dev-runtime-deferred",
-                "dev runtime execution is not available in this implementation slice",
+fn run_dev(arguments: DevArguments, stdout: &mut impl Write, stderr: &mut impl Write) -> i32 {
+    let options = arguments.into_options();
+    let dry_run = options.dry_run;
+    let json = options.json;
+    let watch = options.watch;
+    let result = run_dev_boundary(options, PlatformSupport::current(), |options| {
+        #[cfg(unix)]
+        {
+            orchestrate_dev(options, stdout, stderr)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (options, &mut *stdout, &mut *stderr);
+            Err(DevError::new(
+                "dev-platform-unsupported",
+                "dev runtime orchestration is supported only on Unix",
             ))
-        },
-    );
+        }
+    });
     match result {
-        Ok(()) => 0,
+        Ok(plan) if dry_run => {
+            let rendered = if json {
+                render_dev_plan_json(&plan).map_err(|error| error.to_string())
+            } else {
+                Ok(render_dev_plan_human(&plan))
+            };
+            let written = rendered
+                .map_err(|error| format!("serialize dev plan: {error}"))
+                .and_then(|rendered| {
+                    stdout
+                        .write_all(rendered.as_bytes())
+                        .map_err(|error| format!("write dev plan: {error}"))
+                })
+                .and_then(|()| {
+                    stdout
+                        .flush()
+                        .map_err(|error| format!("flush dev plan: {error}"))
+                });
+            if let Err(context) = written {
+                let _ = writeln!(stderr, "error: dev-output-failed: {context}");
+                return 1;
+            }
+            0
+        }
+        Ok(plan) => {
+            let rendered = render_dev_live_declaration(&plan, watch);
+            if stdout.write_all(rendered.as_bytes()).is_err() || stdout.flush().is_err() {
+                let _ = writeln!(
+                    stderr,
+                    "error: dev-output-failed: write or flush live dev declaration"
+                );
+                return 1;
+            }
+            let error = DevError::new(
+                "dev-family-deferred",
+                "Shopify theme dev execution is deferred to the process-adapter slice",
+            );
+            let _ = writeln!(stderr, "error: {error}");
+            1
+        }
         Err(error) => {
             let _ = writeln!(stderr, "error: {error}");
             1

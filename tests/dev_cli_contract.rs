@@ -1,4 +1,8 @@
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+
+use shopify_theme_composer::dev::{DevOptions, prepare, render_dev_plan_json};
 
 const BINARY: &str = env!("CARGO_BIN_EXE_shopify-theme-composer");
 
@@ -7,6 +11,120 @@ fn run(arguments: &[&str]) -> Output {
         .args(arguments)
         .output()
         .expect("CLI binary should run")
+}
+
+struct CliProjectFixture {
+    _temp: tempfile::TempDir,
+    root: PathBuf,
+    fake_bin: PathBuf,
+    shopify_log: PathBuf,
+}
+
+impl CliProjectFixture {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().expect("create CLI project fixture");
+        let project = temp.path().join("project");
+        fs::create_dir(&project).expect("create CLI project root");
+        let root = project.canonicalize().expect("canonical CLI project root");
+        write_cli_fixture(
+            &root,
+            "src/config/settings_schema.json",
+            br#"[{"name":"theme_info","theme_name":"Synthetic Theme","theme_author":"Synthetic Author","theme_version":"1.0.0"}]"#,
+        );
+        write_cli_fixture(&root, "src/layout/theme.liquid", b"managed-theme\n");
+        write_cli_fixture(
+            &root,
+            "stores/alpha-store/templates/product.json",
+            br#"{"store":"alpha"}"#,
+        );
+        write_cli_fixture(
+            &root,
+            "overlays/manifest.json",
+            br#"{"version":2,"id":"synthetic-runtime","includeMode":"all","includes":[],"excludes":[],"stores":[],"allStores":true}"#,
+        );
+        write_cli_fixture(
+            &root,
+            "overlays/patches.json",
+            br#"{"version":2,"patches":[]}"#,
+        );
+        write_cli_fixture(
+            &root,
+            "stores-config.yaml",
+            br#"meta:
+  version: 1
+defaults:
+  sourcePath: src
+  runtimePath: .runtime/shopify
+  distPath: dist
+stores:
+  - id: alpha-store
+    label: Alpha Store
+    shopifyStore: example.myshopify.com
+    enabled: true
+    golden: true
+    overlayPath: stores/alpha-store
+    rolloutStatus: baseline-imported
+"#,
+        );
+        let initialized = Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(&root)
+            .status()
+            .expect("launch local git init");
+        assert!(initialized.success());
+
+        let fake_bin = temp.path().join("bin");
+        fs::create_dir(&fake_bin).unwrap();
+        let shopify_log = temp.path().join("shopify-calls.log");
+        write_cli_fixture(
+            &fake_bin,
+            "shopify",
+            b"#!/bin/sh\nprintf 'unexpected shopify call' >> \"$FAKE_SHOPIFY_LOG\"\nexit 97\n",
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(fake_bin.join("shopify"), fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        Self {
+            _temp: temp,
+            root,
+            fake_bin,
+            shopify_log,
+        }
+    }
+
+    fn run(&self, extra: &[&str]) -> Output {
+        let mut command = Command::new(BINARY);
+        command.args(["dev", "--root"]);
+        command.arg(&self.root);
+        command.args(["--store", "alpha-store"]);
+        command.args(extra);
+        command.env(
+            "PATH",
+            format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", self.fake_bin.display()),
+        );
+        command.env("FAKE_SHOPIFY_LOG", &self.shopify_log);
+        command.output().expect("CLI binary should run")
+    }
+
+    fn assert_zero_shopify(&self) {
+        assert!(
+            !self.shopify_log.exists(),
+            "dry-run invoked the fake Shopify executable"
+        );
+    }
+
+    fn runtime(&self) -> PathBuf {
+        self.root.join(".runtime/shopify/alpha-store")
+    }
+}
+
+fn write_cli_fixture(root: &Path, relative: &str, bytes: &[u8]) {
+    let path = root.join(relative);
+    fs::create_dir_all(path.parent().expect("fixture parent")).expect("create fixture parent");
+    fs::write(path, bytes).expect("write fixture file");
 }
 
 #[test]
@@ -149,4 +267,206 @@ fn dev_preprocessing_leaves_existing_commands_unchanged() {
         );
         assert!(stderr.contains(command), "{command}: {stderr}");
     }
+}
+
+#[test]
+fn public_missing_dry_run_human_is_exact_fixture_and_zero_shopify() {
+    let fixture = CliProjectFixture::new();
+
+    let output = fixture.run(&["--dry-run"]);
+
+    assert_eq!(output.status.code(), Some(0));
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let expected = fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/dev_contract/dry_run_missing.txt"),
+    )
+    .unwrap()
+    .replace("<ROOT>", fixture.root.to_str().unwrap());
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+    assert!(fixture.root.join("shopify.theme.toml").is_file());
+    assert!(!fixture.root.join(".runtime/shopify/alpha-store").exists());
+    fixture.assert_zero_shopify();
+}
+
+#[test]
+fn public_missing_dry_run_json_is_only_the_buffered_prepare_plan() {
+    let fixture = CliProjectFixture::new();
+
+    let output = fixture.run(&["--dry-run", "--json"]);
+
+    assert_eq!(output.status.code(), Some(0));
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut options = DevOptions::try_parse_from([
+        "dev",
+        "--root",
+        fixture.root.to_str().unwrap(),
+        "--store",
+        "alpha-store",
+        "--dry-run",
+        "--json",
+    ])
+    .unwrap();
+    options.dry_run = true;
+    options.json = true;
+    let expected = render_dev_plan_json(&prepare(options).unwrap()).unwrap();
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+    assert!(expected.ends_with('\n'));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&expected).unwrap()["runtime_hydration_required"],
+        true
+    );
+    fixture.assert_zero_shopify();
+}
+
+#[test]
+fn public_existing_dry_run_json_preserves_unmanaged_and_never_pulls() {
+    let fixture = CliProjectFixture::new();
+    write_cli_fixture(&fixture.runtime(), "assets/unmanaged.js", b"unmanaged\n");
+
+    let output = fixture.run(&["--dry-run", "--json"]);
+
+    assert_eq!(output.status.code(), Some(0));
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut options = DevOptions::try_parse_from([
+        "dev",
+        "--root",
+        fixture.root.to_str().unwrap(),
+        "--store",
+        "alpha-store",
+        "--dry-run",
+        "--json",
+    ])
+    .unwrap();
+    options.dry_run = true;
+    options.json = true;
+    let expected = render_dev_plan_json(&prepare(options).unwrap()).unwrap();
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+    assert_eq!(
+        fs::read(fixture.runtime().join("assets/unmanaged.js")).unwrap(),
+        b"unmanaged\n"
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&expected).unwrap()["runtime_hydration_required"],
+        false
+    );
+    fixture.assert_zero_shopify();
+}
+
+#[test]
+fn public_dry_json_failures_emit_zero_partial_plan_and_zero_shopify() {
+    for failure in ["registry", "composition", "toml-symlink"] {
+        let fixture = CliProjectFixture::new();
+        match failure {
+            "registry" => fs::write(fixture.root.join("stores-config.yaml"), "invalid: [")
+                .expect("write invalid registry"),
+            "composition" => fs::write(
+                fixture
+                    .root
+                    .join("stores/alpha-store/templates/product.json"),
+                "{invalid",
+            )
+            .expect("write invalid store JSON"),
+            "toml-symlink" => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::symlink;
+                    let target = fixture.root.join("synthetic-theme-environments.toml");
+                    fs::write(&target, "target = true\n").unwrap();
+                    symlink(target, fixture.root.join("shopify.theme.toml")).unwrap();
+                }
+                #[cfg(not(unix))]
+                {
+                    continue;
+                }
+            }
+            _ => unreachable!("literal failure case"),
+        }
+
+        let output = fixture.run(&["--dry-run", "--json"]);
+
+        assert_eq!(output.status.code(), Some(1), "{failure}");
+        assert!(
+            output.stdout.is_empty(),
+            "{failure}: partial Plan was written"
+        );
+        assert!(
+            !output.stderr.is_empty(),
+            "{failure}: missing categorized error"
+        );
+        fixture.assert_zero_shopify();
+    }
+}
+
+#[test]
+fn public_missing_live_stops_at_flushed_hydration_family_without_executing_shopify() {
+    let fixture = CliProjectFixture::new();
+
+    let output = fixture.run(&[]);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!(
+            "runtime hydration: store=alpha-store runtime={} required=true remote_read=true theme_selection=shopify-cli publish=false\n",
+            fixture.runtime().display()
+        )
+    );
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("dev-runtime-hydration-deferred"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(fixture.runtime().to_str().unwrap()),
+        "{stderr}"
+    );
+    assert!(stderr.contains("retained"), "{stderr}");
+    assert!(stderr.contains("manually clean"), "{stderr}");
+    assert!(stderr.contains("retry"), "{stderr}");
+    assert!(fixture.root.join("shopify.theme.toml").is_file());
+    assert!(!fixture.runtime().exists());
+    fixture.assert_zero_shopify();
+}
+
+#[test]
+fn public_existing_live_flushes_exact_plan_and_target_before_deferred_dev_family() {
+    let fixture = CliProjectFixture::new();
+    write_cli_fixture(&fixture.runtime(), "assets/unmanaged.js", b"unmanaged\n");
+
+    let output = fixture.run(&[]);
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!(
+            "dev plan for alpha-store: runtime={} environment=dev-alpha-store overlays=true remote_write=true\n\
+dev target: store=alpha-store role=development environment=dev-alpha-store context= worktree= theme= port=9292 remote_write=true publish=false nodelete=true theme_editor_sync=true runtime_json_sync=true\n",
+            fixture.runtime().display()
+        ),
+        "stderr={stderr}"
+    );
+    assert!(stderr.contains("dev-family-deferred"), "{stderr}");
+    assert_eq!(
+        fs::read(fixture.runtime().join("assets/unmanaged.js")).unwrap(),
+        b"unmanaged\n"
+    );
+    assert_eq!(
+        fs::read(fixture.runtime().join("layout/theme.liquid")).unwrap(),
+        b"managed-theme\n"
+    );
+    fixture.assert_zero_shopify();
 }

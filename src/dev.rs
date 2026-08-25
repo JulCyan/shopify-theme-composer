@@ -15,10 +15,14 @@ use crate::composition::plan::{CompositionPlan, PreflightStatus};
 use crate::evidence::EvaluationEvidence;
 
 #[cfg(unix)]
+mod orchestrate;
+#[cfg(unix)]
 mod prepare;
 #[cfg(unix)]
 mod theme_toml;
 
+#[cfg(unix)]
+pub(crate) use orchestrate::run as orchestrate_dev;
 #[cfg(unix)]
 pub use prepare::{plan_runtime_hydration, prepare};
 #[cfg(unix)]
@@ -391,6 +395,11 @@ impl DevError {
     pub fn materialization_error(&self) -> Option<&MaterializationError> {
         self.materialization.as_deref()
     }
+
+    fn with_context(mut self, context: impl AsRef<str>) -> Self {
+        self.context = format!("{}; {}", self.context, context.as_ref());
+        self
+    }
 }
 
 impl fmt::Display for DevError {
@@ -724,6 +733,12 @@ impl DevPlan {
         }
     }
 
+    fn retain_initial_hydration(&mut self, hydration: &HydrationPlan) {
+        self.runtime_hydration_required = hydration.is_required();
+        self.runtime_hydration_command = hydration.command().to_vec();
+        self.runtime_hydration_remote_read = hydration.remote_read();
+    }
+
     pub fn overlay_status(&self) -> &str {
         &self.overlay_status
     }
@@ -802,6 +817,42 @@ pub fn render_dev_plan_human(plan: &DevPlan) -> String {
     }
     writeln!(output, "command: shopify {}", plan.command.join(" "))
         .expect("writing to String cannot fail");
+    output
+}
+
+pub(crate) fn render_dev_live_declaration(plan: &DevPlan, watch: bool) -> String {
+    use std::fmt::Write as _;
+
+    let mut output = String::new();
+    writeln!(
+        output,
+        "dev plan for {}: runtime={} environment={} overlays={} remote_write={}",
+        plan.store,
+        plan.runtime_root.display(),
+        plan.environment,
+        plan.overlays,
+        plan.remote_write
+    )
+    .expect("writing to String cannot fail");
+    let theme = if plan.development_theme_command.is_empty() {
+        plan.theme.as_deref().unwrap_or_default()
+    } else {
+        "pending-context-allocation"
+    };
+    writeln!(
+        output,
+        "dev target: store={} role={} environment={} context={} worktree={} theme={} port={} remote_write=true publish=false nodelete=true theme_editor_sync={} runtime_json_sync={}",
+        plan.store,
+        plan.theme_role,
+        plan.environment,
+        plan.development_context.as_deref().unwrap_or_default(),
+        plan.worktree_identity.as_deref().unwrap_or_default(),
+        theme,
+        plan.port,
+        plan.theme_editor_sync,
+        plan.runtime_json_sync && watch,
+    )
+    .expect("writing to String cannot fail");
     output
 }
 

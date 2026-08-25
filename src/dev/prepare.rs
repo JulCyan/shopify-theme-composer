@@ -18,9 +18,23 @@ use super::{
 const DEFAULT_HOST: &str = "127.0.0.1";
 
 pub fn plan_runtime_hydration(options: &DevOptions) -> Result<HydrationPlan, DevError> {
+    Ok(plan_runtime_context(options)?.hydration)
+}
+
+pub(super) struct HydrationContext {
+    pub(super) project_root: PathBuf,
+    pub(super) runtime_root: PathBuf,
+    pub(super) hydration: HydrationPlan,
+}
+
+pub(super) fn plan_runtime_context(options: &DevOptions) -> Result<HydrationContext, DevError> {
     let options = options.clone().validate_semantics()?;
     let resolved = resolve_local_inputs(&options)?;
-    Ok(resolved.hydration)
+    Ok(HydrationContext {
+        project_root: resolved.root,
+        runtime_root: resolved.runtime_root,
+        hydration: resolved.hydration,
+    })
 }
 
 pub fn prepare(options: DevOptions) -> Result<DevPlan, DevError> {
