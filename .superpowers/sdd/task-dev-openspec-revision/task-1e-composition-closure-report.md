@@ -198,7 +198,7 @@ process boundary 与 caller-provided oracle重新验证；Task 2+ checkbox未修
 
 ### I1：marker namespace 是显式 sanitization divergence
 
-用户已批准新产品唯一 marker namespace：
+Controller依据用户既定的唯一产品命名与强制脱敏边界，固定新产品marker namespace为：
 
 ```text
 shopify-theme-composer-patch:<id>:begin
