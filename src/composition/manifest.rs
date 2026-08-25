@@ -1,8 +1,10 @@
 //! Overlay manifest 的严格选择边界。
 
+use super::patch_registry::{
+    PatchRegistry, parse as parse_patch_registry, validate_manifest_scope,
+};
 use super::tree::{OverlayInventory, inspect_overlay};
-use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
-use serde::{Deserialize, Deserializer};
+use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::path::Path;
@@ -25,15 +27,9 @@ pub struct OverlayManifest {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum PatchRegistry {
-    EmptyV2,
-    UnsupportedV2,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OverlaySelection {
     pub manifest: OverlayManifest,
-    pub patch_registry: PatchRegistry,
+    pub(crate) patch_registry: PatchRegistry,
     pub selected: Vec<String>,
     pub excluded: Vec<String>,
     pub scope_excluded: Vec<String>,
@@ -75,7 +71,10 @@ pub fn select_overlay(
 ) -> Result<OverlaySelection, ManifestError> {
     let inventory = inspect_overlay(overlay_root).map_err(ManifestError::from_tree)?;
     let manifest = parse_manifest(&inventory.manifest_json)?;
-    let patch_registry = parse_patch_registry(&inventory.patches_json)?;
+    let patch_registry = parse_patch_registry(&inventory.patches_json)
+        .map_err(|error| ManifestError::new("patch-registry-invalid", error.to_string()))?;
+    validate_manifest_scope(&patch_registry, manifest.all_stores, &manifest.stores)
+        .map_err(|error| ManifestError::new("patch-registry-invalid", error.to_string()))?;
     validate_referenced_payloads(&manifest, &inventory)?;
 
     let in_scope = manifest.all_stores || manifest.stores.iter().any(|store| store == target_store);
@@ -256,152 +255,6 @@ fn is_lower_kebab_case(value: &str) -> bool {
         })
 }
 
-struct RawPatchRegistry {
-    version: u8,
-    patches: PatchArrayMarker,
-}
-
-enum PatchArrayMarker {
-    Empty,
-    NonEmpty,
-}
-
-impl<'de> Deserialize<'de> for PatchArrayMarker {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct PatchArrayVisitor;
-
-        impl<'de> Visitor<'de> for PatchArrayVisitor {
-            type Value = PatchArrayMarker;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("an array of ignored patch entries")
-            }
-
-            fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
-            where
-                A: SeqAccess<'de>,
-            {
-                let mut nonempty = false;
-                while sequence.next_element::<IgnoredAny>()?.is_some() {
-                    nonempty = true;
-                }
-                Ok(if nonempty {
-                    PatchArrayMarker::NonEmpty
-                } else {
-                    PatchArrayMarker::Empty
-                })
-            }
-        }
-
-        deserializer.deserialize_seq(PatchArrayVisitor)
-    }
-}
-
-enum PatchRegistryField {
-    Version,
-    Patches,
-}
-
-impl<'de> Deserialize<'de> for PatchRegistryField {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct PatchRegistryFieldVisitor;
-
-        impl Visitor<'_> for PatchRegistryFieldVisitor {
-            type Value = PatchRegistryField;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("patch registry field version or patches")
-            }
-
-            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                match value {
-                    "version" => Ok(PatchRegistryField::Version),
-                    "patches" => Ok(PatchRegistryField::Patches),
-                    _ => Err(E::unknown_field(value, &["version", "patches"])),
-                }
-            }
-        }
-
-        deserializer.deserialize_identifier(PatchRegistryFieldVisitor)
-    }
-}
-
-impl<'de> Deserialize<'de> for RawPatchRegistry {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct PatchRegistryVisitor;
-
-        impl<'de> Visitor<'de> for PatchRegistryVisitor {
-            type Value = RawPatchRegistry;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("an exact patch registry object")
-            }
-
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let mut version = None;
-                let mut patches = None;
-                while let Some(field) = map.next_key::<PatchRegistryField>()? {
-                    match field {
-                        PatchRegistryField::Version => {
-                            if version.is_some() {
-                                return Err(de::Error::duplicate_field("version"));
-                            }
-                            version = Some(map.next_value()?);
-                        }
-                        PatchRegistryField::Patches => {
-                            if patches.is_some() {
-                                return Err(de::Error::duplicate_field("patches"));
-                            }
-                            patches = Some(map.next_value()?);
-                        }
-                    }
-                }
-                Ok(RawPatchRegistry {
-                    version: version.ok_or_else(|| de::Error::missing_field("version"))?,
-                    patches: patches.ok_or_else(|| de::Error::missing_field("patches"))?,
-                })
-            }
-        }
-
-        deserializer.deserialize_struct(
-            "RawPatchRegistry",
-            &["version", "patches"],
-            PatchRegistryVisitor,
-        )
-    }
-}
-
-fn parse_patch_registry(bytes: &[u8]) -> Result<PatchRegistry, ManifestError> {
-    let raw: RawPatchRegistry = serde_json::from_slice(bytes).map_err(|error| {
-        ManifestError::new("patch-registry-invalid", format!("patches.json: {error}"))
-    })?;
-    if raw.version != 2 {
-        return Err(ManifestError::new(
-            "patch-registry-invalid",
-            format!("patches.json: unsupported version {}", raw.version),
-        ));
-    }
-    match raw.patches {
-        PatchArrayMarker::Empty => Ok(PatchRegistry::EmptyV2),
-        PatchArrayMarker::NonEmpty => Ok(PatchRegistry::UnsupportedV2),
-    }
-}
-
 fn validate_referenced_payloads(
     manifest: &OverlayManifest,
     inventory: &OverlayInventory,
@@ -483,7 +336,8 @@ mod tests {
         let actual = selection(overlay.path(), "alpha-store", &["sections/present.liquid"])
             .expect("select overlay");
 
-        assert_eq!(actual.patch_registry, PatchRegistry::EmptyV2);
+        assert_eq!(actual.patch_registry.version, 2);
+        assert!(actual.patch_registry.patches.is_empty());
         assert_eq!(
             actual.selected,
             vec!["assets/additive.js", "sections/present.liquid"]
@@ -573,15 +427,16 @@ mod tests {
     }
 
     #[test]
-    fn patch_registry_is_exact_and_nonempty_entries_stay_an_unsupported_marker() {
+    fn patch_registry_rejects_malformed_nested_entries() {
         let valid_manifest = manifest("all", "[]", "[]", "[]", true);
         let fixture = overlay(
             &valid_manifest,
             r#"{"version":2,"patches":[{"unfrozen":"entry"},null,9]}"#,
             &[("assets/a.js", b"a")],
         );
-        let actual = selection(fixture.path(), "alpha-store", &[]).expect("nonempty marker");
-        assert_eq!(actual.patch_registry, PatchRegistry::UnsupportedV2);
+        let error = selection(fixture.path(), "alpha-store", &[])
+            .expect_err("malformed nested patch registry");
+        assert_eq!(error.category(), "patch-registry-invalid", "{error}");
 
         for registry in [
             r#"{"version":1,"patches":[]}"#,
@@ -598,19 +453,48 @@ mod tests {
     }
 
     #[test]
-    fn patch_registry_marks_arbitrary_entries_without_value_materialization() {
+    fn patch_registry_scope_must_be_a_subset_of_explicit_manifest_scope() {
         let fixture = overlay(
-            &manifest("all", "[]", "[]", "[]", true),
-            r#"{"version":2,"patches":[true,{"unknown":[null,{"nested":"value"}]},["array",7]]}"#,
-            &[("assets/a.js", b"a")],
+            &manifest("all", "[]", "[]", r#"["alpha-store"]"#, false),
+            r#"{
+                "version": 2,
+                "patches": [{
+                    "id": "retired-foundation",
+                    "declaredState": "retired",
+                    "placement": "overlay-replacement",
+                    "scope": {"stores": [], "allStores": true},
+                    "reason": "historical review",
+                    "risk": "low",
+                    "changes": [{
+                        "path": "sections/foundation.liquid",
+                        "oldVendor": {
+                            "locator": {
+                                "kind": "git-object",
+                                "revision": "1111111111111111111111111111111111111111",
+                                "treePath": "src/sections/foundation.liquid"
+                            },
+                            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                        },
+                        "currentPatched": {
+                            "locator": {
+                                "kind": "git-blob",
+                                "objectId": "2222222222222222222222222222222222222222"
+                            },
+                            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                        }
+                    }],
+                    "validationEvidence": [{
+                        "path": "ops/reviews/retired-foundation.json",
+                        "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                    }],
+                    "exitCondition": "vendor parity"
+                }]
+            }"#,
+            &[("sections/foundation.liquid", b"overlay")],
         );
-        let actual = selection(fixture.path(), "alpha-store", &[]).expect("unsupported marker");
-        assert_eq!(actual.patch_registry, PatchRegistry::UnsupportedV2);
-        let prohibited = ["Vec<", "serde_json::", "Value>"].concat();
-        assert!(
-            !include_str!("manifest.rs").contains(&prohibited),
-            "nonempty patch entries must be ignored instead of materialized"
-        );
+        let error = selection(fixture.path(), "alpha-store", &[])
+            .expect_err("retired patch scope still requires manifest subset");
+        assert_eq!(error.category(), "patch-registry-invalid", "{error}");
     }
 
     #[test]

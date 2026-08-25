@@ -1,6 +1,6 @@
 //! 不可变 composition plan 与失败顺序。
 
-use super::manifest::{IncludeMode, OverlaySelection, PatchRegistry, select_overlay};
+use super::manifest::{IncludeMode, OverlaySelection, select_overlay};
 use super::tree::{
     ALLOWED_ROOTS, FrozenFile, HASH_ALGORITHM, TreeKind, freeze_tree, is_store_data_path, root_hash,
 };
@@ -206,7 +206,7 @@ where
             partial(category),
         ));
     }
-    if overlay_selection.patch_registry == PatchRegistry::UnsupportedV2 {
+    if !overlay_selection.patch_registry.patches.is_empty() {
         let category = "patch-registry-entry-not-supported";
         return Err(PlanError::with_evidence(
             category,
@@ -1149,6 +1149,43 @@ mod tests {
         root
     }
 
+    fn valid_patch_registry() -> &'static [u8] {
+        br#"{
+            "version": 2,
+            "patches": [{
+                "id": "foundation-review",
+                "declaredState": "active",
+                "placement": "overlay-replacement",
+                "scope": {"stores": [], "allStores": true},
+                "reason": "preserve reviewed behavior",
+                "risk": "low",
+                "changes": [{
+                    "path": "sections/foundation.liquid",
+                    "oldVendor": {
+                        "locator": {
+                            "kind": "git-object",
+                            "revision": "1111111111111111111111111111111111111111",
+                            "treePath": "src/sections/foundation.liquid"
+                        },
+                        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    },
+                    "currentPatched": {
+                        "locator": {
+                            "kind": "git-blob",
+                            "objectId": "2222222222222222222222222222222222222222"
+                        },
+                        "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                    }
+                }],
+                "validationEvidence": [{
+                    "path": "ops/reviews/foundation-review.json",
+                    "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                }],
+                "exitCondition": "remove after parity"
+            }]
+        }"#
+    }
+
     fn identity(root: &Path) -> RepositoryIdentity {
         RepositoryIdentity {
             project_root: root.to_path_buf(),
@@ -1241,6 +1278,28 @@ esac
             assert!(result.is_err(), "{stage} must fail");
             assert_eq!(calls.get(), 0, "{stage} must prevent Git startup");
         }
+    }
+
+    #[test]
+    fn malformed_patch_registry_fails_before_git_startup() {
+        let fixture = fixture();
+        write(
+            fixture.path(),
+            "overlays/patches.json",
+            br#"{"version":2,"patches":[{"id":"incomplete"}]}"#,
+        );
+        let calls = Rc::new(Cell::new(0));
+        let observed = Rc::clone(&calls);
+
+        let error = inspect_with(fixture.path(), "alpha-store", move |_| {
+            observed.set(observed.get() + 1);
+            unreachable!("Git must not run for malformed patch registry")
+        })
+        .expect_err("malformed patch registry");
+
+        assert_eq!(error.category(), "patch-registry-invalid");
+        assert_eq!(calls.get(), 0);
+        assert!(error.evidence().is_some());
     }
 
     #[test]
@@ -1921,7 +1980,7 @@ esac
         write(
             fixture.path(),
             "overlays/patches.json",
-            br#"{"version":2,"patches":[{"ignored":"entry"}]}"#,
+            valid_patch_registry(),
         );
         let (_fake, environment, record) = fake_git(&canonical);
 

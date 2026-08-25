@@ -2,5 +2,6 @@
 
 pub mod manifest;
 pub mod materialize;
+pub(crate) mod patch_registry;
 pub mod plan;
 pub mod tree;
