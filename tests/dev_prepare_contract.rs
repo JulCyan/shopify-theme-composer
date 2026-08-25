@@ -224,8 +224,14 @@ fn existing_target_stops_at_any_real_table_and_preserves_exact_mode() {
 fn multiline_values_and_aggregates_do_not_create_table_boundaries() {
     let cases = [
         (
-            "multiline-basic",
-            "payload = \"\"\"\nbefore\n[not-a-table]\nafter\n\"\"\"\n",
+            "multiline-basic-escaped",
+            r####"payload = """
+before
+escaped delimiter-looking run: \"""
+[not-a-table]
+after
+"""
+"####,
             "[other]\nkeep = \"basic\"\n",
         ),
         (
@@ -234,9 +240,25 @@ fn multiline_values_and_aggregates_do_not_create_table_boundaries() {
             "[[products]]\nname = \"literal\"\n",
         ),
         (
-            "multiline-aggregate",
-            "payload = [\n  [\"before\"],\n  [1, 2]\n]\n",
+            "multiline-aggregate-comment",
+            r####"payload = [
+  # unmatched lexical markers are ignored: [ {
+  ["before"],
+  [1, 2]
+]
+"####,
             "[other]\nkeep = \"aggregate\"\n",
+        ),
+        (
+            "multiline-inline-table",
+            r####"payload = {
+  nested = [
+    # nested comment markers are ignored: [ {
+    [1, 2]
+  ]
+}
+"####,
+            "[[products]]\nname = \"inline-table\"\n",
         ),
     ];
 
