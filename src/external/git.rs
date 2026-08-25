@@ -292,7 +292,6 @@ impl GitObjectResolver {
         &self.identity
     }
 
-    #[allow(dead_code, reason = "Task 1C will schedule staged vendor resolution")]
     pub(crate) fn resolve_vendor(
         &self,
         change: &PatchChange,
@@ -341,7 +340,6 @@ impl GitObjectResolver {
         })
     }
 
-    #[allow(dead_code, reason = "Task 1C will schedule staged payload resolution")]
     pub(crate) fn resolve_payload(
         &self,
         change: &PatchChange,
