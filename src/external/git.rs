@@ -98,6 +98,16 @@ impl From<GitError> for GitObjectError {
     }
 }
 
+struct GitStartupState {
+    identity: RepositoryIdentity,
+    executable: PathBuf,
+    environment: Vec<(OsString, OsString)>,
+    fixed_environment: Vec<(OsString, OsString)>,
+    root_identity: PathIdentity,
+    git_dir_identity: PathIdentity,
+    common_dir_identity: PathIdentity,
+}
+
 pub(crate) struct GitObjectResolver {
     identity: RepositoryIdentity,
     executable: PathBuf,
@@ -114,7 +124,12 @@ impl GitObjectResolver {
         root: &Path,
         cancellation: Box<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<Self, GitError> {
-        Self::with_environment(root, std::env::vars_os().collect(), cancellation)
+        Self::with_environment_and_identity_capability(
+            root,
+            std::env::vars_os().collect(),
+            cancellation,
+            platform_has_stable_directory_identity(),
+        )
     }
 
     fn with_environment(
@@ -122,6 +137,51 @@ impl GitObjectResolver {
         environment: Vec<(OsString, OsString)>,
         cancellation: Box<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<Self, GitError> {
+        Self::with_environment_and_identity_capability(
+            root,
+            environment,
+            cancellation,
+            platform_has_stable_directory_identity(),
+        )
+    }
+
+    fn with_environment_and_identity_capability(
+        root: &Path,
+        environment: Vec<(OsString, OsString)>,
+        cancellation: Box<dyn Fn() -> bool + Send + Sync>,
+        has_stable_directory_identity: bool,
+    ) -> Result<Self, GitError> {
+        let startup = Self::capture_startup_with_environment(root, environment)?;
+        if !has_stable_directory_identity {
+            return Err(GitError::new(
+                "stable directory identity is unavailable for Git object resolution",
+            ));
+        }
+        let GitStartupState {
+            identity,
+            executable,
+            environment,
+            fixed_environment,
+            root_identity,
+            git_dir_identity,
+            common_dir_identity,
+        } = startup;
+        Ok(Self {
+            identity,
+            executable,
+            environment,
+            fixed_environment,
+            root_identity,
+            git_dir_identity,
+            common_dir_identity,
+            cancellation,
+        })
+    }
+
+    fn capture_startup_with_environment(
+        root: &Path,
+        environment: Vec<(OsString, OsString)>,
+    ) -> Result<GitStartupState, GitError> {
         let canonical_root = root
             .canonicalize()
             .map_err(|error| GitError::new(format!("canonicalize project root: {error}")))?;
@@ -212,7 +272,7 @@ impl GitObjectResolver {
         root_identity.verify("project root")?;
         git_dir_identity.verify("git dir")?;
         common_dir_identity.verify("git common dir")?;
-        Ok(Self {
+        Ok(GitStartupState {
             identity: RepositoryIdentity {
                 project_root: canonical_root,
                 git_dir,
@@ -225,7 +285,6 @@ impl GitObjectResolver {
             root_identity,
             git_dir_identity,
             common_dir_identity,
-            cancellation,
         })
     }
 
@@ -418,7 +477,13 @@ impl GitObjectResolver {
 }
 
 pub fn resolve_repository(root: &Path) -> Result<RepositoryIdentity, GitError> {
-    GitObjectResolver::open(root, Box::new(|| false)).map(|resolver| resolver.identity().clone())
+    if platform_has_stable_directory_identity() {
+        GitObjectResolver::open(root, Box::new(|| false))
+            .map(|resolver| resolver.identity().clone())
+    } else {
+        GitObjectResolver::capture_startup_with_environment(root, std::env::vars_os().collect())
+            .map(|startup| startup.identity)
+    }
 }
 
 #[allow(
@@ -429,8 +494,29 @@ pub(crate) fn resolve_repository_with_environment(
     root: &Path,
     environment: Vec<(OsString, OsString)>,
 ) -> Result<RepositoryIdentity, GitError> {
-    GitObjectResolver::with_environment(root, environment, Box::new(|| false))
-        .map(|resolver| resolver.identity().clone())
+    resolve_repository_with_environment_and_identity_capability(
+        root,
+        environment,
+        platform_has_stable_directory_identity(),
+    )
+}
+
+fn resolve_repository_with_environment_and_identity_capability(
+    root: &Path,
+    environment: Vec<(OsString, OsString)>,
+    has_stable_directory_identity: bool,
+) -> Result<RepositoryIdentity, GitError> {
+    if has_stable_directory_identity {
+        GitObjectResolver::with_environment(root, environment, Box::new(|| false))
+            .map(|resolver| resolver.identity().clone())
+    } else {
+        GitObjectResolver::capture_startup_with_environment(root, environment)
+            .map(|startup| startup.identity)
+    }
+}
+
+const fn platform_has_stable_directory_identity() -> bool {
+    cfg!(unix)
 }
 
 fn parse_locator_line<'a>(bytes: &'a [u8], label: &str) -> Result<&'a str, GitObjectError> {
@@ -606,6 +692,11 @@ printf '\nENV\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
   "$GIT_NO_REPLACE_OBJECTS" "$GIT_NO_LAZY_FETCH" "$GIT_TERMINAL_PROMPT" \
   "$GIT_CONFIG_NOSYSTEM" "$GIT_CONFIG_GLOBAL" "$GIT_POISON" "$gIt_MIXED" \
   >> "$FAKE_GIT_RECORD"
+if [ "$FAKE_RECORD_HOST_ENV" = 1 ]; then
+  printf 'HOSTENV\t%s\t%s\t%s\t%s\n' \
+    "$PATH" "$FAKE_HOST_NEUTRAL" "$GIT_POISON" "$gIt_MIXED" \
+    >> "$FAKE_GIT_RECORD"
+fi
 case "$*" in
   *"$FAKE_FAIL_MATCH"*)
     if [ -n "$FAKE_FAIL_MATCH" ]; then
@@ -746,6 +837,61 @@ esac
             .lines()
             .filter(|line| line.starts_with("CALL"))
             .count()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn object_resolver_fails_closed_after_startup_without_stable_directory_identity() {
+        let repository = tempfile::tempdir().expect("create repository root");
+        let canonical = repository.path().canonicalize().expect("canonical root");
+        let (fake, record) = fake_git(&canonical, "sha256");
+        let result = GitObjectResolver::with_environment_and_identity_capability(
+            &canonical,
+            environment(fake.path()),
+            Box::new(|| false),
+            false,
+        );
+
+        let error = match result {
+            Ok(_) => panic!("object resolver must fail closed without stable directory identity"),
+            Err(error) => error,
+        };
+
+        assert_eq!(error.category(), "patch-evaluator-unavailable");
+        assert!(error.to_string().contains("stable directory identity"));
+        assert_eq!(
+            call_count(&record),
+            4,
+            "identity-only startup must remain exactly four calls"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn identity_only_startup_stays_four_calls_without_stable_directory_identity() {
+        let repository = tempfile::tempdir().expect("create repository root");
+        let canonical = repository.path().canonicalize().expect("canonical root");
+        let (fake, record) = fake_git(&canonical, "sha1");
+
+        let identity = resolve_repository_with_environment_and_identity_capability(
+            &canonical,
+            environment(fake.path()),
+            false,
+        )
+        .expect("identity-only startup must remain available");
+
+        assert_eq!(identity.project_root, canonical);
+        assert_eq!(identity.object_format, "sha1");
+        assert_eq!(call_count(&record), 4);
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn non_unix_object_resolver_platform_capability_is_fail_closed() {
+        assert!(
+            !platform_has_stable_directory_identity(),
+            "non-Unix object resolution must not degrade to pathname equality"
+        );
     }
 
     #[cfg(unix)]
@@ -1355,43 +1501,18 @@ esac
 
     #[cfg(unix)]
     #[test]
-    fn frozen_executable_environment_and_common_dir_ignore_later_pointer_changes() {
+    fn frozen_common_dir_ignores_later_worktree_pointer_changes() {
         let repository = tempfile::tempdir().expect("create repository root");
         let canonical = repository.path().canonicalize().expect("canonical root");
         let (fake, record) = fake_git(&canonical, "sha256");
         let (change, test_environment) = sha256_change(fake.path());
-        let resolver = GitObjectResolver::with_environment(
-            &canonical,
-            test_environment.clone(),
-            Box::new(|| false),
-        )
-        .expect("start fake resolver");
-
-        let alternate = tempfile::tempdir().expect("create alternate PATH");
-        let alternate_bin = alternate.path().join("bin");
-        fs::create_dir(&alternate_bin).expect("create alternate bin");
-        let alternate_marker = alternate.path().join("called");
-        let alternate_git = alternate_bin.join("git");
-        fs::write(
-            &alternate_git,
-            format!(
-                "#!/bin/sh\nprintf called > '{}'\nexit 99\n",
-                alternate_marker.display()
-            ),
-        )
-        .expect("write alternate Git");
-        fs::set_permissions(&alternate_git, fs::Permissions::from_mode(0o755))
-            .expect("make alternate Git runnable");
-        let mut changed_host_snapshot = test_environment;
-        set_environment(
-            &mut changed_host_snapshot,
-            "PATH",
-            alternate_bin.into_os_string(),
-        );
-        set_environment(&mut changed_host_snapshot, "GIT_NO_LAZY_FETCH", "poison");
+        let resolver =
+            GitObjectResolver::with_environment(&canonical, test_environment, Box::new(|| false))
+                .expect("start fake resolver");
+        let changed_common = tempfile::tempdir().expect("create changed common pointer target");
         fs::write(
             fake.path().join("git-dir").join("commondir"),
-            alternate.path().as_os_str().as_encoded_bytes(),
+            changed_common.path().as_os_str().as_encoded_bytes(),
         )
         .expect("change mutable worktree commondir pointer");
 
@@ -1402,10 +1523,6 @@ esac
             .resolve_payload(&change)
             .expect("resolve frozen payload");
 
-        assert!(
-            !alternate_marker.exists(),
-            "frozen executable must be reused"
-        );
         assert_eq!(call_count(&record), 9);
         assert!(
             fs::read_to_string(record)
@@ -1422,6 +1539,124 @@ esac
                         .display()
                 )) && !line.contains("\t-C\t")),
             "object commands must select only the frozen common dir"
+        );
+    }
+
+    const HOST_ENV_CHILD: &str = "SHOPIFY_THEME_COMPOSER_GIT_HOST_ENV_CHILD";
+    const HOST_ENV_CHILD_VALUE: &str = "task-1b2-isolated-v1";
+
+    #[cfg(unix)]
+    #[test]
+    fn frozen_host_environment_is_observable_in_isolated_subprocess() {
+        let completed = std::process::Command::new(
+            std::env::current_exe().expect("resolve current test executable"),
+        )
+        .arg("external::git::tests::frozen_host_environment_subprocess_entry")
+        .arg("--exact")
+        .arg("--nocapture")
+        .arg("--test-threads=1")
+        .env(HOST_ENV_CHILD, HOST_ENV_CHILD_VALUE)
+        .output()
+        .expect("run isolated host environment test subprocess");
+
+        assert!(
+            completed.status.success(),
+            "isolated host environment test failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&completed.stdout),
+            String::from_utf8_lossy(&completed.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn frozen_host_environment_subprocess_entry() {
+        if std::env::var(HOST_ENV_CHILD).as_deref() != Ok(HOST_ENV_CHILD_VALUE) {
+            return;
+        }
+
+        let repository = tempfile::tempdir().expect("create repository root");
+        let canonical = repository.path().canonicalize().expect("canonical root");
+        let (fake, record) = fake_git(&canonical, "sha256");
+        let (change, mut initial_environment) = sha256_change(fake.path());
+        set_environment(&mut initial_environment, "FAKE_RECORD_HOST_ENV", "1");
+        set_environment(
+            &mut initial_environment,
+            "FAKE_HOST_NEUTRAL",
+            "initial-neutral",
+        );
+        let initial_path = initial_environment
+            .iter()
+            .find(|(key, _)| key == "PATH")
+            .map(|(_, value)| value.clone())
+            .expect("initial PATH");
+
+        // SAFETY: this exact entry runs alone in a dedicated child process with
+        // `--test-threads=1`; no other test or resolver thread can observe these mutations.
+        unsafe {
+            for (key, value) in &initial_environment {
+                std::env::set_var(key, value);
+            }
+        }
+        let resolver = GitObjectResolver::open(&canonical, Box::new(|| false))
+            .expect("start resolver from actual child host environment");
+
+        let alternate = tempfile::tempdir().expect("create alternate PATH");
+        let alternate_bin = alternate.path().join("bin");
+        fs::create_dir(&alternate_bin).expect("create alternate bin");
+        let alternate_marker = alternate.path().join("alternate-git-called");
+        let alternate_git = alternate_bin.join("git");
+        fs::write(
+            &alternate_git,
+            format!(
+                "#!/bin/sh\nprintf called > '{}'\nexit 99\n",
+                alternate_marker.display()
+            ),
+        )
+        .expect("write alternate Git");
+        fs::set_permissions(&alternate_git, fs::Permissions::from_mode(0o755))
+            .expect("make alternate Git runnable");
+
+        // SAFETY: the same isolated single-test child invariant above still holds.
+        unsafe {
+            std::env::set_var("PATH", &alternate_bin);
+            std::env::set_var("FAKE_HOST_NEUTRAL", "mutated-neutral");
+            std::env::set_var("GIT_POISON", "mutated-uppercase");
+            std::env::set_var("gIt_MIXED", "mutated-mixed-case");
+        }
+
+        resolver
+            .resolve_vendor(&change)
+            .expect("resolve vendor from frozen environment");
+        resolver
+            .resolve_payload(&change)
+            .expect("resolve payload from frozen environment");
+
+        assert!(
+            !alternate_marker.exists(),
+            "object calls must reuse the initial absolute executable"
+        );
+        assert_eq!(call_count(&record), 9);
+        let calls = fs::read_to_string(record).expect("read host environment call record");
+        let expected_host = format!(
+            "HOSTENV\t{}\tinitial-neutral\t\t",
+            initial_path.to_string_lossy()
+        );
+        assert_eq!(
+            calls
+                .lines()
+                .filter(|line| line.starts_with("HOSTENV"))
+                .collect::<Vec<_>>(),
+            vec![expected_host; 9],
+            "startup and object calls must receive the initial neutral snapshot with GIT_* removed"
+        );
+        let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        assert_eq!(
+            calls
+                .lines()
+                .filter(|line| line.starts_with("ENV"))
+                .collect::<Vec<_>>(),
+            vec![format!("ENV\t1\t1\t0\t1\t{null}\t\t"); 9],
+            "all calls must keep the five exact Git overrides after host mutation"
         );
     }
 
