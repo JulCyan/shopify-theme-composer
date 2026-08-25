@@ -339,6 +339,52 @@ fn worktree_defaults_and_validation_follow_the_registry_contract() {
 }
 
 #[test]
+fn effective_worktree_base_uses_builtin_then_positive_default_then_store_override() {
+    let builtin = project_with_registry(valid_registry());
+    assert_eq!(
+        resolve_project_store(builtin.path(), "alpha-store")
+            .expect("builtin worktree base")
+            .worktree_base_port,
+        9_296
+    );
+
+    let with_default = valid_registry().replacen(
+        "defaults:\n",
+        "defaults:\n  worktreeDev:\n    slotCount: 1\n    basePort: 9300\n",
+        1,
+    );
+    let defaulted = project_with_registry(&with_default);
+    assert_eq!(
+        resolve_project_store(defaulted.path(), "alpha-store")
+            .expect("registry default worktree base")
+            .worktree_base_port,
+        9_300
+    );
+
+    let overridden = with_default.replacen(
+        "    rolloutStatus: baseline-imported\n",
+        "    rolloutStatus: baseline-imported\n    worktreeDev:\n      slotCount: 1\n      basePort: 9400\n",
+        1,
+    );
+    let store = project_with_registry(&overridden);
+    assert_eq!(
+        resolve_project_store(store.path(), "alpha-store")
+            .expect("store worktree base override")
+            .worktree_base_port,
+        9_400
+    );
+
+    let zero_default = with_default.replacen("basePort: 9300", "basePort: 0", 1);
+    let zero = project_with_registry(&zero_default);
+    assert_eq!(
+        resolve_project_store(zero.path(), "alpha-store")
+            .expect("zero default does not override builtin")
+            .worktree_base_port,
+        9_296
+    );
+}
+
+#[test]
 fn canonical_paths_are_lexically_cleaned_and_alternatives_fail_before_theme_scan() {
     let cleaned = valid_registry()
         .replacen("sourcePath: src", "sourcePath: ./src", 1)

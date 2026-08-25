@@ -9,6 +9,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 pub const REGISTRY_FILE: &str = "stores-config.yaml";
+const DEFAULT_WORKTREE_DEV_BASE_PORT: u16 = 9_296;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectError {
@@ -118,6 +119,7 @@ pub struct ProjectStore {
     pub runtime_base: PathBuf,
     pub dist_base: PathBuf,
     pub registry_store_count: usize,
+    pub worktree_base_port: u16,
     pub store: StoreConfig,
 }
 
@@ -147,6 +149,18 @@ pub fn resolve_project_store(root: &Path, store: &str) -> Result<ProjectStore, P
             "requested store `{store}` is disabled"
         )));
     }
+    let mut worktree_base_port = DEFAULT_WORKTREE_DEV_BASE_PORT;
+    for configured in [
+        registry.defaults.worktree_dev.as_ref(),
+        selected.worktree_dev.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if configured.base_port > 0 {
+            worktree_base_port = configured.base_port;
+        }
+    }
     Ok(ProjectStore {
         project_root: root.to_path_buf(),
         source_root: root.join("src"),
@@ -154,6 +168,7 @@ pub fn resolve_project_store(root: &Path, store: &str) -> Result<ProjectStore, P
         runtime_base: root.join(&registry.defaults.runtime_path),
         dist_base: root.join(&registry.defaults.dist_path),
         registry_store_count: registry.stores.len(),
+        worktree_base_port,
         store: selected,
     })
 }

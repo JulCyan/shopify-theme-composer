@@ -21,6 +21,8 @@ mod prepare;
 #[cfg(unix)]
 mod theme_toml;
 #[cfg(unix)]
+mod worktree_port;
+#[cfg(unix)]
 mod worktree_state;
 
 #[cfg(unix)]

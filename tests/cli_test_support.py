@@ -220,6 +220,40 @@ raise SystemExit(97)
         self.git_log.unlink(missing_ok=True)
         self.shopify_log.unlink(missing_ok=True)
 
+    def install_unique_dev_contract_inputs(self) -> None:
+        registry = (self.root / "stores-config.yaml").read_text(encoding="utf-8")
+        (self.root / "stores-config.yaml").write_text(
+            registry.replace("runtimePath: .runtime/theme", "runtimePath: .runtime/shopify"),
+            encoding="utf-8",
+        )
+        (self.root / "src" / "config" / "settings_schema.json").write_bytes(
+            b'[{"name":"theme_info","theme_name":"Synthetic Theme",'
+            b'"theme_author":"Synthetic Author","theme_version":"1.0.0"}]'
+        )
+        (self.root / "src" / "layout" / "theme.liquid").write_bytes(
+            b"managed-theme\n"
+        )
+        (
+            self.root / "stores" / "alpha-store" / "templates" / "product.json"
+        ).write_bytes(b'{"store":"alpha"}')
+        (self.root / "overlays" / "manifest.json").write_bytes(
+            b'{"version":2,"id":"synthetic-runtime","includeMode":"all",'
+            b'"includes":[],"excludes":[],"stores":[],"allStores":true}'
+        )
+        (self.root / "overlays" / "snippets" / "fixture.liquid").unlink()
+
+    def seed_v2_worktree_state(self) -> Path:
+        state_path = self.root / ".runtime" / "shopify" / "worktree-dev.json"
+        state_path.parent.mkdir(parents=True)
+        state_path.write_bytes(
+            b'{\n'
+            b'  "version": 2,\n'
+            b'  "id": "0123456789abcdef0123456789abcdef",\n'
+            b'  "development_context": "Development (012345-alpha-host)"\n'
+            b'}\n'
+        )
+        return state_path
+
     def install_single_patch(
         self,
         *,

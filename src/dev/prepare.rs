@@ -10,6 +10,7 @@ use crate::composition::plan::{
 use crate::project::{ProjectStore, resolve_project_store};
 
 use super::theme_toml::sanitize_environment_name;
+use super::worktree_port::resolve_worktree_context;
 use super::{
     DevError, DevOptions, DevPlan, DevPlanInput, DevWarning, HydrationPlan, ProvenComposition,
     ThemeEnvironment, run_prepare_phase_validation, upsert_theme_environment,
@@ -72,20 +73,31 @@ where
         ))
     })?;
 
-    if options.worktree_dev {
-        return Err(DevError::new(
-            "dev-worktree-context-deferred",
-            "worktree development context allocation remains deferred",
-        ));
-    }
-
-    let port = options.normal_port()?;
-    let requested_environment = if options.environment.is_empty() {
-        format!("dev-{}", options.store)
+    let worktree = if options.worktree_dev {
+        Some(resolve_worktree_context(
+            &resolved.root,
+            &options.store,
+            options.port,
+            resolved.project.worktree_base_port,
+        )?)
     } else {
-        options.environment.clone()
+        None
     };
-    let environment = sanitize_environment_name(&requested_environment);
+    let port = match worktree.as_ref() {
+        Some(context) => context.port,
+        None => options.normal_port()?,
+    };
+    let environment = match worktree.as_ref() {
+        Some(context) => context.environment.clone(),
+        None => {
+            let requested = if options.environment.is_empty() {
+                format!("dev-{}", options.store)
+            } else {
+                options.environment.clone()
+            };
+            sanitize_environment_name(&requested)
+        }
+    };
     let toml_path = resolved.root.join("shopify.theme.toml");
     upsert_theme_environment(
         &toml_path,
@@ -99,6 +111,30 @@ where
         },
     )?;
 
+    let development_theme_command = worktree
+        .as_ref()
+        .map(|context| {
+            vec![
+                "theme".to_owned(),
+                "push".to_owned(),
+                "--environment".to_owned(),
+                environment.clone(),
+                "--path".to_owned(),
+                resolved.runtime_root.display().to_string(),
+                "--development".to_owned(),
+                "--development-context".to_owned(),
+                context.development_context.clone(),
+                "--nodelete".to_owned(),
+                "--json".to_owned(),
+                "--no-color".to_owned(),
+            ]
+        })
+        .unwrap_or_default();
+    let development_context = worktree
+        .as_ref()
+        .map(|context| context.development_context.clone());
+    let worktree_identity = worktree.as_ref().map(|context| context.identity.clone());
+
     Ok(DevPlan::from_input(DevPlanInput {
         options,
         shopify_store: resolved.project.store.shopify_store,
@@ -106,9 +142,9 @@ where
         environment,
         port,
         toml_path,
-        development_theme_command: Vec::new(),
-        development_context: None,
-        worktree_identity: None,
+        development_theme_command,
+        development_context,
+        worktree_identity,
         hydration: resolved.hydration,
         composition,
     }))
