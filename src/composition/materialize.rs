@@ -327,6 +327,10 @@ enum TransactionHookPoint {
     BeforePreservingPublish,
     BeforePreservingFilePublish,
     BeforePreservingFileRename,
+    AfterPreservingPriorProofBeforeMove,
+    AfterPreservingPriorMoveBeforeInstall,
+    BeforePreservingInstallRename,
+    AfterPreservingInstallAbsenceProof,
     AfterPreservingFileRenameBeforeVerify,
     AfterPreservingFilePublish,
     BeforePreservingPublishedValidation,
@@ -813,6 +817,42 @@ struct RuntimeObject {
     identity: Identity,
     directory: Dir,
     top_level_directories: BTreeMap<OsString, Identity>,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Debug)]
+struct PreservingFileObject {
+    identity: Identity,
+    frozen: FrozenFile,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Debug)]
+enum PreservingObjectState {
+    Absent,
+    IdentityUnverified,
+    Proven(PreservingFileObject),
+}
+
+#[cfg(unix)]
+#[derive(Clone, Debug)]
+struct PreservingPathMutation {
+    path: String,
+    expected_prior: Option<PreservingFileObject>,
+    moved_prior: PreservingObjectState,
+    installed: PreservingObjectState,
+}
+
+#[cfg(unix)]
+impl PreservingPathMutation {
+    fn new(path: String) -> Self {
+        Self {
+            path,
+            expected_prior: None,
+            moved_prior: PreservingObjectState::Absent,
+            installed: PreservingObjectState::Absent,
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -1639,23 +1679,7 @@ fn materialize_preserving_unix(
         None
     } else {
         match allocate_preserving_recovery(&parent, &lock, &stage) {
-            Ok(recovery) => {
-                if let Err(context) =
-                    write_frozen_files(&target, &parent, &lock, &recovery, &prior_changed, false)
-                        .and_then(|()| verify_recovery_snapshot(&parent, &recovery, &prior_changed))
-                {
-                    return Err(preserving_precommit_failure(
-                        MaterializationStage::Backup,
-                        context,
-                        &target,
-                        &parent,
-                        &lock,
-                        Some(&stage),
-                        Some(&recovery),
-                    ));
-                }
-                Some(recovery)
-            }
+            Ok(recovery) => Some(recovery),
             Err(context) => {
                 return Err(preserving_precommit_failure(
                     MaterializationStage::Backup,
@@ -1695,8 +1719,12 @@ fn materialize_preserving_unix(
         ));
     }
 
-    let mut applied_paths = Vec::new();
+    let mut mutations = Vec::new();
     for path in &changed_paths {
+        mutations.push(PreservingPathMutation::new(path.clone()));
+        let mutation = mutations
+            .last_mut()
+            .expect("a preserving path mutation was just appended");
         let result = verify_preserving_transaction(
             &parent,
             &lock,
@@ -1727,6 +1755,7 @@ fn materialize_preserving_unix(
                 path,
                 prior.get(path),
                 expected,
+                mutation,
             )
         });
         if let Err(context) = result {
@@ -1739,12 +1768,9 @@ fn materialize_preserving_unix(
                 &stage,
                 recovery.as_ref(),
                 &runtime,
-                &prior,
-                &desired,
-                &applied_paths,
+                &mut mutations,
             ));
         }
-        applied_paths.push(path.clone());
         let post_rename = call_transaction_hook(
             TransactionHookPoint::AfterPreservingFileRenameBeforeVerify,
             &HookPaths::with_runtime_path(&target, Some(&stage), path),
@@ -1763,7 +1789,30 @@ fn materialize_preserving_unix(
             let expected = desired
                 .get(path)
                 .ok_or_else(|| format!("managed path {path} is absent from expected inventory"))?;
-            verify_runtime_file_exact_mode(&runtime, path, expected)
+            let installed = match &mutations
+                .last()
+                .expect("published path has mutation state")
+                .installed
+            {
+                PreservingObjectState::Proven(installed) => installed,
+                PreservingObjectState::Absent | PreservingObjectState::IdentityUnverified => {
+                    return Err(format!(
+                        "published path {path} lacks exact installed identity proof"
+                    ));
+                }
+            };
+            if installed.frozen != *expected {
+                return Err(format!(
+                    "published path {path} differs from immutable expected inventory"
+                ));
+            }
+            verify_preserving_file_object(
+                &runtime.directory,
+                path,
+                TreeKind::Source,
+                installed,
+                "published runtime",
+            )
         })
         .and_then(|()| {
             call_transaction_hook(
@@ -1781,9 +1830,7 @@ fn materialize_preserving_unix(
                 &stage,
                 recovery.as_ref(),
                 &runtime,
-                &prior,
-                &desired,
-                &applied_paths,
+                &mut mutations,
             ));
         }
     }
@@ -1824,9 +1871,7 @@ fn materialize_preserving_unix(
             &stage,
             recovery.as_ref(),
             &runtime,
-            &prior,
-            &desired,
-            &applied_paths,
+            &mut mutations,
         ));
     }
 
@@ -1836,21 +1881,31 @@ fn materialize_preserving_unix(
         target.resolved.clone(),
         desired_hash,
     );
-    match cleanup_preserving_transaction(&parent, &lock, Some(&stage), recovery.as_ref()) {
+    match cleanup_preserving_transaction(&target, &parent, &lock, Some(&stage), recovery.as_ref()) {
         Ok(()) => Ok(outcome),
-        Err(failure) => Err(MaterializationError::PublishedCleanup {
-            outcome: Box::new(outcome),
-            context: failure.context,
-            guidance: "the preserving runtime is committed; inspect and remove only the listed verified recovery objects"
-                .to_owned(),
-            recovery_paths: preserving_recovery_paths(
+        Err(failure) => {
+            let recovery_paths = preserving_recovery_paths(
                 &parent,
                 &lock,
                 Some(&stage),
                 recovery.as_ref(),
                 failure.recovery_paths,
-            ),
-        }),
+            );
+            Err(MaterializationError::PublishedCleanup {
+                outcome: Box::new(outcome),
+                context: preserving_failure_context(
+                    failure.context,
+                    &parent,
+                    &lock,
+                    Some(&stage),
+                    recovery.as_ref(),
+                    &recovery_paths,
+                ),
+                guidance: "the preserving runtime is committed; inspect and remove only the listed verified recovery objects"
+                    .to_owned(),
+                recovery_paths,
+            })
+        }
     }
 }
 
@@ -1988,19 +2043,6 @@ fn verify_preserving_merged_stage(
 }
 
 #[cfg(unix)]
-fn verify_recovery_snapshot(
-    parent: &ParentContext,
-    recovery: &StageObject,
-    expected: &[FrozenFile],
-) -> Result<(), String> {
-    let scan = scan_transaction_directory(parent, recovery, &recovery.name)?;
-    if scan.tree.files != expected {
-        return Err("recovery snapshot differs from frozen prior files".to_owned());
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
 fn allocate_preserving_recovery(
     parent: &ParentContext,
     lock: &LockObject,
@@ -2073,17 +2115,6 @@ fn verify_runtime_file(
 }
 
 #[cfg(unix)]
-fn verify_runtime_file_exact_mode(
-    runtime: &RuntimeObject,
-    path: &str,
-    expected: &FrozenFile,
-) -> Result<(), String> {
-    verify_runtime_file(runtime, path, Some(expected))?;
-    verify_exact_frozen_file_mode(&runtime.directory, expected)?;
-    verify_runtime_file(runtime, path, Some(expected))
-}
-
-#[cfg(unix)]
 fn verify_runtime_changed_file_modes(
     runtime: &RuntimeObject,
     changed_paths: &[String],
@@ -2099,11 +2130,125 @@ fn verify_runtime_changed_file_modes(
 }
 
 #[cfg(unix)]
-fn ensure_runtime_directory(runtime: &RuntimeObject, relative: &Path) -> Result<Dir, String> {
-    let mut directory = runtime
-        .directory
+fn capture_preserving_file_object(
+    directory: &Dir,
+    path: &str,
+    kind: TreeKind,
+    context: &str,
+) -> Result<PreservingFileObject, String> {
+    let before = directory
+        .symlink_metadata(path)
+        .map_err(|error| format!("inspect {context} path {path}: {error}"))?;
+    let identity = Identity::capture(&before, IdentityKind::File)?;
+    let opened = directory
+        .open(path)
+        .map_err(|error| format!("open {context} path {path}: {error}"))?;
+    let opened_before = opened
+        .metadata()
+        .map_err(|error| format!("inspect opened {context} path {path}: {error}"))?;
+    identity.verify(&opened_before, IdentityKind::File)?;
+    let scan = freeze_opened_tree(directory, kind)
+        .map_err(|error| format!("scan {context} while proving {path}: {error}"))?;
+    let frozen = scan
+        .tree
+        .files
+        .into_iter()
+        .find(|file| file.path == path)
+        .ok_or_else(|| format!("{context} path {path} disappeared during proof"))?;
+    let after = directory
+        .symlink_metadata(path)
+        .map_err(|error| format!("reinspect {context} path {path}: {error}"))?;
+    identity.verify(&after, IdentityKind::File)?;
+    let opened_after = opened
+        .metadata()
+        .map_err(|error| format!("reinspect opened {context} path {path}: {error}"))?;
+    identity.verify(&opened_after, IdentityKind::File)?;
+    Ok(PreservingFileObject { identity, frozen })
+}
+
+#[cfg(unix)]
+fn verify_preserving_file_object(
+    directory: &Dir,
+    path: &str,
+    kind: TreeKind,
+    expected: &PreservingFileObject,
+    context: &str,
+) -> Result<(), String> {
+    let current = capture_preserving_file_object(directory, path, kind, context)?;
+    if current.identity != expected.identity {
+        return Err(format!("{context} path {path} identity or mode changed"));
+    }
+    if current.frozen != expected.frozen {
+        return Err(format!("{context} path {path} bytes or Git mode changed"));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn verify_preserving_file_identity(
+    directory: &Dir,
+    path: &str,
+    expected: Identity,
+    context: &str,
+) -> Result<(), String> {
+    let metadata = directory
+        .symlink_metadata(path)
+        .map_err(|error| format!("inspect {context} path {path}: {error}"))?;
+    expected
+        .verify_object(&metadata, IdentityKind::File)
+        .map_err(|error| format!("{context} path {path}: {error}"))?;
+    let opened = directory
+        .open(path)
+        .map_err(|error| format!("open {context} path {path}: {error}"))?;
+    let opened_metadata = opened
+        .metadata()
+        .map_err(|error| format!("inspect opened {context} path {path}: {error}"))?;
+    expected
+        .verify_object(&opened_metadata, IdentityKind::File)
+        .map_err(|error| format!("opened {context} path {path}: {error}"))
+}
+
+#[cfg(unix)]
+fn verify_preserving_rollback_candidate(
+    directory: &Dir,
+    path: &str,
+    kind: TreeKind,
+    expected: &PreservingFileObject,
+    context: &str,
+) -> Result<(), String> {
+    verify_preserving_file_identity(directory, path, expected.identity, context)?;
+    let current = capture_preserving_file_object(directory, path, kind, context)?;
+    if current.identity.device != expected.identity.device
+        || current.identity.inode != expected.identity.inode
+        || current.identity.kind != expected.identity.kind
+    {
+        return Err(format!("{context} path {path} object identity changed"));
+    }
+    if current.frozen != expected.frozen {
+        return Err(format!("{context} path {path} bytes or Git mode changed"));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn verify_preserving_path_absent(directory: &Dir, path: &str, context: &str) -> Result<(), String> {
+    match directory.symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err(format!("{context} path {path} is occupied")),
+        Err(error) => Err(format!("inspect {context} path {path}: {error}")),
+    }
+}
+
+#[cfg(unix)]
+fn ensure_capability_directory(
+    root: &Dir,
+    relative: &Path,
+    requested_mode: u32,
+    context: &str,
+) -> Result<Dir, String> {
+    let mut directory = root
         .try_clone()
-        .map_err(|error| format!("clone runtime capability: {error}"))?;
+        .map_err(|error| format!("clone {context} capability: {error}"))?;
     let mut traversed = PathBuf::new();
     for component in relative.components() {
         let name = component.as_os_str();
@@ -2112,45 +2257,100 @@ fn ensure_runtime_directory(runtime: &RuntimeObject, relative: &Path) -> Result<
             Ok(metadata) => metadata,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 directory.create_dir(name).map_err(|error| {
-                    format!("create runtime directory {}: {error}", traversed.display())
+                    format!(
+                        "create {context} directory {}: {error}",
+                        traversed.display()
+                    )
                 })?;
                 directory
-                    .set_permissions(name, Permissions::from_mode(0o755))
+                    .set_permissions(name, Permissions::from_mode(requested_mode))
                     .map_err(|error| {
                         format!(
-                            "set runtime directory mode {}: {error}",
+                            "set {context} directory mode {}: {error}",
                             traversed.display()
                         )
                     })?;
                 directory.symlink_metadata(name).map_err(|error| {
-                    format!("inspect runtime directory {}: {error}", traversed.display())
+                    format!(
+                        "inspect {context} directory {}: {error}",
+                        traversed.display()
+                    )
                 })?
             }
             Err(error) => {
                 return Err(format!(
-                    "inspect runtime directory {}: {error}",
+                    "inspect {context} directory {}: {error}",
                     traversed.display()
                 ));
             }
         };
         let identity = Identity::capture(&metadata, IdentityKind::Directory)?;
-        let child = directory
-            .open_dir(name)
-            .map_err(|error| format!("open runtime directory {}: {error}", traversed.display()))?;
+        let child = directory.open_dir(name).map_err(|error| {
+            format!("open {context} directory {}: {error}", traversed.display())
+        })?;
         let opened = child.dir_metadata().map_err(|error| {
             format!(
-                "inspect runtime directory handle {}: {error}",
+                "inspect {context} directory handle {}: {error}",
                 traversed.display()
             )
         })?;
         identity.verify(&opened, IdentityKind::Directory)?;
         let current = directory.symlink_metadata(name).map_err(|error| {
-            format!("verify runtime directory {}: {error}", traversed.display())
+            format!(
+                "verify {context} directory {}: {error}",
+                traversed.display()
+            )
         })?;
         identity.verify(&current, IdentityKind::Directory)?;
         directory = child;
     }
     Ok(directory)
+}
+
+#[cfg(unix)]
+fn open_capability_directory(root: &Dir, relative: &Path, context: &str) -> Result<Dir, String> {
+    let mut directory = root
+        .try_clone()
+        .map_err(|error| format!("clone {context} capability: {error}"))?;
+    let mut traversed = PathBuf::new();
+    for component in relative.components() {
+        let name = component.as_os_str();
+        traversed.push(name);
+        let metadata = directory.symlink_metadata(name).map_err(|error| {
+            format!(
+                "inspect existing {context} directory {}: {error}",
+                traversed.display()
+            )
+        })?;
+        let identity = Identity::capture(&metadata, IdentityKind::Directory)?;
+        let child = directory.open_dir(name).map_err(|error| {
+            format!(
+                "open existing {context} directory {}: {error}",
+                traversed.display()
+            )
+        })?;
+        let opened = child.dir_metadata().map_err(|error| {
+            format!(
+                "inspect opened {context} directory {}: {error}",
+                traversed.display()
+            )
+        })?;
+        identity.verify(&opened, IdentityKind::Directory)?;
+        let current = directory.symlink_metadata(name).map_err(|error| {
+            format!(
+                "verify existing {context} directory {}: {error}",
+                traversed.display()
+            )
+        })?;
+        identity.verify(&current, IdentityKind::Directory)?;
+        directory = child;
+    }
+    Ok(directory)
+}
+
+#[cfg(unix)]
+fn ensure_runtime_directory(runtime: &RuntimeObject, relative: &Path) -> Result<Dir, String> {
+    ensure_capability_directory(&runtime.directory, relative, 0o755, "runtime")
 }
 
 #[cfg(unix)]
@@ -2192,12 +2392,17 @@ fn publish_preserving_file(
     path: &str,
     prior: Option<&FrozenFile>,
     expected: &FrozenFile,
+    mutation: &mut PreservingPathMutation,
 ) -> Result<(), String> {
     let relative = Path::new(path);
     let parent_path = relative
         .parent()
         .ok_or_else(|| format!("managed runtime path has no parent: {path}"))?;
-    let _directory = ensure_runtime_directory(runtime, parent_path)?;
+    let _directory = if prior.is_some() {
+        open_capability_directory(&runtime.directory, parent_path, "runtime")?
+    } else {
+        ensure_runtime_directory(runtime, parent_path)?
+    };
     call_transaction_hook(
         TransactionHookPoint::BeforePreservingFileRename,
         &HookPaths::with_runtime_path(target, Some(stage), path),
@@ -2205,10 +2410,109 @@ fn publish_preserving_file(
     verify_preserving_transaction(parent, lock, stage, recovery, runtime, output_name)?;
     verify_runtime_file(runtime, path, prior)?;
     verify_preserving_stage_file(parent, stage, path, expected)?;
-    stage
-        .directory
-        .rename(relative, &runtime.directory, relative)
-        .map_err(|error| format!("rename managed stage file {path} into runtime: {error}"))
+    let staged = capture_preserving_file_object(
+        &stage.directory,
+        path,
+        TreeKind::Source,
+        "managed preserving stage",
+    )?;
+    if staged.frozen != *expected {
+        return Err(format!(
+            "managed stage file {path} differs from immutable expected inventory"
+        ));
+    }
+    mutation.expected_prior = match prior {
+        Some(prior) => {
+            let expected_prior = capture_preserving_file_object(
+                &runtime.directory,
+                path,
+                TreeKind::Source,
+                "expected prior runtime",
+            )?;
+            if expected_prior.frozen != *prior {
+                return Err(format!("runtime file {path} changed during prior proof"));
+            }
+            Some(expected_prior)
+        }
+        None => {
+            verify_preserving_path_absent(&runtime.directory, path, "runtime destination")?;
+            None
+        }
+    };
+    call_transaction_hook(
+        TransactionHookPoint::AfterPreservingPriorProofBeforeMove,
+        &HookPaths::with_runtime_path(target, Some(stage), path),
+    )?;
+    verify_preserving_transaction(parent, lock, stage, recovery, runtime, output_name)?;
+    if let Some(expected_prior) = mutation.expected_prior.as_ref() {
+        let recovery = recovery
+            .ok_or_else(|| format!("preserving recovery is missing prior runtime file {path}"))?;
+        let recovery_parent =
+            ensure_capability_directory(&recovery.directory, parent_path, 0o700, "recovery")?;
+        verify_preserving_path_absent(&recovery.directory, path, "recovery destination")?;
+        rename_noreplace_between(&runtime.directory, relative, &recovery.directory, relative)
+            .map_err(|error| format!("move actual runtime file {path} to recovery: {error}"))?;
+        mutation.moved_prior = PreservingObjectState::IdentityUnverified;
+        sync_directory(&_directory)
+            .map_err(|error| format!("sync runtime after moving prior file {path}: {error}"))?;
+        sync_directory(&recovery_parent)
+            .map_err(|error| format!("sync recovery after moving prior file {path}: {error}"))?;
+        let actual = capture_preserving_file_object(
+            &recovery.directory,
+            path,
+            TreeKind::Source,
+            "actual moved prior",
+        )?;
+        mutation.moved_prior = PreservingObjectState::Proven(actual.clone());
+        if actual.identity != expected_prior.identity || actual.frozen != expected_prior.frozen {
+            return Err(format!(
+                "actual moved runtime file {path} differs from the expected prior object"
+            ));
+        }
+        call_transaction_hook(
+            TransactionHookPoint::AfterPreservingPriorMoveBeforeInstall,
+            &HookPaths::with_runtime_path(target, Some(stage), path),
+        )?;
+    }
+    call_transaction_hook(
+        TransactionHookPoint::BeforePreservingInstallRename,
+        &HookPaths::with_runtime_path(target, Some(stage), path),
+    )?;
+    verify_preserving_transaction(parent, lock, stage, recovery, runtime, output_name)?;
+    verify_preserving_file_object(
+        &stage.directory,
+        path,
+        TreeKind::Source,
+        &staged,
+        "managed preserving stage",
+    )?;
+    verify_preserving_path_absent(&runtime.directory, path, "runtime install destination")?;
+    call_transaction_hook(
+        TransactionHookPoint::AfterPreservingInstallAbsenceProof,
+        &HookPaths::with_runtime_path(target, Some(stage), path),
+    )?;
+    let stage_parent =
+        ensure_capability_directory(&stage.directory, parent_path, 0o755, "preserving stage")?;
+    rename_noreplace_between(&stage.directory, relative, &runtime.directory, relative)
+        .map_err(|error| format!("install managed stage file {path} into runtime: {error}"))?;
+    mutation.installed = PreservingObjectState::IdentityUnverified;
+    sync_directory(&stage_parent)
+        .map_err(|error| format!("sync stage after installing managed file {path}: {error}"))?;
+    sync_directory(&_directory)
+        .map_err(|error| format!("sync runtime after installing managed file {path}: {error}"))?;
+    let installed = capture_preserving_file_object(
+        &runtime.directory,
+        path,
+        TreeKind::Source,
+        "installed managed runtime",
+    )?;
+    if installed.identity != staged.identity || installed.frozen != staged.frozen {
+        return Err(format!(
+            "installed managed runtime file {path} is not the exact staged object"
+        ));
+    }
+    mutation.installed = PreservingObjectState::Proven(installed);
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -2240,38 +2544,130 @@ fn rollback_preserving_files(
     recovery: Option<&StageObject>,
     runtime: &RuntimeObject,
     output_name: &OsStr,
-    prior: &BTreeMap<String, FrozenFile>,
-    desired: &BTreeMap<String, FrozenFile>,
-    applied_paths: &[String],
+    mutations: &mut [PreservingPathMutation],
 ) -> Result<(), String> {
     call_transaction_hook(
         TransactionHookPoint::BeforePreservingRollback,
         &HookPaths::new(target, Some(stage)),
     )?;
     verify_preserving_transaction(parent, lock, stage, recovery, runtime, output_name)?;
-    for path in applied_paths {
-        let expected = desired
-            .get(path)
-            .ok_or_else(|| format!("applied path {path} is absent from merged stage"))?;
-        verify_runtime_file(runtime, path, Some(expected))?;
-    }
-    for path in applied_paths.iter().rev() {
-        if let Some(prior_file) = prior.get(path) {
-            let recovery = recovery
-                .ok_or_else(|| format!("recovery snapshot is missing prior runtime file {path}"))?;
-            recovery.verify_at(parent, &recovery.name)?;
-            let relative = Path::new(path);
-            recovery
-                .directory
-                .rename(relative, &runtime.directory, relative)
-                .map_err(|error| format!("restore prior runtime file {path}: {error}"))?;
-            verify_runtime_file(runtime, path, Some(prior_file))?;
-        } else {
-            runtime
-                .directory
-                .remove_file(path)
-                .map_err(|error| format!("remove newly added runtime file {path}: {error}"))?;
-            verify_runtime_file(runtime, path, None)?;
+    for mutation in mutations.iter_mut().rev() {
+        let path = mutation.path.clone();
+        let relative = Path::new(&path);
+        let parent_path = relative
+            .parent()
+            .ok_or_else(|| format!("managed rollback path has no parent: {path}"))?;
+        let runtime_parent =
+            open_capability_directory(&runtime.directory, parent_path, "rollback runtime")?;
+        let mut removed_candidate = false;
+        match mutation.installed.clone() {
+            PreservingObjectState::Absent => {}
+            PreservingObjectState::IdentityUnverified => {
+                return Err(format!(
+                    "installed managed runtime file {path} lacks exact identity proof"
+                ));
+            }
+            PreservingObjectState::Proven(installed) => {
+                verify_preserving_rollback_candidate(
+                    &runtime.directory,
+                    &path,
+                    TreeKind::Source,
+                    &installed,
+                    "installed rollback candidate",
+                )?;
+                let stage_parent = open_capability_directory(
+                    &stage.directory,
+                    parent_path,
+                    "rollback preserving stage",
+                )?;
+                verify_preserving_path_absent(
+                    &stage.directory,
+                    &path,
+                    "rollback stage destination",
+                )?;
+                rename_noreplace_between(&runtime.directory, relative, &stage.directory, relative)
+                    .map_err(|error| {
+                        format!("quarantine installed managed runtime file {path}: {error}")
+                    })?;
+                mutation.installed = PreservingObjectState::IdentityUnverified;
+                sync_directory(&runtime_parent).map_err(|error| {
+                    format!("sync runtime after quarantining managed file {path}: {error}")
+                })?;
+                sync_directory(&stage_parent).map_err(|error| {
+                    format!("sync stage after quarantining managed file {path}: {error}")
+                })?;
+                verify_preserving_rollback_candidate(
+                    &stage.directory,
+                    &path,
+                    TreeKind::Source,
+                    &installed,
+                    "quarantined rollback candidate",
+                )?;
+                mutation.installed = PreservingObjectState::Absent;
+                removed_candidate = true;
+            }
+        }
+
+        match mutation.moved_prior.clone() {
+            PreservingObjectState::Absent => {
+                if removed_candidate && mutation.expected_prior.is_none() {
+                    verify_preserving_path_absent(
+                        &runtime.directory,
+                        &path,
+                        "rolled-back addition destination",
+                    )?;
+                }
+            }
+            PreservingObjectState::IdentityUnverified => {
+                return Err(format!(
+                    "actual moved prior file {path} lacks exact identity proof"
+                ));
+            }
+            PreservingObjectState::Proven(actual_prior) => {
+                let recovery = recovery.ok_or_else(|| {
+                    format!("preserving recovery is missing actual prior runtime file {path}")
+                })?;
+                recovery.verify_at(parent, &recovery.name)?;
+                verify_preserving_file_object(
+                    &recovery.directory,
+                    &path,
+                    TreeKind::Source,
+                    &actual_prior,
+                    "actual prior recovery",
+                )?;
+                verify_preserving_path_absent(
+                    &runtime.directory,
+                    &path,
+                    "prior restore destination",
+                )?;
+                let recovery_parent = open_capability_directory(
+                    &recovery.directory,
+                    parent_path,
+                    "rollback recovery",
+                )?;
+                rename_noreplace_between(
+                    &recovery.directory,
+                    relative,
+                    &runtime.directory,
+                    relative,
+                )
+                .map_err(|error| format!("restore actual prior runtime file {path}: {error}"))?;
+                mutation.moved_prior = PreservingObjectState::IdentityUnverified;
+                sync_directory(&recovery_parent).map_err(|error| {
+                    format!("sync recovery after restoring prior file {path}: {error}")
+                })?;
+                sync_directory(&runtime_parent).map_err(|error| {
+                    format!("sync runtime after restoring prior file {path}: {error}")
+                })?;
+                verify_preserving_file_object(
+                    &runtime.directory,
+                    &path,
+                    TreeKind::Source,
+                    &actual_prior,
+                    "restored actual prior runtime",
+                )?;
+                mutation.moved_prior = PreservingObjectState::Absent;
+            }
         }
     }
     runtime.verify_at(parent, output_name)?;
@@ -2289,9 +2685,7 @@ fn finish_preserving_publication_failure(
     stage: &StageObject,
     recovery: Option<&StageObject>,
     runtime: &RuntimeObject,
-    prior: &BTreeMap<String, FrozenFile>,
-    desired: &BTreeMap<String, FrozenFile>,
-    applied_paths: &[String],
+    mutations: &mut [PreservingPathMutation],
 ) -> MaterializationError {
     if let Err(rollback) = rollback_preserving_files(
         target,
@@ -2301,26 +2695,27 @@ fn finish_preserving_publication_failure(
         recovery,
         runtime,
         &target.output_name,
-        prior,
-        desired,
-        applied_paths,
+        mutations,
     ) {
+        let recovery_paths =
+            preserving_recovery_paths(parent, lock, Some(stage), recovery, Vec::new());
         return MaterializationError::RollbackFailed {
             stage: stage_kind,
-            context: format!(
-                "{}: {context}; preserving rollback: {rollback}",
-                target.resolved.display()
-            ),
-            guidance:
-                "preserve and inspect the listed recovery paths; do not retry or overwrite them"
-                    .to_owned(),
-            recovery_paths: preserving_recovery_paths(
+            context: preserving_failure_context(
+                format!(
+                    "{}: {context}; preserving rollback: {rollback}",
+                    target.resolved.display()
+                ),
                 parent,
                 lock,
                 Some(stage),
                 recovery,
-                Vec::new(),
+                &recovery_paths,
             ),
+            guidance:
+                "preserve and inspect the listed recovery paths; do not retry or overwrite them"
+                    .to_owned(),
+            recovery_paths,
         };
     }
     preserving_precommit_failure(
@@ -2344,56 +2739,152 @@ fn preserving_precommit_failure(
     stage: Option<&StageObject>,
     recovery: Option<&StageObject>,
 ) -> MaterializationError {
-    match cleanup_preserving_transaction(parent, lock, stage, recovery) {
+    match cleanup_preserving_transaction(target, parent, lock, stage, recovery) {
         Ok(()) => MaterializationError::failed(stage_kind, &target.resolved, context),
-        Err(cleanup) => MaterializationError::RollbackFailed {
-            stage: stage_kind,
-            context: format!(
-                "{}: {context}; cleanup preserving transaction: {}",
-                target.resolved.display(),
-                cleanup.context
-            ),
-            guidance:
-                "preserve and inspect the listed recovery paths; do not retry or overwrite them"
-                    .to_owned(),
-            recovery_paths: preserving_recovery_paths(
-                parent,
-                lock,
-                stage,
-                recovery,
-                cleanup.recovery_paths,
-            ),
-        },
+        Err(cleanup) => {
+            let recovery_paths =
+                preserving_recovery_paths(parent, lock, stage, recovery, cleanup.recovery_paths);
+            MaterializationError::RollbackFailed {
+                stage: stage_kind,
+                context: preserving_failure_context(
+                    format!(
+                        "{}: {context}; cleanup preserving transaction: {}",
+                        target.resolved.display(),
+                        cleanup.context
+                    ),
+                    parent,
+                    lock,
+                    stage,
+                    recovery,
+                    &recovery_paths,
+                ),
+                guidance:
+                    "preserve and inspect the listed recovery paths; do not retry or overwrite them"
+                        .to_owned(),
+                recovery_paths,
+            }
+        }
     }
 }
 
 #[cfg(unix)]
 fn cleanup_preserving_transaction(
+    target: &OutputTarget,
     parent: &ParentContext,
     lock: &LockObject,
     stage: Option<&StageObject>,
     recovery: Option<&StageObject>,
 ) -> Result<(), CleanupFailure> {
     if let Some(stage) = stage {
+        call_transaction_hook(
+            TransactionHookPoint::BeforeStageCleanup,
+            &HookPaths::new(target, Some(stage)),
+        )
+        .map_err(CleanupFailure::without_recovery)?;
         remove_verified_directory(
             parent,
             &stage.name,
             stage.identity,
             &stage.directory,
-            (|| Ok(()), |_| Ok(()), |_| Ok(()), || Ok(())),
+            (
+                || {
+                    call_transaction_hook(
+                        TransactionHookPoint::AfterStageCleanupVerify,
+                        &HookPaths::new(target, Some(stage)),
+                    )
+                },
+                |_| Ok(()),
+                |tombstone| {
+                    call_transaction_hook(
+                        TransactionHookPoint::AfterStageCleanupTombstoneVerify,
+                        &HookPaths::with_cleanup_tombstone(target, Some(stage), tombstone),
+                    )
+                },
+                || Ok(()),
+            ),
         )?;
     }
     if let Some(recovery) = recovery {
+        call_transaction_hook(
+            TransactionHookPoint::BeforeBackupCleanup,
+            &HookPaths::new(target, stage),
+        )
+        .map_err(CleanupFailure::without_recovery)?;
         remove_verified_directory(
             parent,
             &recovery.name,
             recovery.identity,
             &recovery.directory,
-            (|| Ok(()), |_| Ok(()), |_| Ok(()), || Ok(())),
+            (
+                || {
+                    call_transaction_hook(
+                        TransactionHookPoint::AfterBackupCleanupVerify,
+                        &HookPaths::new(target, stage),
+                    )?;
+                    call_transaction_hook(
+                        TransactionHookPoint::BeforeBackupCleanupMutationSync,
+                        &HookPaths::new(target, stage),
+                    )
+                },
+                |_| Ok(()),
+                |tombstone| {
+                    call_transaction_hook(
+                        TransactionHookPoint::AfterBackupCleanupTombstoneVerify,
+                        &HookPaths::with_cleanup_tombstone(target, stage, tombstone),
+                    )
+                },
+                || {
+                    call_transaction_hook(
+                        TransactionHookPoint::AfterBackupCleanupDeletionSync,
+                        &HookPaths::new(target, stage),
+                    )
+                },
+            ),
         )?;
     }
-    remove_verified_lock(parent, lock, || Ok(()), |_| Ok(()), |_| Ok(()), || Ok(()))?;
-    parent.sync().map_err(CleanupFailure::without_recovery)
+    call_transaction_hook(
+        TransactionHookPoint::BeforeLockCleanup,
+        &HookPaths::new(target, stage),
+    )
+    .map_err(CleanupFailure::without_recovery)?;
+    remove_verified_lock(
+        parent,
+        lock,
+        || {
+            call_transaction_hook(
+                TransactionHookPoint::AfterLockCleanupVerify,
+                &HookPaths::new(target, stage),
+            )?;
+            call_transaction_hook(
+                TransactionHookPoint::BeforeLockCleanupMutationSync,
+                &HookPaths::new(target, stage),
+            )
+        },
+        |tombstone| {
+            call_transaction_hook(
+                TransactionHookPoint::BeforeLockCleanupTombstoneRename,
+                &HookPaths::with_cleanup_tombstone(target, stage, tombstone),
+            )
+        },
+        |tombstone| {
+            call_transaction_hook(
+                TransactionHookPoint::AfterLockCleanupTombstoneVerify,
+                &HookPaths::with_cleanup_tombstone(target, stage, tombstone),
+            )
+        },
+        || {
+            call_transaction_hook(
+                TransactionHookPoint::AfterLockCleanupDeletionSync,
+                &HookPaths::new(target, stage),
+            )
+        },
+    )?;
+    call_transaction_hook(
+        TransactionHookPoint::FinalCleanupSync,
+        &HookPaths::new(target, stage),
+    )
+    .and_then(|()| parent.sync())
+    .map_err(CleanupFailure::without_recovery)
 }
 
 #[cfg(unix)]
@@ -2404,6 +2895,9 @@ fn preserving_recovery_paths(
     recovery: Option<&StageObject>,
     mut paths: Vec<PathBuf>,
 ) -> Vec<PathBuf> {
+    if parent.verify().is_err() {
+        return Vec::new();
+    }
     paths.extend(locate_identity_paths(
         parent,
         lock.identity,
@@ -2425,6 +2919,57 @@ fn preserving_recovery_paths(
     }
     sort_paths(&mut paths);
     paths
+}
+
+#[cfg(unix)]
+fn preserving_failure_context(
+    context: String,
+    parent: &ParentContext,
+    lock: &LockObject,
+    stage: Option<&StageObject>,
+    recovery: Option<&StageObject>,
+    recovery_paths: &[PathBuf],
+) -> String {
+    let mut observed = Vec::new();
+    for (name, identity, kind) in
+        std::iter::once((lock.name.as_os_str(), lock.identity, IdentityKind::File))
+            .chain(stage.into_iter().map(|stage| {
+                (
+                    stage.name.as_os_str(),
+                    stage.identity,
+                    IdentityKind::Directory,
+                )
+            }))
+            .chain(recovery.into_iter().map(|recovery| {
+                (
+                    recovery.name.as_os_str(),
+                    recovery.identity,
+                    IdentityKind::Directory,
+                )
+            }))
+    {
+        let proven_at_expected_path = parent
+            .directory
+            .symlink_metadata(name)
+            .ok()
+            .is_some_and(|metadata| identity.verify(&metadata, kind).is_ok())
+            && parent.verify().is_ok();
+        let absolute = parent.absolute(name);
+        if !proven_at_expected_path && !recovery_paths.contains(&absolute) {
+            observed.push(absolute);
+        }
+    }
+    sort_paths(&mut observed);
+    if observed.is_empty() {
+        context
+    } else {
+        let paths = observed
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("{context}; observed unverified transaction path (non-removable): {paths}")
+    }
 }
 
 #[cfg(unix)]
@@ -4169,10 +4714,25 @@ fn cleanup_tombstone_name(name: &OsStr, attempt: u64) -> OsString {
 
 #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 fn rename_noreplace(parent: &ParentContext, old: &OsStr, new: &OsStr) -> io::Result<()> {
+    rename_noreplace_between(
+        &parent.directory,
+        Path::new(old),
+        &parent.directory,
+        Path::new(new),
+    )
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+fn rename_noreplace_between(
+    old_directory: &Dir,
+    old: &Path,
+    new_directory: &Dir,
+    new: &Path,
+) -> io::Result<()> {
     rustix::fs::renameat_with(
-        &parent.directory,
+        old_directory,
         old,
-        &parent.directory,
+        new_directory,
         new,
         rustix::fs::RenameFlags::NOREPLACE,
     )
@@ -4187,6 +4747,22 @@ fn rename_noreplace(_parent: &ParentContext, _old: &OsStr, _new: &OsStr) -> io::
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "atomic no-replace cleanup rename is unsupported on this platform",
+    ))
+}
+
+#[cfg(all(
+    unix,
+    not(any(target_vendor = "apple", target_os = "linux", target_os = "android"))
+))]
+fn rename_noreplace_between(
+    _old_directory: &Dir,
+    _old: &Path,
+    _new_directory: &Dir,
+    _new: &Path,
+) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "atomic no-replace cross-capability rename is unsupported on this platform",
     ))
 }
 
@@ -4856,6 +5432,569 @@ stores:
     }
 
     #[test]
+    fn preserving_addition_never_overwrites_an_after_proof_occupant() {
+        let fixture = Fixture::new();
+        let plan = fixture.dev_plan();
+        let output = fixture.runtime_output();
+        fixture.seed_runtime_from_plan(&plan);
+        let added = output.join("config/settings_schema.json");
+        fs::remove_file(&added).expect("remove managed destination for addition");
+        let unchanged = output.join("layout/theme.liquid");
+        let unchanged_before = fs::metadata(&unchanged).expect("inspect unchanged managed file");
+        let occupant_identity = Arc::new(Mutex::new(None::<u64>));
+        let occupant_identity_hook = occupant_identity.clone();
+        let added_hook = added.clone();
+
+        let error = materialize_preserving_with_hook(&plan, &output, move |point, paths| {
+            if point == TransactionHookPoint::AfterPreservingInstallAbsenceProof
+                && paths.runtime_path.as_deref() == Some(added_hook.as_path())
+            {
+                fs::write(&added_hook, b"concurrent-addition-occupant\n")
+                    .expect("create destination after final absence proof");
+                let metadata = fs::metadata(&added_hook).expect("inspect concurrent occupant");
+                *occupant_identity_hook
+                    .lock()
+                    .expect("record concurrent occupant identity") = Some(metadata.ino());
+            }
+            Ok(())
+        })
+        .expect_err("after-proof destination occupant must prevent publication");
+
+        assert!(matches!(error, MaterializationError::Failed { .. }));
+        assert_eq!(error.stage(), Some(MaterializationStage::Publish));
+        assert!(!error.committed());
+        assert_eq!(
+            fs::read(&added).expect("read preserved destination occupant"),
+            b"concurrent-addition-occupant\n"
+        );
+        assert_eq!(
+            fs::metadata(&added)
+                .expect("reinspect destination occupant")
+                .ino(),
+            occupant_identity
+                .lock()
+                .expect("read concurrent occupant identity")
+                .expect("hook recorded concurrent occupant identity")
+        );
+        let unchanged_after = fs::metadata(&unchanged).expect("reinspect unchanged managed file");
+        assert_eq!(unchanged_after.ino(), unchanged_before.ino());
+        assert_eq!(
+            fs::read(unchanged).expect("read unchanged managed file"),
+            b"new-theme\n"
+        );
+        assert!(transaction_paths(&fixture.root.join(".runtime/theme")).is_empty());
+    }
+
+    #[test]
+    fn preserving_replacement_restores_the_actual_after_proof_swap_occupant() {
+        let fixture = Fixture::new();
+        let plan = fixture.dev_plan();
+        let output = fixture.runtime_output();
+        fixture.seed_runtime_from_plan(&plan);
+        let managed = output.join("layout/theme.liquid");
+        fs::write(&managed, b"prior-theme\n").expect("seed changed managed runtime");
+        let detached_prior = fixture
+            .root
+            .join(".runtime/theme/detached-prior-theme.liquid");
+        let managed_hook = managed.clone();
+        let detached_hook = detached_prior.clone();
+        let replacement_identity = Arc::new(Mutex::new(None::<u64>));
+        let replacement_identity_hook = replacement_identity.clone();
+
+        let error = materialize_preserving_with_hook(&plan, &output, move |point, paths| {
+            if point == TransactionHookPoint::AfterPreservingPriorProofBeforeMove
+                && paths.runtime_path.as_deref() == Some(managed_hook.as_path())
+            {
+                fs::rename(&managed_hook, &detached_hook).expect("detach expected prior object");
+                fs::write(&managed_hook, b"after-proof-replacement\n")
+                    .expect("create after-proof replacement");
+                fs::set_permissions(&managed_hook, fs::Permissions::from_mode(0o644))
+                    .expect("set replacement physical mode");
+                *replacement_identity_hook
+                    .lock()
+                    .expect("record replacement identity") = Some(
+                    fs::metadata(&managed_hook)
+                        .expect("inspect replacement")
+                        .ino(),
+                );
+            }
+            Ok(())
+        })
+        .expect_err("actual moved replacement must not be overwritten");
+
+        assert!(matches!(error, MaterializationError::Failed { .. }));
+        assert_eq!(error.stage(), Some(MaterializationStage::Publish));
+        assert_eq!(
+            fs::read(&managed).expect("read restored replacement"),
+            b"after-proof-replacement\n"
+        );
+        assert_eq!(
+            fs::metadata(&managed).expect("reinspect replacement").ino(),
+            replacement_identity
+                .lock()
+                .expect("read replacement identity")
+                .expect("hook recorded replacement identity")
+        );
+        assert_eq!(
+            fs::read(&detached_prior).expect("read detached expected prior object"),
+            b"prior-theme\n"
+        );
+        assert!(transaction_paths(&fixture.root.join(".runtime/theme")).is_empty());
+    }
+
+    #[test]
+    fn preserving_replacement_restores_an_after_proof_same_inode_rewrite() {
+        let fixture = Fixture::new();
+        let plan = fixture.dev_plan();
+        let output = fixture.runtime_output();
+        fixture.seed_runtime_from_plan(&plan);
+        let managed = output.join("layout/theme.liquid");
+        fs::write(&managed, b"prior-theme\n").expect("seed changed managed runtime");
+        let prior_inode = fs::metadata(&managed).expect("inspect prior object").ino();
+        let managed_hook = managed.clone();
+
+        let error = materialize_preserving_with_hook(&plan, &output, move |point, paths| {
+            if point == TransactionHookPoint::AfterPreservingPriorProofBeforeMove
+                && paths.runtime_path.as_deref() == Some(managed_hook.as_path())
+            {
+                fs::write(&managed_hook, b"after-proof-same-inode-rewrite\n")
+                    .expect("rewrite expected prior object after proof");
+                assert_eq!(
+                    fs::metadata(&managed_hook)
+                        .expect("inspect rewritten prior object")
+                        .ino(),
+                    prior_inode
+                );
+            }
+            Ok(())
+        })
+        .expect_err("same-inode rewritten actual object must not be overwritten");
+
+        assert!(matches!(error, MaterializationError::Failed { .. }));
+        assert_eq!(error.stage(), Some(MaterializationStage::Publish));
+        assert_eq!(
+            fs::read(&managed).expect("read restored rewritten object"),
+            b"after-proof-same-inode-rewrite\n"
+        );
+        assert_eq!(
+            fs::metadata(&managed)
+                .expect("reinspect restored rewritten object")
+                .ino(),
+            prior_inode
+        );
+        assert!(transaction_paths(&fixture.root.join(".runtime/theme")).is_empty());
+    }
+
+    #[test]
+    fn preserving_replacement_deletion_after_proof_never_false_commits() {
+        let fixture = Fixture::new();
+        let plan = fixture.dev_plan();
+        let output = fixture.runtime_output();
+        fixture.seed_runtime_from_plan(&plan);
+        let managed = output.join("layout/theme.liquid");
+        fs::write(&managed, b"prior-theme\n").expect("seed changed managed runtime");
+        let managed_hook = managed.clone();
+
+        let error = materialize_preserving_with_hook(&plan, &output, move |point, paths| {
+            if point == TransactionHookPoint::AfterPreservingPriorProofBeforeMove
+                && paths.runtime_path.as_deref() == Some(managed_hook.as_path())
+            {
+                fs::remove_file(&managed_hook).expect("delete expected prior after proof");
+            }
+            Ok(())
+        })
+        .expect_err("after-proof deletion must not become committed publication");
+
+        assert!(matches!(error, MaterializationError::Failed { .. }));
+        assert_eq!(error.stage(), Some(MaterializationStage::Publish));
+        assert!(!error.committed());
+        assert!(!managed.exists());
+        assert!(transaction_paths(&fixture.root.join(".runtime/theme")).is_empty());
+    }
+
+    #[test]
+    fn preserving_replacement_retains_prior_when_install_destination_is_reoccupied() {
+        let fixture = Fixture::new();
+        let plan = fixture.dev_plan();
+        let output = fixture.runtime_output();
+        fixture.seed_runtime_from_plan(&plan);
+        let managed = output.join("layout/theme.liquid");
+        fs::write(&managed, b"prior-theme\n").expect("seed changed managed runtime");
+        let detached_baseline_prior = fixture
+            .root
+            .join(".runtime/theme/detached-baseline-prior-theme.liquid");
+        let managed_hook = managed.clone();
+        let detached_hook = detached_baseline_prior.clone();
+        let occupant_identity = Arc::new(Mutex::new(None::<u64>));
+        let occupant_identity_hook = occupant_identity.clone();
+        let cleanup_calls = Arc::new(Mutex::new(0_usize));
+        let cleanup_calls_hook = cleanup_calls.clone();
+
+        let error = materialize_preserving_with_hook(&plan, &output, move |point, paths| {
+            if point == TransactionHookPoint::AfterPreservingPriorMoveBeforeInstall
+                && paths.runtime_path.as_deref() == Some(managed_hook.as_path())
+            {
+                if managed_hook.exists() {
+                    fs::rename(&managed_hook, &detached_hook)
+                        .expect("detach baseline prior before simulating occupant");
+                }
+                fs::write(&managed_hook, b"between-move-and-install-occupant\n")
+                    .expect("create install destination occupant");
+                *occupant_identity_hook
+                    .lock()
+                    .expect("record install occupant identity") = Some(
+                    fs::metadata(&managed_hook)
+                        .expect("inspect install occupant")
+                        .ino(),
+                );
+            }
+            if matches!(
+                point,
+                TransactionHookPoint::BeforeStageCleanup
+                    | TransactionHookPoint::BeforeBackupCleanup
+                    | TransactionHookPoint::BeforeLockCleanup
+                    | TransactionHookPoint::FinalCleanupSync
+            ) {
+                *cleanup_calls_hook.lock().expect("record cleanup hook") += 1;
+            }
+            Ok(())
+        })
+        .expect_err("reoccupied install destination must prevent publication");
+
+        assert!(matches!(error, MaterializationError::RollbackFailed { .. }));
+        assert_eq!(error.stage(), Some(MaterializationStage::Publish));
+        assert!(!error.committed());
+        assert_eq!(*cleanup_calls.lock().expect("read cleanup calls"), 0);
+        assert_eq!(
+            fs::read(&managed).expect("read install occupant"),
+            b"between-move-and-install-occupant\n"
+        );
+        assert_eq!(
+            fs::metadata(&managed)
+                .expect("reinspect install occupant")
+                .ino(),
+            occupant_identity
+                .lock()
+                .expect("read install occupant identity")
+                .expect("hook recorded install occupant identity")
+        );
+        let recovery = error
+            .recovery_paths()
+            .iter()
+            .find(|path| {
+                path.file_name()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|name| name.contains(".backup-"))
+            })
+            .expect("identity-proven recovery directory is actionable");
+        assert_eq!(
+            fs::read(recovery.join("layout/theme.liquid")).expect("read actual prior in recovery"),
+            b"prior-theme\n"
+        );
+        assert!(error.recovery_paths().iter().all(|path| path.exists()));
+        let retry = materialize_preserving(&plan, &output)
+            .expect_err("retained verified lock must physically block retry");
+        assert_eq!(retry.stage(), Some(MaterializationStage::Lock));
+    }
+
+    #[test]
+    fn preserving_rollback_refuses_a_byte_identical_different_inode_replacement() {
+        let fixture = Fixture::new();
+        let plan = fixture.dev_plan();
+        let output = fixture.runtime_output();
+        fixture.seed_runtime_from_plan(&plan);
+        let managed = output.join("layout/theme.liquid");
+        fs::write(&managed, b"prior-theme\n").expect("seed changed managed runtime");
+        let detached_candidate = fixture
+            .root
+            .join(".runtime/theme/detached-installed-candidate.liquid");
+        let managed_hook = managed.clone();
+        let detached_hook = detached_candidate.clone();
+        let replacement_identity = Arc::new(Mutex::new(None::<u64>));
+        let replacement_identity_hook = replacement_identity.clone();
+        let cleanup_calls = Arc::new(Mutex::new(0_usize));
+        let cleanup_calls_hook = cleanup_calls.clone();
+
+        let error = materialize_preserving_with_hook(&plan, &output, move |point, paths| {
+            if point == TransactionHookPoint::AfterPreservingFileRenameBeforeVerify
+                && paths.runtime_path.as_deref() == Some(managed_hook.as_path())
+            {
+                fs::rename(&managed_hook, &detached_hook).expect("detach installed candidate");
+                fs::write(&managed_hook, b"new-theme\n")
+                    .expect("create byte-identical external replacement");
+                fs::set_permissions(&managed_hook, fs::Permissions::from_mode(0o644))
+                    .expect("set byte-identical replacement mode");
+                *replacement_identity_hook
+                    .lock()
+                    .expect("record byte-identical replacement identity") = Some(
+                    fs::metadata(&managed_hook)
+                        .expect("inspect byte-identical replacement")
+                        .ino(),
+                );
+            }
+            if matches!(
+                point,
+                TransactionHookPoint::BeforeStageCleanup
+                    | TransactionHookPoint::BeforeBackupCleanup
+                    | TransactionHookPoint::BeforeLockCleanup
+                    | TransactionHookPoint::FinalCleanupSync
+            ) {
+                *cleanup_calls_hook.lock().expect("record cleanup hook") += 1;
+            }
+            Ok(())
+        })
+        .expect_err("rollback authority must be exact installed object identity");
+
+        assert!(matches!(error, MaterializationError::RollbackFailed { .. }));
+        assert_eq!(error.stage(), Some(MaterializationStage::Publish));
+        assert_eq!(*cleanup_calls.lock().expect("read cleanup calls"), 0);
+        assert_eq!(
+            fs::read(&managed).expect("read external replacement"),
+            b"new-theme\n"
+        );
+        assert_eq!(
+            fs::metadata(&managed)
+                .expect("reinspect external replacement")
+                .ino(),
+            replacement_identity
+                .lock()
+                .expect("read byte-identical replacement identity")
+                .expect("hook recorded replacement identity")
+        );
+        assert_eq!(
+            fs::read(&detached_candidate).expect("read detached installed candidate"),
+            b"new-theme\n"
+        );
+        assert!(error.recovery_paths().iter().all(|path| path.exists()));
+        let retry = materialize_preserving(&plan, &output)
+            .expect_err("retained verified lock must physically block retry");
+        assert_eq!(retry.stage(), Some(MaterializationStage::Lock));
+    }
+
+    #[test]
+    fn preserving_rollback_reports_only_proven_transaction_identity_paths() {
+        let fixture = Fixture::new();
+        let plan = fixture.dev_plan();
+        let output = fixture.runtime_output();
+        fixture.seed_runtime_from_plan(&plan);
+        let managed = output.join("layout/theme.liquid");
+        fs::write(&managed, b"prior-theme\n").expect("seed changed managed runtime");
+        let detached_candidate = fixture
+            .root
+            .join(".runtime/theme/proof-only-detached-candidate.liquid");
+        let moved_lock = fixture
+            .root
+            .join(".runtime/theme/.alpha-store.proven-original-lock");
+        let managed_hook = managed.clone();
+        let detached_hook = detached_candidate.clone();
+        let moved_lock_hook = moved_lock.clone();
+        let expected_lock = fixture
+            .root
+            .join(".runtime/theme/.alpha-store.materialize.lock");
+        let expected_lock_hook = expected_lock.clone();
+
+        let error = materialize_preserving_with_hook(&plan, &output, move |point, paths| {
+            if point == TransactionHookPoint::AfterPreservingFileRenameBeforeVerify
+                && paths.runtime_path.as_deref() == Some(managed_hook.as_path())
+            {
+                fs::rename(&managed_hook, &detached_hook).expect("detach installed candidate");
+                fs::write(&managed_hook, b"new-theme\n")
+                    .expect("create byte-identical external replacement");
+                fs::set_permissions(&managed_hook, fs::Permissions::from_mode(0o644))
+                    .expect("set external replacement mode");
+            }
+            if point == TransactionHookPoint::BeforePreservingRollback {
+                assert_eq!(paths.lock, expected_lock_hook);
+                fs::rename(&paths.lock, &moved_lock_hook)
+                    .expect("move proven transaction lock identity");
+                fs::write(&paths.lock, b"unverified-lock-replacement\n")
+                    .expect("create unverified expected lock path replacement");
+                fs::set_permissions(&paths.lock, fs::Permissions::from_mode(0o600))
+                    .expect("set unverified replacement lock mode");
+            }
+            Ok(())
+        })
+        .expect_err("lost rollback and lock proof must retain proof-only inventory");
+
+        assert!(matches!(error, MaterializationError::RollbackFailed { .. }));
+        assert_eq!(error.stage(), Some(MaterializationStage::Publish));
+        assert!(!error.recovery_paths().contains(&expected_lock));
+        assert!(error.recovery_paths().contains(&moved_lock));
+        assert!(error.recovery_paths().iter().all(|path| path.exists()));
+        assert!(
+            error
+                .to_string()
+                .contains(&expected_lock.display().to_string())
+        );
+        assert!(error.to_string().contains("non-removable"));
+        assert_eq!(
+            fs::read(&expected_lock).expect("read unverified replacement lock"),
+            b"unverified-lock-replacement\n"
+        );
+        let retry = materialize_preserving(&plan, &output)
+            .expect_err("unverified expected lock path must physically block retry");
+        assert_eq!(retry.stage(), Some(MaterializationStage::Lock));
+    }
+
+    #[test]
+    fn preserving_new_namespace_hooks_reject_ancestor_root_and_top_level_swaps() {
+        for case in ["ancestor", "runtime", "top-level"] {
+            let fixture = Fixture::new();
+            let plan = fixture.dev_plan();
+            let output = fixture.runtime_output();
+            fixture.seed_runtime_from_plan(&plan);
+            let managed = output.join("layout/theme.liquid");
+            fs::write(&managed, b"prior-theme\n").expect("seed changed managed runtime");
+            let output_hook = output.clone();
+            let parent = output
+                .parent()
+                .expect("runtime output has parent")
+                .to_path_buf();
+            let moved = match case {
+                "ancestor" => fixture.root.join(".runtime/moved-theme-parent"),
+                "runtime" => fixture.root.join(".runtime/theme/moved-runtime-root"),
+                "top-level" => fixture.root.join(".runtime/theme/moved-layout"),
+                _ => unreachable!(),
+            };
+            let moved_hook = moved.clone();
+            let parent_hook = parent.clone();
+
+            let error = materialize_preserving_with_hook(&plan, &output, move |point, _| {
+                let should_swap = match case {
+                    "ancestor" => {
+                        point == TransactionHookPoint::AfterPreservingPriorProofBeforeMove
+                    }
+                    "runtime" => {
+                        point == TransactionHookPoint::AfterPreservingPriorMoveBeforeInstall
+                    }
+                    "top-level" => point == TransactionHookPoint::BeforePreservingInstallRename,
+                    _ => unreachable!(),
+                };
+                if should_swap {
+                    match case {
+                        "ancestor" => {
+                            fs::rename(&parent_hook, &moved_hook).expect("move output ancestor");
+                            fs::create_dir(&parent_hook).expect("replace output ancestor");
+                        }
+                        "runtime" => {
+                            fs::rename(&output_hook, &moved_hook).expect("move runtime root");
+                            fs::create_dir(&output_hook).expect("replace runtime root");
+                        }
+                        "top-level" => {
+                            fs::rename(output_hook.join("layout"), &moved_hook)
+                                .expect("move existing top-level runtime directory");
+                            fs::create_dir(output_hook.join("layout"))
+                                .expect("replace existing top-level runtime directory");
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                Ok(())
+            })
+            .expect_err("new namespace hook identity swap must fail closed");
+
+            assert!(matches!(error, MaterializationError::RollbackFailed { .. }));
+            assert_eq!(error.stage(), Some(MaterializationStage::Publish));
+            assert!(!error.committed());
+            assert!(moved.exists());
+            match case {
+                "ancestor" => {
+                    assert!(error.recovery_paths().is_empty());
+                    assert_eq!(
+                        fs::read_dir(&parent)
+                            .expect("read untouched replacement ancestor")
+                            .count(),
+                        0
+                    );
+                }
+                "runtime" => {
+                    assert!(error.recovery_paths().iter().all(|path| path.exists()));
+                    assert_eq!(
+                        fs::read_dir(&output)
+                            .expect("read untouched replacement runtime")
+                            .count(),
+                        0
+                    );
+                }
+                "top-level" => {
+                    assert!(error.recovery_paths().iter().all(|path| path.exists()));
+                    assert_eq!(
+                        fs::read_dir(output.join("layout"))
+                            .expect("read untouched replacement top-level directory")
+                            .count(),
+                        0
+                    );
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn preserving_preidentity_lock_residue_is_observed_but_not_actionable() {
+        let fixture = Fixture::new();
+        let plan = fixture.dev_plan();
+        let output = fixture.runtime_output();
+        fixture.seed_runtime_from_plan(&plan);
+
+        let error = materialize_preserving_with_hook(
+            &plan,
+            &output,
+            injected(TransactionHookPoint::BeforeLockCreatedMetadata),
+        )
+        .expect_err("preidentity preserving lock setup must fail closed");
+
+        let lock = fixture
+            .root
+            .join(".runtime/theme/.alpha-store.materialize.lock");
+        assert!(matches!(error, MaterializationError::RollbackFailed { .. }));
+        assert_eq!(error.stage(), Some(MaterializationStage::Lock));
+        assert!(error.recovery_paths().is_empty());
+        assert!(lock.exists());
+        assert!(error.to_string().contains(&lock.display().to_string()));
+        assert!(error.to_string().contains("non-removable"));
+        let retry = materialize_preserving(&plan, &output)
+            .expect_err("unverified lock residue must physically block retry");
+        assert_eq!(retry.stage(), Some(MaterializationStage::Lock));
+    }
+
+    #[test]
+    fn preserving_committed_cleanup_failure_keeps_the_successful_outcome() {
+        let fixture = Fixture::new();
+        let plan = fixture.dev_plan();
+        let output = fixture.runtime_output();
+        fixture.seed_runtime_from_plan(&plan);
+        fs::write(output.join("layout/theme.liquid"), b"prior-theme\n")
+            .expect("seed changed managed runtime");
+
+        let error = materialize_preserving_with_hook(
+            &plan,
+            &output,
+            injected(TransactionHookPoint::AfterStageCleanupVerify),
+        )
+        .expect_err("committed preserving cleanup hook must return a typed warning");
+
+        assert!(matches!(
+            error,
+            MaterializationError::PublishedCleanup { .. }
+        ));
+        assert!(error.committed());
+        assert_eq!(error.stage(), None);
+        let outcome = error
+            .committed_outcome()
+            .expect("published cleanup retains successful outcome");
+        assert!(outcome.committed());
+        assert_eq!(outcome.root_sha256(), plan.root_sha256());
+        assert_eq!(outcome.owners(), plan.owners());
+        assert_eq!(
+            fs::read(output.join("layout/theme.liquid")).expect("read committed runtime"),
+            b"new-theme\n"
+        );
+        assert_eq!(error.recovery_paths().len(), 3);
+        assert!(error.recovery_paths().iter().all(|path| path.exists()));
+    }
+
+    #[test]
     fn preserving_ordinary_failures_reverse_one_and_multiple_applied_paths() {
         for fail_after in [1_usize, 2] {
             let fixture = Fixture::new();
@@ -4896,6 +6035,67 @@ stores:
             );
             assert!(transaction_paths(&fixture.root.join(".runtime/theme")).is_empty());
         }
+    }
+
+    #[test]
+    fn preserving_proven_rollback_restores_exact_prior_identity_and_physical_mode() {
+        let fixture = Fixture::new();
+        let plan = fixture.dev_plan();
+        let output = fixture.runtime_output();
+        fixture.seed_runtime_from_plan(&plan);
+        let managed = output.join("layout/theme.liquid");
+        fs::write(&managed, b"prior-theme\n").expect("seed changed managed runtime");
+        fs::set_permissions(&managed, fs::Permissions::from_mode(0o1644))
+            .expect("seed prior special physical mode");
+        let prior = fs::metadata(&managed).expect("inspect exact prior object");
+        let managed_hook = managed.clone();
+
+        let error = materialize_preserving_with_hook(&plan, &output, move |point, paths| {
+            if point == TransactionHookPoint::AfterPreservingFilePublish
+                && paths.runtime_path.as_deref() == Some(managed_hook.as_path())
+            {
+                return Err("force exact actual-object rollback".to_owned());
+            }
+            Ok(())
+        })
+        .expect_err("post-publication failure must restore the exact prior object");
+
+        assert!(matches!(error, MaterializationError::Failed { .. }));
+        assert_eq!(error.stage(), Some(MaterializationStage::Publish));
+        assert_eq!(
+            fs::read(&managed).expect("read exact restored prior bytes"),
+            b"prior-theme\n"
+        );
+        let restored = fs::metadata(&managed).expect("inspect exact restored prior object");
+        assert_eq!(restored.ino(), prior.ino());
+        assert_eq!(restored.permissions().mode() & 0o7777, 0o1644);
+        assert!(transaction_paths(&fixture.root.join(".runtime/theme")).is_empty());
+    }
+
+    #[test]
+    fn preserving_proven_rollback_returns_an_added_destination_to_absent() {
+        let fixture = Fixture::new();
+        let plan = fixture.dev_plan();
+        let output = fixture.runtime_output();
+        fixture.seed_runtime_from_plan(&plan);
+        let managed = output.join("config/settings_schema.json");
+        fs::remove_file(&managed).expect("remove managed destination for addition");
+        let managed_hook = managed.clone();
+
+        let error = materialize_preserving_with_hook(&plan, &output, move |point, paths| {
+            if point == TransactionHookPoint::AfterPreservingFilePublish
+                && paths.runtime_path.as_deref() == Some(managed_hook.as_path())
+            {
+                return Err("force addition rollback".to_owned());
+            }
+            Ok(())
+        })
+        .expect_err("post-publication addition failure must roll back to absent");
+
+        assert!(matches!(error, MaterializationError::Failed { .. }));
+        assert_eq!(error.stage(), Some(MaterializationStage::Publish));
+        assert!(!managed.exists());
+        assert!(transaction_paths(&fixture.root.join(".runtime/theme")).is_empty());
     }
 
     #[test]
