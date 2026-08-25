@@ -21,7 +21,9 @@ use std::fmt;
 #[cfg(unix)]
 use std::io::Read;
 use std::marker::PhantomData;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct FrozenReviewEvidenceSet {
@@ -436,7 +438,7 @@ fn is_exact_utc_timestamp(value: &str) -> bool {
     let Some(second) = decimal(&bytes[17..19]) else {
         return false;
     };
-    if year == 0 || !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
+    if !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
         return false;
     }
     let leap_year = year % 400 == 0 || (year % 4 == 0 && year % 100 != 0);
@@ -751,7 +753,21 @@ fn freeze_one_review(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(unix)))]
+mod non_unix_tests {
+    use super::*;
+
+    #[test]
+    fn fails_closed_before_any_review_evidence_read() {
+        let error =
+            freeze_patch_review_evidence(Path::new("definitely-missing-review-evidence-root"), &[])
+                .expect_err("non-Unix must fail before reading the project root");
+
+        assert_eq!(error.category(), "review_evidence_identity_unsupported");
+    }
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::composition::patch_registry::{
@@ -1137,6 +1153,8 @@ mod tests {
     #[test]
     fn validates_exact_utc_gregorian_timestamp_boundaries() {
         for valid in [
+            "0000-01-01T00:00:00Z",
+            "0000-02-29T00:00:00Z",
             "2000-02-29T00:00:00Z",
             "2023-02-28T23:59:59Z",
             "2024-04-30T12:30:45Z",
@@ -1164,7 +1182,6 @@ mod tests {
             "2024-01-01T00:00:00.1Z",
             "2024-01-01T00:00:00+00:00",
             "2024-1-01T00:00:00Z",
-            "0000-01-01T00:00:00Z",
             "202x-01-01T00:00:00Z",
             "202/-01-01T00:00:00Z",
         ] {
