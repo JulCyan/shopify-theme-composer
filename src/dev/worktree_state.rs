@@ -3,6 +3,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Read as _, Write as _};
+use std::os::fd::IntoRawFd as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 
@@ -274,6 +275,106 @@ struct WorktreeStateWritePaths {
     temporary: Option<PathBuf>,
 }
 
+trait StateFileOperations {
+    fn create_parent_directory(
+        &mut self,
+        directory: &Dir,
+        name: &OsStr,
+        mode: u32,
+    ) -> io::Result<()>;
+
+    fn fill_temporary_name(&mut self, random: &mut [u8; 16]) -> io::Result<()>;
+
+    fn sync_all(&mut self, file: &cap_std::fs::File) -> io::Result<()>;
+
+    fn close(&mut self, file: cap_std::fs::File) -> Result<(), String>;
+}
+
+trait StatePrimitives {
+    fn create_parent_directory(
+        &mut self,
+        directory: &Dir,
+        name: &OsStr,
+        mode: u32,
+    ) -> io::Result<()>;
+
+    fn sync_all(&mut self, file: &cap_std::fs::File) -> io::Result<()>;
+
+    fn close(&mut self, file: cap_std::fs::File) -> Result<(), String>;
+}
+
+struct OsStatePrimitives;
+
+impl StatePrimitives for OsStatePrimitives {
+    fn create_parent_directory(
+        &mut self,
+        directory: &Dir,
+        name: &OsStr,
+        mode: u32,
+    ) -> io::Result<()> {
+        let mut builder = DirBuilder::new();
+        builder.mode(mode);
+        directory.create_dir_with(name, &builder)
+    }
+
+    fn sync_all(&mut self, file: &cap_std::fs::File) -> io::Result<()> {
+        file.sync_all()
+    }
+
+    fn close(&mut self, file: cap_std::fs::File) -> Result<(), String> {
+        let raw_fd = file.into_std().into_raw_fd();
+        // SAFETY: `into_raw_fd` transfers the sole owned descriptor here, and
+        // `try_close` invalidates it on both success and failure.
+        unsafe { rustix::io::try_close(raw_fd) }.map_err(|error| error.to_string())
+    }
+}
+
+struct ProductionStateFileOperations<P = OsStatePrimitives> {
+    primitives: P,
+}
+
+impl ProductionStateFileOperations {
+    fn new() -> Self {
+        Self {
+            primitives: OsStatePrimitives,
+        }
+    }
+}
+
+impl<P> ProductionStateFileOperations<P> {
+    #[cfg(test)]
+    fn with_primitives(primitives: P) -> Self {
+        Self { primitives }
+    }
+}
+
+impl<P> StateFileOperations for ProductionStateFileOperations<P>
+where
+    P: StatePrimitives,
+{
+    fn create_parent_directory(
+        &mut self,
+        directory: &Dir,
+        name: &OsStr,
+        mode: u32,
+    ) -> io::Result<()> {
+        self.primitives
+            .create_parent_directory(directory, name, mode)
+    }
+
+    fn fill_temporary_name(&mut self, random: &mut [u8; 16]) -> io::Result<()> {
+        getrandom::fill(random).map_err(io::Error::other)
+    }
+
+    fn sync_all(&mut self, file: &cap_std::fs::File) -> io::Result<()> {
+        self.primitives.sync_all(file)
+    }
+
+    fn close(&mut self, file: cap_std::fs::File) -> Result<(), String> {
+        self.primitives.close(file)
+    }
+}
+
 impl WorktreeStateWritePaths {
     #[cfg(test)]
     fn state(&self) -> &Path {
@@ -298,7 +399,8 @@ where
     let root_path = root.as_ref().to_path_buf();
     let root_context = open_root(&root_path)?;
     let mut no_hook = |_: &WorktreeStateWriteEvent, _: &WorktreeStateWritePaths| Ok(());
-    let existing_parent = open_state_parent(root_context, false, &mut no_hook)?;
+    let mut operations = ProductionStateFileOperations::new();
+    let existing_parent = open_state_parent(root_context, false, &mut operations, &mut no_hook)?;
     if let Some(parent) = existing_parent.as_ref()
         && let TargetObservation::Regular(identity) = inspect_target(parent)?
     {
@@ -323,7 +425,7 @@ where
         Some(parent) => parent,
         None => {
             let root_context = open_root(&root_path)?;
-            open_state_parent(root_context, true, &mut no_hook)?
+            open_state_parent(root_context, true, &mut operations, &mut no_hook)?
                 .ok_or_else(|| path_unsafe("worktree state parent was not created"))?
         }
     };
@@ -340,17 +442,31 @@ where
 fn write_worktree_state_with_hook<F>(
     root: impl AsRef<Path>,
     state: &WorktreeState,
-    mut hook: F,
+    hook: F,
 ) -> Result<(), DevError>
 where
     F: FnMut(&WorktreeStateWriteEvent, &WorktreeStateWritePaths) -> Result<(), String>,
 {
+    let mut operations = ProductionStateFileOperations::new();
+    write_worktree_state_with_hook_and_operations(root, state, &mut operations, hook)
+}
+
+fn write_worktree_state_with_hook_and_operations<F, O>(
+    root: impl AsRef<Path>,
+    state: &WorktreeState,
+    operations: &mut O,
+    mut hook: F,
+) -> Result<(), DevError>
+where
+    F: FnMut(&WorktreeStateWriteEvent, &WorktreeStateWritePaths) -> Result<(), String>,
+    O: StateFileOperations,
+{
     let bytes = render_worktree_state(state)?;
     let root = open_root(root.as_ref())?;
-    let parent = open_state_parent(root, true, &mut hook)?
+    let parent = open_state_parent(root, true, operations, &mut hook)?
         .ok_or_else(|| path_unsafe("worktree state parent was not created"))?;
     let prior = inspect_target(&parent)?;
-    atomic_write_state(&parent, state, &bytes, prior, &mut hook)
+    atomic_write_state_with_operations(&parent, state, &bytes, prior, operations, &mut hook)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -496,13 +612,15 @@ fn open_root(path: &Path) -> Result<RootContext, DevError> {
     Ok(root)
 }
 
-fn open_state_parent<F>(
+fn open_state_parent<F, O>(
     root: RootContext,
     create: bool,
+    operations: &mut O,
     hook: &mut F,
 ) -> Result<Option<StateParent>, DevError>
 where
     F: FnMut(&WorktreeStateWriteEvent, &WorktreeStateWritePaths) -> Result<(), String>,
+    O: StateFileOperations,
 {
     let mut directory = root
         .directory
@@ -528,9 +646,7 @@ where
                     &paths,
                 )
                 .map_err(|context| write_failed(format!("parent creation hook: {context}")))?;
-                let mut builder = DirBuilder::new();
-                builder.mode(0o755);
-                match directory.create_dir_with(name, &builder) {
+                match operations.create_parent_directory(&directory, name, 0o755) {
                     Ok(()) => {}
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                     Err(error) => {
@@ -656,12 +772,28 @@ fn atomic_write_state<F>(
 where
     F: FnMut(&WorktreeStateWriteEvent, &WorktreeStateWritePaths) -> Result<(), String>,
 {
+    let mut operations = ProductionStateFileOperations::new();
+    atomic_write_state_with_operations(parent, _state, bytes, prior, &mut operations, hook)
+}
+
+fn atomic_write_state_with_operations<F, O>(
+    parent: &StateParent,
+    _state: &WorktreeState,
+    bytes: &[u8],
+    prior: TargetObservation,
+    operations: &mut O,
+    hook: &mut F,
+) -> Result<(), DevError>
+where
+    F: FnMut(&WorktreeStateWriteEvent, &WorktreeStateWritePaths) -> Result<(), String>,
+    O: StateFileOperations,
+{
     parent
         .verify()
         .map_err(|reason| write_failed(format!("verify state parent: {reason}")))?;
     verify_target_observation(parent, prior)
         .map_err(|reason| write_failed(format!("verify initial state target: {reason}")))?;
-    let (temporary_name, mut file, temporary_identity) = allocate_temporary(parent)?;
+    let (temporary_name, mut file, temporary_identity) = allocate_temporary(parent, operations)?;
     let paths = WorktreeStateWritePaths {
         state: parent.state_path(),
         temporary: Some(parent.temporary_path(&temporary_name)),
@@ -686,11 +818,14 @@ where
         }
         hook(&WorktreeStateWriteEvent::ModeSet { mode: 0o644 }, &paths)?;
         verify_temporary(parent, &temporary_name, temporary_identity)?;
-        file.sync_all()
+        operations
+            .sync_all(&file)
             .map_err(|error| format!("sync temporary state: {error}"))?;
         hook(&WorktreeStateWriteEvent::FileSynced, &paths)?;
         verify_temporary(parent, &temporary_name, temporary_identity)?;
-        drop(file);
+        operations
+            .close(file)
+            .map_err(|error| format!("close temporary state: {error}"))?;
         hook(&WorktreeStateWriteEvent::FileClosed, &paths)?;
         verify_temporary(parent, &temporary_name, temporary_identity)?;
         hook(
@@ -727,15 +862,20 @@ where
     Ok(())
 }
 
-fn allocate_temporary(
+fn allocate_temporary<O>(
     parent: &StateParent,
-) -> Result<(OsString, cap_std::fs::File, FileIdentity), DevError> {
+    operations: &mut O,
+) -> Result<(OsString, cap_std::fs::File, FileIdentity), DevError>
+where
+    O: StateFileOperations,
+{
     for _ in 0..32 {
         parent
             .verify()
             .map_err(|reason| write_failed(format!("verify state parent: {reason}")))?;
         let mut random = [0_u8; 16];
-        getrandom::fill(&mut random)
+        operations
+            .fill_temporary_name(&mut random)
             .map_err(|error| write_failed(format!("generate temporary state name: {error}")))?;
         let mut suffix = String::with_capacity(32);
         for byte in random {
@@ -912,10 +1052,14 @@ fn write_failed(context: impl Into<String>) -> DevError {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
     use std::fs;
     use std::io;
     use std::os::unix::ffi::OsStringExt as _;
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+    use std::process::Command;
+    use std::rc::Rc;
     use tempfile::TempDir;
 
     use super::*;
@@ -924,6 +1068,136 @@ mod tests {
         0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd,
         0xef,
     ];
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum PrimitiveFailure {
+        Sync,
+        Close,
+    }
+
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    enum TransactionTrace {
+        Hook(WorktreeStateWriteEvent),
+        ParentDirectoryCreate { name: OsString, mode: u32 },
+        SyncAll,
+        Close,
+    }
+
+    struct RecordingFileOperations {
+        trace: Rc<RefCell<Vec<TransactionTrace>>>,
+        failure: Option<PrimitiveFailure>,
+        temporary_names: VecDeque<[u8; 16]>,
+    }
+
+    struct RecordingStatePrimitives {
+        trace: Rc<RefCell<Vec<TransactionTrace>>>,
+        failure: Option<PrimitiveFailure>,
+    }
+
+    impl StatePrimitives for RecordingStatePrimitives {
+        fn create_parent_directory(
+            &mut self,
+            directory: &Dir,
+            name: &OsStr,
+            mode: u32,
+        ) -> io::Result<()> {
+            self.trace
+                .borrow_mut()
+                .push(TransactionTrace::ParentDirectoryCreate {
+                    name: name.to_owned(),
+                    mode,
+                });
+            let mut builder = DirBuilder::new();
+            builder.mode(mode);
+            directory.create_dir_with(name, &builder)
+        }
+
+        fn sync_all(&mut self, file: &cap_std::fs::File) -> io::Result<()> {
+            self.trace.borrow_mut().push(TransactionTrace::SyncAll);
+            if self.failure == Some(PrimitiveFailure::Sync) {
+                return Err(io::Error::other("synthetic primitive sync failure"));
+            }
+            file.sync_all()
+        }
+
+        fn close(&mut self, file: cap_std::fs::File) -> Result<(), String> {
+            self.trace.borrow_mut().push(TransactionTrace::Close);
+            drop(file);
+            if self.failure == Some(PrimitiveFailure::Close) {
+                return Err("synthetic primitive close failure".to_owned());
+            }
+            Ok(())
+        }
+    }
+
+    impl StateFileOperations for RecordingFileOperations {
+        fn create_parent_directory(
+            &mut self,
+            directory: &Dir,
+            name: &OsStr,
+            mode: u32,
+        ) -> io::Result<()> {
+            self.trace
+                .borrow_mut()
+                .push(TransactionTrace::ParentDirectoryCreate {
+                    name: name.to_owned(),
+                    mode,
+                });
+            let mut builder = DirBuilder::new();
+            builder.mode(mode);
+            directory.create_dir_with(name, &builder)
+        }
+
+        fn fill_temporary_name(&mut self, random: &mut [u8; 16]) -> io::Result<()> {
+            let next = self
+                .temporary_names
+                .pop_front()
+                .ok_or_else(|| io::Error::other("synthetic temporary names exhausted"))?;
+            *random = next;
+            Ok(())
+        }
+
+        fn sync_all(&mut self, file: &cap_std::fs::File) -> io::Result<()> {
+            self.trace.borrow_mut().push(TransactionTrace::SyncAll);
+            if self.failure == Some(PrimitiveFailure::Sync) {
+                return Err(io::Error::other("synthetic sync failure"));
+            }
+            file.sync_all()
+        }
+
+        fn close(&mut self, file: cap_std::fs::File) -> Result<(), String> {
+            self.trace.borrow_mut().push(TransactionTrace::Close);
+            drop(file);
+            if self.failure == Some(PrimitiveFailure::Close) {
+                return Err("synthetic close failure".to_owned());
+            }
+            Ok(())
+        }
+    }
+
+    impl RecordingFileOperations {
+        fn new(
+            trace: Rc<RefCell<Vec<TransactionTrace>>>,
+            failure: Option<PrimitiveFailure>,
+        ) -> Self {
+            Self {
+                trace,
+                failure,
+                temporary_names: VecDeque::from([[0x33; 16]]),
+            }
+        }
+
+        fn with_temporary_names(
+            trace: Rc<RefCell<Vec<TransactionTrace>>>,
+            names: impl IntoIterator<Item = [u8; 16]>,
+        ) -> Self {
+            Self {
+                trace,
+                failure: None,
+                temporary_names: names.into_iter().collect(),
+            }
+        }
+    }
 
     fn state_path(root: &Path) -> PathBuf {
         root.join(WORKTREE_STATE_RELATIVE_PATH)
@@ -1114,6 +1388,328 @@ mod tests {
     }
 
     #[test]
+    fn sync_and_close_primitives_run_before_their_hooks_and_target_proof() {
+        let temp = TempDir::new().expect("temp root");
+        let state = synthetic_state();
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        let mut operations = RecordingFileOperations::new(Rc::clone(&trace), None);
+        let hook_trace = Rc::clone(&trace);
+
+        write_worktree_state_with_hook_and_operations(
+            temp.path(),
+            &state,
+            &mut operations,
+            |event, _| {
+                hook_trace
+                    .borrow_mut()
+                    .push(TransactionTrace::Hook(event.clone()));
+                Ok(())
+            },
+        )
+        .expect("atomic write");
+
+        let relevant = trace
+            .borrow()
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry,
+                    TransactionTrace::SyncAll
+                        | TransactionTrace::Close
+                        | TransactionTrace::Hook(WorktreeStateWriteEvent::ModeSet { .. })
+                        | TransactionTrace::Hook(WorktreeStateWriteEvent::FileSynced)
+                        | TransactionTrace::Hook(WorktreeStateWriteEvent::FileClosed)
+                        | TransactionTrace::Hook(
+                            WorktreeStateWriteEvent::BeforeTargetIdentityVerification
+                        )
+                )
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            relevant,
+            vec![
+                TransactionTrace::Hook(WorktreeStateWriteEvent::ModeSet { mode: 0o644 }),
+                TransactionTrace::SyncAll,
+                TransactionTrace::Hook(WorktreeStateWriteEvent::FileSynced),
+                TransactionTrace::Close,
+                TransactionTrace::Hook(WorktreeStateWriteEvent::FileClosed),
+                TransactionTrace::Hook(WorktreeStateWriteEvent::BeforeTargetIdentityVerification),
+            ]
+        );
+    }
+
+    #[test]
+    fn production_adapter_delegates_mode_sync_and_close_and_propagates_failures() {
+        let temp = TempDir::new().expect("temp root");
+        let directory =
+            Dir::open_ambient_dir(temp.path(), ambient_authority()).expect("open temp capability");
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        let mut operations =
+            ProductionStateFileOperations::with_primitives(RecordingStatePrimitives {
+                trace: Rc::clone(&trace),
+                failure: None,
+            });
+        operations
+            .create_parent_directory(&directory, OsStr::new("child"), 0o755)
+            .expect("create parent");
+        let file = cap_std::fs::File::from_std(tempfile::tempfile().expect("temporary file"));
+        operations.sync_all(&file).expect("sync file");
+        operations.close(file).expect("close file");
+        assert_eq!(
+            *trace.borrow(),
+            vec![
+                TransactionTrace::ParentDirectoryCreate {
+                    name: "child".into(),
+                    mode: 0o755,
+                },
+                TransactionTrace::SyncAll,
+                TransactionTrace::Close,
+            ]
+        );
+
+        let mut sync_failure =
+            ProductionStateFileOperations::with_primitives(RecordingStatePrimitives {
+                trace: Rc::new(RefCell::new(Vec::new())),
+                failure: Some(PrimitiveFailure::Sync),
+            });
+        let file = cap_std::fs::File::from_std(tempfile::tempfile().expect("temporary file"));
+        let error = sync_failure.sync_all(&file).expect_err("sync failure");
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+
+        let mut close_failure =
+            ProductionStateFileOperations::with_primitives(RecordingStatePrimitives {
+                trace: Rc::new(RefCell::new(Vec::new())),
+                failure: Some(PrimitiveFailure::Close),
+            });
+        let file = cap_std::fs::File::from_std(tempfile::tempfile().expect("temporary file"));
+        assert_eq!(
+            close_failure.close(file).expect_err("close failure"),
+            "synthetic primitive close failure"
+        );
+    }
+
+    const PARENT_MODE_CHILD_ROOT: &str =
+        "SHOPIFY_THEME_COMPOSER_TEST_WORKTREE_STATE_PARENT_MODE_ROOT";
+
+    #[test]
+    fn production_parent_mode_child() {
+        let Some(root) = std::env::var_os(PARENT_MODE_CHILD_ROOT) else {
+            return;
+        };
+        rustix::process::umask(rustix::fs::Mode::empty());
+        write_worktree_state(PathBuf::from(&root), &synthetic_state()).expect("write state");
+        for relative in [".runtime", STATE_PARENT_RELATIVE] {
+            assert_eq!(
+                fs::symlink_metadata(PathBuf::from(&root).join(relative))
+                    .expect("created parent metadata")
+                    .mode()
+                    & 0o7777,
+                0o755,
+                "production parent primitive for {relative} must request 0755"
+            );
+        }
+    }
+
+    #[test]
+    fn production_parent_builder_requests_0755_in_an_isolated_zero_umask_child() {
+        let temp = TempDir::new().expect("temp root");
+        let output = Command::new(std::env::current_exe().expect("current test executable"))
+            .arg("--exact")
+            .arg("dev::worktree_state::tests::production_parent_mode_child")
+            .arg("--nocapture")
+            .env(PARENT_MODE_CHILD_ROOT, temp.path())
+            .output()
+            .expect("run isolated parent-mode child");
+        assert!(
+            output.status.success(),
+            "isolated parent-mode child failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn parent_creation_passes_0755_to_the_actual_operation_independent_of_hook_event() {
+        let temp = TempDir::new().expect("temp root");
+        let state = synthetic_state();
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        let mut operations = RecordingFileOperations::new(Rc::clone(&trace), None);
+        let hook_trace = Rc::clone(&trace);
+
+        write_worktree_state_with_hook_and_operations(
+            temp.path(),
+            &state,
+            &mut operations,
+            |event, _| {
+                if matches!(
+                    event,
+                    WorktreeStateWriteEvent::ParentDirectoryCreateRequested { .. }
+                ) {
+                    hook_trace
+                        .borrow_mut()
+                        .push(TransactionTrace::Hook(event.clone()));
+                }
+                Ok(())
+            },
+        )
+        .expect("state write");
+
+        let parent_creation = trace
+            .borrow()
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry,
+                    TransactionTrace::Hook(
+                        WorktreeStateWriteEvent::ParentDirectoryCreateRequested { .. }
+                    ) | TransactionTrace::ParentDirectoryCreate { .. }
+                )
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            parent_creation,
+            vec![
+                TransactionTrace::Hook(WorktreeStateWriteEvent::ParentDirectoryCreateRequested {
+                    relative: ".runtime".into(),
+                    mode: 0o755,
+                }),
+                TransactionTrace::ParentDirectoryCreate {
+                    name: ".runtime".into(),
+                    mode: 0o755,
+                },
+                TransactionTrace::Hook(WorktreeStateWriteEvent::ParentDirectoryCreateRequested {
+                    relative: ".runtime/shopify".into(),
+                    mode: 0o755,
+                }),
+                TransactionTrace::ParentDirectoryCreate {
+                    name: "shopify".into(),
+                    mode: 0o755,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn create_new_collision_retries_without_changing_the_occupied_candidate() {
+        let temp = TempDir::new().expect("temp root");
+        let parent = temp.path().join(STATE_PARENT_RELATIVE);
+        fs::create_dir_all(&parent).expect("state parent");
+        let first = parent.join(format!(".worktree-dev.json.tmp-{}", "11".repeat(16)));
+        let sentinel = b"occupied candidate sentinel\n";
+        fs::write(&first, sentinel).expect("occupied first candidate");
+        let state = synthetic_state();
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        let mut operations = RecordingFileOperations::with_temporary_names(
+            Rc::clone(&trace),
+            [[0x11; 16], [0x22; 16]],
+        );
+
+        write_worktree_state_with_hook_and_operations(
+            temp.path(),
+            &state,
+            &mut operations,
+            |_, _| Ok(()),
+        )
+        .expect("collision retry succeeds");
+
+        assert_eq!(fs::read(&first).expect("sentinel remains"), sentinel);
+        assert_eq!(
+            fs::read(state_path(temp.path())).expect("published state"),
+            render_worktree_state(&state).expect("rendered state")
+        );
+        assert!(
+            !parent
+                .join(format!(".worktree-dev.json.tmp-{}", "22".repeat(16)))
+                .exists()
+        );
+    }
+
+    #[test]
+    fn sync_primitive_failure_stops_before_synced_hook_and_cleans_proven_temp() {
+        let temp = TempDir::new().expect("temp root");
+        let state = synthetic_state();
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        let mut operations =
+            RecordingFileOperations::new(Rc::clone(&trace), Some(PrimitiveFailure::Sync));
+        let hook_trace = Rc::clone(&trace);
+
+        let error = write_worktree_state_with_hook_and_operations(
+            temp.path(),
+            &state,
+            &mut operations,
+            |event, _| {
+                hook_trace
+                    .borrow_mut()
+                    .push(TransactionTrace::Hook(event.clone()));
+                Ok(())
+            },
+        )
+        .expect_err("sync failure");
+
+        assert_eq!(error.category(), "dev-worktree-state-write-failed");
+        assert!(trace.borrow().contains(&TransactionTrace::SyncAll));
+        assert!(
+            !trace
+                .borrow()
+                .contains(&TransactionTrace::Hook(WorktreeStateWriteEvent::FileSynced))
+        );
+        assert!(!trace.borrow().contains(&TransactionTrace::Close));
+        assert!(!state_path(temp.path()).exists());
+        assert_eq!(
+            fs::read_dir(temp.path().join(STATE_PARENT_RELATIVE))
+                .expect("state parent")
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn close_primitive_failure_stops_before_closed_hook_and_cleans_proven_temp() {
+        let temp = TempDir::new().expect("temp root");
+        let state = synthetic_state();
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        let mut operations =
+            RecordingFileOperations::new(Rc::clone(&trace), Some(PrimitiveFailure::Close));
+        let hook_trace = Rc::clone(&trace);
+
+        let error = write_worktree_state_with_hook_and_operations(
+            temp.path(),
+            &state,
+            &mut operations,
+            |event, _| {
+                hook_trace
+                    .borrow_mut()
+                    .push(TransactionTrace::Hook(event.clone()));
+                Ok(())
+            },
+        )
+        .expect_err("close failure");
+
+        assert_eq!(error.category(), "dev-worktree-state-write-failed");
+        assert!(trace.borrow().contains(&TransactionTrace::SyncAll));
+        assert!(
+            trace
+                .borrow()
+                .contains(&TransactionTrace::Hook(WorktreeStateWriteEvent::FileSynced))
+        );
+        assert!(trace.borrow().contains(&TransactionTrace::Close));
+        assert!(
+            !trace
+                .borrow()
+                .contains(&TransactionTrace::Hook(WorktreeStateWriteEvent::FileClosed))
+        );
+        assert!(!state_path(temp.path()).exists());
+        assert_eq!(
+            fs::read_dir(temp.path().join(STATE_PARENT_RELATIVE))
+                .expect("state parent")
+                .count(),
+            0
+        );
+    }
+
+    #[test]
     fn target_created_after_initial_missing_observation_is_not_overwritten() {
         let temp = TempDir::new().expect("temp root");
         let state = synthetic_state();
@@ -1160,6 +1756,58 @@ mod tests {
         assert_eq!(error.category(), "dev-worktree-state-write-failed");
         assert_eq!(
             fs::read(state_path(root)).expect("replacement remains"),
+            replacement
+        );
+        assert!(detached.is_file());
+    }
+
+    #[test]
+    fn target_created_at_before_rename_is_rejected_by_the_late_gate() {
+        let temp = TempDir::new().expect("temp root");
+        let state = synthetic_state();
+        let occupant = b"late concurrent occupant\n";
+
+        let error = write_worktree_state_with_hook(temp.path(), &state, |event, paths| {
+            if event == &WorktreeStateWriteEvent::BeforeRename {
+                fs::write(paths.state(), occupant).map_err(|error| error.to_string())?;
+            }
+            Ok(())
+        })
+        .expect_err("late concurrent target must fail closed");
+
+        assert_eq!(error.category(), "dev-worktree-state-write-failed");
+        assert_eq!(
+            fs::read(state_path(temp.path())).expect("late occupant remains"),
+            occupant
+        );
+        assert_eq!(
+            fs::read_dir(temp.path().join(STATE_PARENT_RELATIVE))
+                .expect("state parent")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn target_replaced_at_before_rename_is_rejected_by_the_late_gate() {
+        let temp = TempDir::new().expect("temp root");
+        let root = temp.path();
+        let state = deterministic_state(root, "alpha-host");
+        let detached = root.join("detached-late-prior.json");
+        let replacement = b"late replacement state\n";
+
+        let error = write_worktree_state_with_hook(root, &state, |event, paths| {
+            if event == &WorktreeStateWriteEvent::BeforeRename {
+                fs::rename(paths.state(), &detached).map_err(|error| error.to_string())?;
+                fs::write(paths.state(), replacement).map_err(|error| error.to_string())?;
+            }
+            Ok(())
+        })
+        .expect_err("late replacement identity must fail closed");
+
+        assert_eq!(error.category(), "dev-worktree-state-write-failed");
+        assert_eq!(
+            fs::read(state_path(root)).expect("late replacement remains"),
             replacement
         );
         assert!(detached.is_file());
