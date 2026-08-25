@@ -130,10 +130,19 @@ pub enum MaterializationError {
 
 impl MaterializationError {
     fn failed(stage: MaterializationStage, target: &Path, context: impl Into<String>) -> Self {
+        Self::failed_with_guidance(stage, target, context, guidance(stage))
+    }
+
+    fn failed_with_guidance(
+        stage: MaterializationStage,
+        target: &Path,
+        context: impl Into<String>,
+        guidance: impl Into<String>,
+    ) -> Self {
         Self::Failed {
             stage,
             context: format!("{}: {}", target.display(), context.into()),
-            guidance: guidance(stage).to_owned(),
+            guidance: guidance.into(),
         }
     }
 
@@ -1322,10 +1331,17 @@ fn validate_target(
     if plan.preflight_status() == PreflightStatus::ReviewOnly
         && components[0] != OsStr::new(".runtime")
     {
-        return Err(resolved_validation_error(
+        return Err(MaterializationError::failed_with_guidance(
+            MaterializationStage::Validate,
             requested_output,
-            &resolved,
-            "review-only output must stay in the project .runtime tree",
+            format!(
+                "resolved output {}: review-only output must stay in the project .runtime tree",
+                resolved.display()
+            ),
+            format!(
+                "choose a canonical project-local .runtime/.../{} target for review-only output",
+                plan.store()
+            ),
         ));
     }
     let output_name = components
@@ -3676,6 +3692,11 @@ stores:
                 .to_string()
                 .contains("review-only output must stay in the project .runtime tree")
         );
+        assert_eq!(
+            error.guidance(),
+            "choose a canonical project-local .runtime/.../alpha-store target for review-only output"
+        );
+        assert!(!error.guidance().contains("dist"));
         assert_eq!(fs::read(sentinel).unwrap(), before_output);
         assert_eq!(fs::read(sibling).unwrap(), before_sibling);
         assert_eq!(

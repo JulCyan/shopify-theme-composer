@@ -3807,9 +3807,9 @@ esac
         spec.placement = "direct-src";
         spec.vendor_bytes = b"vendor source\n".to_vec();
         spec.reviewed_payload_bytes =
-            b"lp-patch:direct-review:begin\nreviewed\nlp-patch:direct-review:end\n".to_vec();
+            b"shopify-theme-composer-patch:direct-review:begin\nreviewed\nshopify-theme-composer-patch:direct-review:end\n".to_vec();
         let current =
-            b"lp-patch:direct-review:begin\ncurrent drift\nlp-patch:direct-review:end\n".to_vec();
+            b"shopify-theme-composer-patch:direct-review:begin\ncurrent drift\nshopify-theme-composer-patch:direct-review:end\n".to_vec();
         spec.source_bytes = Some(current.clone());
         spec.overlay_bytes = None;
         install_replacement(fixture.path(), &spec);
@@ -3943,22 +3943,100 @@ esac
     }
 
     #[test]
-    fn no_intent_gate_blocks_an_invalid_row_even_without_an_error_finding() {
-        let row = PatchAssessment {
-            patch_id: "synthetic-invalid".to_owned(),
-            declared_state: DeclaredState::Retired,
+    fn governance_blocked_literal_truth_table_covers_intent_and_global_errors() {
+        let row = |declared_state, effective_state, applicable, selected| PatchAssessment {
+            patch_id: "synthetic-governance".to_owned(),
+            declared_state,
             placement: Placement::OverlayReplacement,
-            effective_state: Some(PatchEffectiveState::Invalid),
-            applicable: false,
-            selected: false,
+            effective_state,
+            applicable,
+            selected,
             reviewed_vendor_hashes: BTreeMap::new(),
             current_vendor_hashes: BTreeMap::new(),
             reviewed_payload_hashes: BTreeMap::new(),
             current_payload_hashes: BTreeMap::new(),
             findings: Vec::new(),
         };
+        let review_required = Some(PatchEffectiveState::ReviewRequired);
+        let cases = vec![
+            (
+                "active applicable review without intent",
+                row(DeclaredState::Active, review_required, true, true),
+                false,
+                true,
+            ),
+            (
+                "retired review counterpart",
+                row(DeclaredState::Retired, review_required, true, true),
+                false,
+                false,
+            ),
+            (
+                "nonapplicable review counterpart",
+                row(DeclaredState::Active, review_required, false, true),
+                false,
+                false,
+            ),
+            (
+                "unselected active applicable review",
+                row(DeclaredState::Active, review_required, true, false),
+                false,
+                true,
+            ),
+            (
+                "valid intent suppresses review blocker",
+                row(DeclaredState::Active, review_required, true, true),
+                true,
+                false,
+            ),
+            (
+                "invalid without intent",
+                row(
+                    DeclaredState::Retired,
+                    Some(PatchEffectiveState::Invalid),
+                    false,
+                    false,
+                ),
+                false,
+                true,
+            ),
+            (
+                "invalid with intent",
+                row(
+                    DeclaredState::Retired,
+                    Some(PatchEffectiveState::Invalid),
+                    false,
+                    false,
+                ),
+                true,
+                true,
+            ),
+        ];
 
-        assert!(governance_blocked(std::slice::from_ref(&row), &[], false));
+        for (label, row, has_review_intent, expected) in cases {
+            assert_eq!(
+                governance_blocked(std::slice::from_ref(&row), &[], has_review_intent),
+                expected,
+                "{label}"
+            );
+        }
+
+        let top_level_error = Finding {
+            severity: "error".to_owned(),
+            code: "synthetic-global-error".to_owned(),
+            path: "templates/synthetic.json".to_owned(),
+            message: "synthetic global blocker".to_owned(),
+        };
+        for has_review_intent in [false, true] {
+            assert!(
+                governance_blocked(
+                    &[],
+                    std::slice::from_ref(&top_level_error),
+                    has_review_intent
+                ),
+                "top-level error must block with has_review_intent={has_review_intent}"
+            );
+        }
     }
 
     #[test]
@@ -3969,43 +4047,151 @@ esac
     }
 
     #[test]
-    fn registered_patch_materialization_requires_every_eligibility_dimension() {
-        let ready = PatchAssessment {
-            patch_id: "synthetic-ready".to_owned(),
-            declared_state: DeclaredState::Active,
-            placement: Placement::OverlayReplacement,
-            effective_state: Some(PatchEffectiveState::Ready),
-            applicable: true,
-            selected: true,
-            reviewed_vendor_hashes: BTreeMap::new(),
-            current_vendor_hashes: BTreeMap::new(),
-            reviewed_payload_hashes: BTreeMap::new(),
-            current_payload_hashes: BTreeMap::new(),
-            findings: Vec::new(),
-        };
-        assert!(eligible_registered_patch(&ready, false));
+    fn registered_patch_eligibility_literal_truth_table_covers_every_gate_and_intent() {
+        let row =
+            |declared_state, placement, effective_state, applicable, selected| PatchAssessment {
+                patch_id: "synthetic-eligibility".to_owned(),
+                declared_state,
+                placement,
+                effective_state,
+                applicable,
+                selected,
+                reviewed_vendor_hashes: BTreeMap::new(),
+                current_vendor_hashes: BTreeMap::new(),
+                reviewed_payload_hashes: BTreeMap::new(),
+                current_payload_hashes: BTreeMap::new(),
+                findings: Vec::new(),
+            };
+        let ready = Some(PatchEffectiveState::Ready);
+        let review_required = Some(PatchEffectiveState::ReviewRequired);
+        let cases = vec![
+            (
+                "ready without intent",
+                row(
+                    DeclaredState::Active,
+                    Placement::OverlayReplacement,
+                    ready,
+                    true,
+                    true,
+                ),
+                false,
+                true,
+            ),
+            (
+                "ready with intent",
+                row(
+                    DeclaredState::Active,
+                    Placement::OverlayReplacement,
+                    ready,
+                    true,
+                    true,
+                ),
+                true,
+                true,
+            ),
+            (
+                "retired",
+                row(
+                    DeclaredState::Retired,
+                    Placement::OverlayReplacement,
+                    ready,
+                    true,
+                    true,
+                ),
+                false,
+                false,
+            ),
+            (
+                "direct-src",
+                row(
+                    DeclaredState::Active,
+                    Placement::DirectSrc,
+                    ready,
+                    true,
+                    true,
+                ),
+                false,
+                false,
+            ),
+            (
+                "nonapplicable",
+                row(
+                    DeclaredState::Active,
+                    Placement::OverlayReplacement,
+                    ready,
+                    false,
+                    true,
+                ),
+                false,
+                false,
+            ),
+            (
+                "unselected",
+                row(
+                    DeclaredState::Active,
+                    Placement::OverlayReplacement,
+                    ready,
+                    true,
+                    false,
+                ),
+                false,
+                false,
+            ),
+            (
+                "invalid",
+                row(
+                    DeclaredState::Active,
+                    Placement::OverlayReplacement,
+                    Some(PatchEffectiveState::Invalid),
+                    true,
+                    true,
+                ),
+                true,
+                false,
+            ),
+            (
+                "null effective state",
+                row(
+                    DeclaredState::Active,
+                    Placement::OverlayReplacement,
+                    None,
+                    true,
+                    true,
+                ),
+                true,
+                false,
+            ),
+            (
+                "review-required without intent",
+                row(
+                    DeclaredState::Active,
+                    Placement::OverlayReplacement,
+                    review_required,
+                    true,
+                    true,
+                ),
+                false,
+                false,
+            ),
+            (
+                "review-required with intent",
+                row(
+                    DeclaredState::Active,
+                    Placement::OverlayReplacement,
+                    review_required,
+                    true,
+                    true,
+                ),
+                true,
+                true,
+            ),
+        ];
 
-        let mut cases = Vec::new();
-        let mut retired = ready.clone();
-        retired.declared_state = DeclaredState::Retired;
-        cases.push(("retired", retired));
-        let mut direct = ready.clone();
-        direct.placement = Placement::DirectSrc;
-        cases.push(("direct-src", direct));
-        let mut nonapplicable = ready.clone();
-        nonapplicable.applicable = false;
-        cases.push(("nonapplicable", nonapplicable));
-        let mut unselected = ready.clone();
-        unselected.selected = false;
-        cases.push(("unselected", unselected));
-        let mut review_required = ready;
-        review_required.effective_state = Some(PatchEffectiveState::ReviewRequired);
-        cases.push(("review-required", review_required));
-
-        for (case, row) in cases {
-            assert!(
-                !eligible_registered_patch(&row, false),
-                "{case} row must not materialize"
+        for (label, row, has_review_intent, expected) in cases {
+            assert_eq!(
+                eligible_registered_patch(&row, has_review_intent),
+                expected,
+                "{label}"
             );
         }
     }
@@ -4123,7 +4309,7 @@ esac
         spec.placement = "direct-src";
         spec.vendor_bytes = b"vendor source\n".to_vec();
         spec.reviewed_payload_bytes =
-            b"lp-patch:foundation-review:begin\npatched\nlp-patch:foundation-review:end\n".to_vec();
+            b"shopify-theme-composer-patch:foundation-review:begin\npatched\nshopify-theme-composer-patch:foundation-review:end\n".to_vec();
         spec.source_bytes = Some(spec.reviewed_payload_bytes.clone());
         spec.overlay_bytes = Some(b"unregistered overlay\n".to_vec());
         install_replacement(fixture.path(), &spec);

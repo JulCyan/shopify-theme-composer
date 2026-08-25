@@ -189,3 +189,134 @@ JSON、exit、success facts、artifact/hash/mode、Git argv/env 与 side effects
 - Dev Task 2+、deploy、target/readback、backfill、Connector、最终 evidence closure、
   OpenSpec sync/archive、public release、LICENSE 与 third-party rights 仍未实现或另行
   gated。
+
+## Fix round 1/5：sanitization、final branch mutations 与 guidance
+
+本轮基线为`228c9b835d4bd46ac37bd2836f69f85a3d699ad5`，对应独立审查的
+0 Critical / 3 Important / 0 Minor。三个 Important 均以当前 final branch、真实
+process boundary 与 caller-provided oracle重新验证；Task 2+ checkbox未修改。
+
+### I1：marker namespace 是显式 sanitization divergence
+
+用户已批准新产品唯一 marker namespace：
+
+```text
+shopify-theme-composer-patch:<id>:begin
+shopify-theme-composer-patch:<id>:end
+```
+
+Active MODIFIED requirement、Rust evaluator与所有tracked expectations只接受该exact
+raw pair；没有legacy fallback、alias、migration、dual-marker acceptance或environment
+switch。其它规则未变：begin/end各exact一次且begin在前；direct-src always；replacement
+仅comment-capable text且reviewed vendor/payload hash不同时要求marker。
+
+来源定位只保留为frozen baseline
+`internal/patchregistry/evaluate.go:460-466`及其必要tests locators；来源行为不构成旧
+identifier的公开许可。TDD先只改
+`active_overlay_ready_retains_exact_current_payload_bytes_mode_and_sha`的一条expectation，
+production未改时真实RED为`Some(Invalid)`对`Some(Ready)`（`0/1`）；最小修改
+`has_exact_marker_pair`后该case `1/1`、完整evaluator `23/23` GREEN。
+
+共享Python/Go-oracle fixture不隐藏divergence：registered replacement改为valid JSON
+`templates/neutral-review.json`，fixture单独创建neutral source vendor JSON；reviewed与
+current overlay均为independently selected valid JSON bytes，current mode exact `0755`。
+JSON使两实现的text-marker predicate都不适用，registry/evidence、Git `4+3+2`、drift、
+intent、status、artifact bytes/mode/hash与side effects仍exact比较。四个registered/
+drift/runtime/dist process cases black-box `4/4`、audited differential `4/4`。
+
+这是有意sanitization divergence：不能声称Go/Rust exact marker parity，也不能声称
+兼容继承marker文件。private local history仍含pre-fix occurrences；未获单独授权不得
+rebase/rewrite，因此该history的public-release sanitization为`Cannot Claim`。
+
+### I2：final intent-aware gate/eligibility mutation
+
+新增两个literal truth-table killers：
+
+- `governance_blocked_literal_truth_table_covers_intent_and_global_errors`覆盖active、retired、
+  applicable、unselected、intent suppression、invalid与top-level error；
+- `registered_patch_eligibility_literal_truth_table_covers_every_gate_and_intent`覆盖ready
+  with/without intent、retired、direct-src、nonapplicable、unselected、invalid、null与
+  review-required with/without intent；
+- `ready_patch_still_materializes_when_another_patch_authorizes_review_only`继续作为
+  ready+review mixture的full-plan killer。
+
+Expected均为手工literal booleans或plan outcomes，不调用production helper推导。三个
+restored focused killers为`3/3` GREEN。以下mutants均在current final helper上逐个
+`apply_patch`注入，semantic RED后立即反向`apply_patch`恢复：
+
+| ID | Current-branch mutant | Exact semantic RED |
+|---|---|---|
+| G1 | governance删除active gate | `retired review counterpart`: actual true / expected false |
+| G2 | governance删除applicable gate | `nonapplicable review counterpart`: true / false |
+| G3 | governance错误要求selected | `unselected active applicable review`: false / true |
+| G4 | governance移除intent suppression | `valid intent suppresses review blocker`: true / false |
+| E1 | eligibility删除active gate | `retired`: true / false |
+| E2 | eligibility删除placement gate | `direct-src`: true / false |
+| E3 | eligibility删除applicable gate | `nonapplicable`: true / false |
+| E4 | eligibility删除selected gate | `unselected`: true / false |
+| E5 | eligibility接受invalid/null/其它non-review state | `invalid`: true / false；同一literal table保留null case |
+| E6 | valid intent仍拒绝review-required | `review-required with intent`: false / true |
+| E7 | valid intent错误拒绝ready | `ready with intent`: false / true；full plan另见`a-ready` false而`b-review` true |
+
+G4第一次直接移除参数使用，被项目`-D warnings`在compile阶段杀死；该尝试未计mutation
+evidence。恢复后改为compile-valid isolation，才取得表中semantic RED。计数为`11/11`
+killed、survivor `0`，没有mutant只被lint/compile或unrelated guard杀死。每次恢复后的
+pre-rustfmt `src/composition/plan.rs` SHA-256均为
+`13356a68d31314a7c36bae7b6f258b302222dc6c327af3e39163191081c68180`；rustfmt后的
+final digest为`4d19bd72ce2724d72d4044e5a9fff1e5c5dac63b855d4871fa2e6eb0db88b028`。
+
+### I3：review-only specific actionable guidance
+
+先增强Rust transaction test与real-binary Python case。未改production时两者真实RED
+均显示generic Validate guidance仍建议`.runtime or dist`，而expected只允许
+`.runtime/.../alpha-store`。Assertions同时冻结：stage/category
+`materialize validate`、review-only context、specific guidance、guidance portion不含
+`dist`、status `1`、stdout empty、existing output/sibling byte-identical及zero
+transaction side effect。
+
+最小实现新增private `MaterializationError::failed_with_guidance`；既有`failed`仍委托
+原stage-generic guidance。只有review-only wrong-root branch生成dynamic evaluated-store
+action：`choose a canonical project-local .runtime/.../<store> target for review-only output`。
+其它normal Validate error与transaction ordering未改。
+
+Differential分别断言：frozen Go保留review-only/`.runtime` action/context且不出现
+`.runtime or dist` contradiction；Rust另须有`materialize validate`、同一context与exact
+specific guidance。没有byte-normalize stderr。将specific branch实际mutate回generic
+guidance后process-facing Python真实RED；恢复SHA-256
+`e3e271fd655aa2312613362256b9a4ceb35dec761aa66d06a1041e5b88035984`。恢复后Rust、
+Python、audited differential focused为`3/3` GREEN，guidance mutant `1/1` killed、
+survivor `0`。
+
+### Fix-round final gate
+
+所有mutants恢复后使用worktree-local Cargo/Rustup与offline Cargo执行：
+
+| Gate | Fresh result |
+|---|---|
+| `cargo fmt --check` | PASS，exit 0 |
+| `cargo clippy --all-targets --all-features -- -D warnings` | PASS，exit 0，0 warnings |
+| `cargo test --all-targets --all-features` | PASS，259/259：226 lib + 0 main + 7 CLI + 10 materialization + 16 project |
+| Python black-box | PASS，17/17，0 skip |
+| caller-provided audited differential | PASS，11/11，0 skip；oracle regular/executable/SHA gate在每个executable case前执行 |
+| OpenSpec strict | actual `1.7.0`；`Change 'freeze-dev-runtime-orchestration' is valid` |
+| `git diff --check` | PASS，exit 0 |
+
+七桶count-only scan只输出counts、不输出match content，并排除任何`.env*`读取。六个既有
+bucket依次检查：从frozen module动态取得但不打印的company/brand token、source module
+organization path、non-example Shopify domains与theme-ID-shaped target、non-example
+people/account email、internal/corporate service hostname、high-confidence credential/auth
+material。第七bucket专门检查继承marker exact token。结果为
+`0,0,0,0,0,0,0`。legacy-marker candidate tracked tree为`0`，相对fix baseline
+`228c9b8`的added lines同样为`0`；删除行不被误称为新增泄漏。generic `*-store`
+不能作为敏感bucket，因为本项目合同有意使用多个neutral synthetic store identifiers；
+真实target检查保持在domain/theme-ID与审查token边界。
+
+Artifact audit结果`0,0,0,0,0`：无project `dist`、无`.runtime/shopify`、无
+`.runtime/review`、无未分类runtime top-level entry、无tracked runtime/dist artifact。
+`.runtime`仅含ignored Cargo/npm/Rustup toolchain/cache与两份toolchain install log，不是
+产品artifact。17个black-box与11个differential teardown/contract均断言fake Shopify
+调用`0`；未执行network、auth read、Git remote/write或真实Shopify action。
+
+Checkbox readback为Task 1.1–1.5 exact `5` checked，Task 2+ checked count `0`。上述
+fresh gates全部GREEN，因此五项可继续保持checked；Task 2仍等待本fix commit后的scoped
+independent re-review。

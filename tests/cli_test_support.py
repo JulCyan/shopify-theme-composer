@@ -26,16 +26,9 @@ FIXED_GIT_ENVIRONMENT = {
     "GIT_NO_REPLACE_OBJECTS": "1",
     "GIT_TERMINAL_PROMPT": "0",
 }
-SINGLE_PATCH_REVIEWED_BYTES = (
-    b"{% comment %} lp-patch:neutral-layout-review:begin {% endcomment %}\n"
-    b"<!doctype html><html><body>reviewed {{ content_for_layout }}</body></html>\n"
-    b"{% comment %} lp-patch:neutral-layout-review:end {% endcomment %}\n"
-)
-SINGLE_PATCH_DRIFT_BYTES = (
-    b"{% comment %} lp-patch:neutral-layout-review:begin {% endcomment %}\n"
-    b"<!doctype html><html><body>current local review {{ content_for_layout }}</body></html>\n"
-    b"{% comment %} lp-patch:neutral-layout-review:end {% endcomment %}\n"
-)
+SINGLE_PATCH_VENDOR_BYTES = b'{"layer":"neutral-vendor"}\n'
+SINGLE_PATCH_REVIEWED_BYTES = b'{"layer":"reviewed-overlay"}\n'
+SINGLE_PATCH_DRIFT_BYTES = b'{"layer":"current-local-review"}\n'
 
 
 @dataclass(frozen=True)
@@ -233,11 +226,15 @@ raise SystemExit(97)
         current_overlay_bytes: bytes | None = None,
     ) -> SinglePatchFixture:
         patch_id = "neutral-layout-review"
-        path = "layout/theme.liquid"
+        path = "templates/neutral-review.json"
         revision = "1" * 40
         vendor_blob_id = "2" * 40
         payload_object_id = "3" * 40
-        vendor_bytes = (self.root / "src" / path).read_bytes()
+        source_path = self.root / "src" / path
+        source_path.parent.mkdir(parents=True, exist_ok=True)
+        source_path.write_bytes(SINGLE_PATCH_VENDOR_BYTES)
+        source_path.chmod(0o644)
+        vendor_bytes = source_path.read_bytes()
         reviewed_payload_bytes = SINGLE_PATCH_REVIEWED_BYTES
         current_overlay_bytes = (
             reviewed_payload_bytes

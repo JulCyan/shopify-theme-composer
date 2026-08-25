@@ -524,8 +524,8 @@ fn overlay_marker_is_required(change: &PatchChange) -> bool {
 }
 
 fn has_exact_marker_pair(bytes: &[u8], patch_id: &str) -> bool {
-    let begin = format!("lp-patch:{patch_id}:begin");
-    let end = format!("lp-patch:{patch_id}:end");
+    let begin = format!("shopify-theme-composer-patch:{patch_id}:begin");
+    let end = format!("shopify-theme-composer-patch:{patch_id}:end");
     let begin_positions = occurrences(bytes, begin.as_bytes());
     let end_positions = occurrences(bytes, end.as_bytes());
     begin_positions.len() == 1 && end_positions.len() == 1 && begin_positions[0] < end_positions[0]
@@ -1000,7 +1000,7 @@ mod tests {
     fn active_overlay_ready_retains_exact_current_payload_bytes_mode_and_sha() {
         let path = "sections/hero.liquid";
         let vendor = b"neutral vendor\n";
-        let payload = b"\xfflp-patch:hero-review:begin\r\nneutral\r\nlp-patch:hero-review:end\x00";
+        let payload = b"\xffshopify-theme-composer-patch:hero-review:begin\r\nneutral\r\nshopify-theme-composer-patch:hero-review:end\x00";
         let patch = patch(
             "hero-review",
             DeclaredState::Active,
@@ -1041,9 +1041,9 @@ mod tests {
         let warning_path = "assets/warning.js";
         let invalid_path = "assets/invalid.js";
         let warning_vendor = b"warning vendor";
-        let warning_payload = b"lp-patch:warning-patch:begin\nreviewed\nlp-patch:warning-patch:end";
+        let warning_payload = b"shopify-theme-composer-patch:warning-patch:begin\nreviewed\nshopify-theme-composer-patch:warning-patch:end";
         let invalid_vendor = b"invalid vendor";
-        let invalid_payload = b"lp-patch:invalid-patch:begin\nreviewed\nlp-patch:invalid-patch:end";
+        let invalid_payload = b"shopify-theme-composer-patch:invalid-patch:begin\nreviewed\nshopify-theme-composer-patch:invalid-patch:end";
         let warning = patch(
             "warning-patch",
             DeclaredState::Active,
@@ -1063,8 +1063,8 @@ mod tests {
             .with_vendor(invalid_path, invalid_vendor)
             .with_payload(invalid_path, invalid_payload);
         let authority = authority(&selection, &mut resolver);
-        let warning_current = b"lp-patch:warning-patch:begin\ncurrent\nlp-patch:warning-patch:end";
-        let invalid_current = b"lp-patch:invalid-patch:begin\ncurrent\nlp-patch:invalid-patch:end";
+        let warning_current = b"shopify-theme-composer-patch:warning-patch:begin\ncurrent\nshopify-theme-composer-patch:warning-patch:end";
+        let invalid_current = b"shopify-theme-composer-patch:invalid-patch:begin\ncurrent\nshopify-theme-composer-patch:invalid-patch:end";
         let mut current = FrozenPatchCurrentState::default();
         insert_safe(&mut current.source, warning_path, b"changed warning vendor");
         insert_safe(&mut current.overlay, warning_path, warning_current);
@@ -1175,7 +1175,7 @@ mod tests {
         let unsafe_path = "assets/unsafe.js";
         let drift = "assets/drift.js";
         let marker = "assets/marker.js";
-        let drift_reviewed = b"lp-patch:direct-review:begin\nreviewed\nlp-patch:direct-review:end";
+        let drift_reviewed = b"shopify-theme-composer-patch:direct-review:begin\nreviewed\nshopify-theme-composer-patch:direct-review:end";
         let marker_reviewed = b"reviewed bytes without markers";
         let patch = patch(
             "direct-review",
@@ -1206,7 +1206,7 @@ mod tests {
         insert_safe(
             &mut current.source,
             drift,
-            b"lp-patch:direct-review:begin\ncurrent\nlp-patch:direct-review:end",
+            b"shopify-theme-composer-patch:direct-review:begin\ncurrent\nshopify-theme-composer-patch:direct-review:end",
         );
         insert_safe(&mut current.source, marker, marker_reviewed);
 
@@ -1241,31 +1241,31 @@ mod tests {
                 "duplicate-marker",
                 "assets/duplicate.js",
                 b"vendor duplicate",
-                b"lp-patch:duplicate-marker:begin lp-patch:duplicate-marker:begin lp-patch:duplicate-marker:end",
+                b"shopify-theme-composer-patch:duplicate-marker:begin shopify-theme-composer-patch:duplicate-marker:begin shopify-theme-composer-patch:duplicate-marker:end",
             ),
             (
                 "reversed-marker",
                 "assets/reversed.css",
                 b"vendor reversed",
-                b"lp-patch:reversed-marker:end lp-patch:reversed-marker:begin",
+                b"shopify-theme-composer-patch:reversed-marker:end shopify-theme-composer-patch:reversed-marker:begin",
             ),
             (
                 "begin-only-marker",
                 "assets/begin-only.js",
                 b"vendor begin only",
-                b"lp-patch:begin-only-marker:begin",
+                b"shopify-theme-composer-patch:begin-only-marker:begin",
             ),
             (
                 "end-only-marker",
                 "assets/end-only.css",
                 b"vendor end only",
-                b"lp-patch:end-only-marker:end",
+                b"shopify-theme-composer-patch:end-only-marker:end",
             ),
             (
                 "binary-marker",
                 "assets/binary.scss",
                 b"vendor binary",
-                b"\x00\xfflp-patch:binary-marker:begin\r\nbody\r\nlp-patch:binary-marker:end\xfe",
+                b"\x00\xffshopify-theme-composer-patch:binary-marker:begin\r\nbody\r\nshopify-theme-composer-patch:binary-marker:end\xfe",
             ),
             (
                 "json-marker",
@@ -1374,7 +1374,7 @@ mod tests {
             .zip(patch_ids)
             .map(|(path, patch_id)| {
                 let payload = format!(
-                    "lp-patch:{patch_id}:begin\nreviewed payload for {path}\nlp-patch:{patch_id}:end"
+                    "shopify-theme-composer-patch:{patch_id}:begin\nreviewed payload for {path}\nshopify-theme-composer-patch:{patch_id}:end"
                 );
                 patch(
                     patch_id,
@@ -1389,7 +1389,7 @@ mod tests {
         let mut current = FrozenPatchCurrentState::default();
         for (path, patch_id) in paths.iter().zip(patch_ids) {
             let payload = format!(
-                "lp-patch:{patch_id}:begin\nreviewed payload for {path}\nlp-patch:{patch_id}:end"
+                "shopify-theme-composer-patch:{patch_id}:begin\nreviewed payload for {path}\nshopify-theme-composer-patch:{patch_id}:end"
             );
             resolver = resolver.with_payload(path, payload.as_bytes());
             if *path != "assets/vendor-missing.js" {
@@ -1483,7 +1483,7 @@ mod tests {
         insert_safe(
             &mut current.source,
             direct_residue_path,
-            b"lp-patch:direct-residue:begin\nold\nlp-patch:direct-residue:end",
+            b"shopify-theme-composer-patch:direct-residue:begin\nold\nshopify-theme-composer-patch:direct-residue:end",
         );
         insert_safe(
             &mut current.overlay,
@@ -1581,7 +1581,7 @@ mod tests {
         let absent_path = "assets/retired-absent.js";
         let unsafe_path = "assets/retired-unsafe.js";
         let reviewed_hash_bytes = b"reviewed hash-only vendor";
-        let marker_bytes = b"lp-patch:retired-marker-only:begin\nreviewed vendor\nlp-patch:retired-marker-only:end";
+        let marker_bytes = b"shopify-theme-composer-patch:retired-marker-only:begin\nreviewed vendor\nshopify-theme-composer-patch:retired-marker-only:end";
         let patches = vec![
             patch(
                 "retired-clean-only",
@@ -1971,7 +1971,7 @@ mod tests {
             .map(|(id, path)| {
                 let vendor = reviewed_vendor(path);
                 let payload = if path.ends_with(".js") {
-                    format!("lp-patch:{id}:begin\nneutral\nlp-patch:{id}:end").into_bytes()
+                    format!("shopify-theme-composer-patch:{id}:begin\nneutral\nshopify-theme-composer-patch:{id}:end").into_bytes()
                 } else {
                     reviewed_payload(path)
                 };
@@ -1992,7 +1992,7 @@ mod tests {
         for (id, path) in cases {
             let vendor = reviewed_vendor(path);
             let payload = if path.ends_with(".js") {
-                format!("lp-patch:{id}:begin\nneutral\nlp-patch:{id}:end").into_bytes()
+                format!("shopify-theme-composer-patch:{id}:begin\nneutral\nshopify-theme-composer-patch:{id}:end").into_bytes()
             } else {
                 reviewed_payload(path)
             };
@@ -2354,9 +2354,9 @@ mod tests {
     fn frozen_snapshot_is_owned_and_current_bytes_never_come_from_reviewed_git_payload() {
         let path = "assets/frozen.js";
         let vendor = b"reviewed vendor";
-        let reviewed = b"lp-patch:frozen-review:begin\nreviewed\nlp-patch:frozen-review:end";
+        let reviewed = b"shopify-theme-composer-patch:frozen-review:begin\nreviewed\nshopify-theme-composer-patch:frozen-review:end";
         let current_bytes =
-            b"\x00lp-patch:frozen-review:begin\r\ncurrent\r\nlp-patch:frozen-review:end\xff";
+            b"\x00shopify-theme-composer-patch:frozen-review:begin\r\ncurrent\r\nshopify-theme-composer-patch:frozen-review:end\xff";
         let patch = patch(
             "frozen-review",
             DeclaredState::Active,

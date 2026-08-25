@@ -270,7 +270,13 @@ class CompositionCliBlackBoxTests(unittest.TestCase):
         self.assertEqual(completed.stdout, "")
         self.assertIn("materialize validate", completed.stderr)
         self.assertIn("review-only output must stay in the project .runtime tree", completed.stderr)
-        self.assertIn("guidance=", completed.stderr)
+        self.assertEqual(completed.stderr.count("guidance="), 1)
+        guidance = completed.stderr.split("guidance=", 1)[1]
+        self.assertEqual(
+            guidance,
+            '"choose a canonical project-local .runtime/.../alpha-store target for review-only output"\n',
+        )
+        self.assertNotIn("dist", guidance)
         self.assertEqual(artifact_inventory(output.parent), before)
         self.assertFalse((self.sandbox.root / ".runtime").exists())
         assert_exact_git_contract(self, self.sandbox, fixture)

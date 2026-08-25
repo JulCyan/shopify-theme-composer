@@ -552,8 +552,10 @@ class CompositionDifferentialTests(unittest.TestCase):
         self.assertEqual(rust.returncode, 1)
         self.assertEqual(rust.stdout, reference.stdout)
         self.assertEqual(rust.stdout, "")
-        assert_review_output_scope_error_contract(self, rust.stderr)
-        assert_review_output_scope_error_contract(self, reference.stderr)
+        assert_rust_review_output_scope_error_contract(
+            self, rust.stderr, "alpha-store"
+        )
+        assert_frozen_go_review_output_scope_error_contract(self, reference.stderr)
         self.assertEqual(artifact_inventory(self.rust.root / "dist"), before["rust"])
         self.assertEqual(
             artifact_inventory(self.reference.root / "dist"), before["reference"]
@@ -592,13 +594,34 @@ def assert_blocked_error_contract(test_case: unittest.TestCase, stderr: str) -> 
     test_case.assertRegex(lowered, r"block(?:ed|ing)")
 
 
-def assert_review_output_scope_error_contract(
+def assert_review_output_scope_context(
     test_case: unittest.TestCase, stderr: str
 ) -> None:
     lowered = stderr.lower()
     test_case.assertIn("review-only output", lowered)
     test_case.assertIn("must stay", lowered)
     test_case.assertIn(".runtime", lowered)
+
+
+def assert_frozen_go_review_output_scope_error_contract(
+    test_case: unittest.TestCase, stderr: str
+) -> None:
+    assert_review_output_scope_context(test_case, stderr)
+    test_case.assertNotIn(".runtime or dist", stderr.lower())
+
+
+def assert_rust_review_output_scope_error_contract(
+    test_case: unittest.TestCase, stderr: str, store: str
+) -> None:
+    assert_review_output_scope_context(test_case, stderr)
+    test_case.assertIn("materialize validate", stderr.lower())
+    test_case.assertEqual(stderr.count("guidance="), 1)
+    guidance = stderr.split("guidance=", 1)[1]
+    test_case.assertEqual(
+        guidance,
+        f'"choose a canonical project-local .runtime/.../{store} target for review-only output"\n',
+    )
+    test_case.assertNotIn("dist", guidance.lower())
 
 
 BUILD_LINE = re.compile(

@@ -152,7 +152,7 @@ Project root必须exact repository/worktree root，canonical root/git-dir/common
 
 ### Requirement: Layer precedence 与 store data 冲突可判定
 
-系统 SHALL 按`src -> eligible overlays -> stores/<store>`构造artifact。Effective state precedence为：任一error=`invalid`；无error至少一warning=`review-required`；无finding=`ready`；clean retired=`null`。`invalid`压过intent/review。Text marker exact raw pair为`lp-patch:<id>:begin|end`各一次且begin在前：direct-src always required；replacement仅comment-capable text且reviewed vendor hash != reviewed payload hash时required。
+系统 SHALL 按`src -> eligible overlays -> stores/<store>`构造artifact。Effective state precedence为：任一error=`invalid`；无error至少一warning=`review-required`；无finding=`ready`；clean retired=`null`。`invalid`压过intent/review。Text marker exact raw pair为`shopify-theme-composer-patch:<id>:begin|end`各一次且begin在前：direct-src always required；replacement仅comment-capable text且reviewed vendor hash != reviewed payload hash时required。新产品不接受继承marker的fallback、alias、migration、dual-marker或environment switch。
 
 Eligibility矩阵如下：
 
@@ -266,7 +266,7 @@ Outer `check --json`继续保留current error envelope：common evidence尚不�
 
 ### Requirement: Materialization 是受 containment 保护的 replacement transaction
 
-系统 SHALL 让normal build只写project内store-scoped `.runtime/.../<store>`或`dist/.../<store>`，先完整sibling stage、复核hash，再按current capability/identity/NOREPLACE/proof-only recovery floor发布replacement并删除stale artifact。Review-only只允许`.runtime/.../<store>`且non-deliverable，绝不写dist；它同样使用replacement transaction，dev preserving不属于本requirement。
+系统 SHALL 让normal build只写project内store-scoped `.runtime/.../<store>`或`dist/.../<store>`，先完整sibling stage、复核hash，再按current capability/identity/NOREPLACE/proof-only recovery floor发布replacement并删除stale artifact。Review-only只允许`.runtime/.../<store>`且non-deliverable，绝不写dist；其output-scope Validate error guidance只建议canonical project-local `.runtime/.../<evaluated-store>` target且不得建议`dist`，其它Validate error保留既有generic guidance。Review-only同样使用replacement transaction，dev preserving不属于本requirement。
 
 Output拒绝root/project root/input overlap/wrong store/symlink ancestor/outside path。RecoveryPaths只含identity-proven objects；mismatch仅context。Rollback uncertainty保留verified lock/recovery并阻止cleanup/retry；committed cleanup failure携带successful publication report。
 
