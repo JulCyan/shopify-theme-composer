@@ -3,13 +3,17 @@
     any(target_vendor = "apple", target_os = "linux", target_os = "android")
 ))]
 
-use shopify_theme_composer::composition::materialize::{MaterializationStage, materialize};
-use shopify_theme_composer::composition::plan::{CompositionPlan, inspect_composition};
+use shopify_theme_composer::composition::materialize::{
+    MaterializationStage, materialize, materialize_preserving,
+};
+use shopify_theme_composer::composition::plan::{
+    CompositionPlan, CompositionPurpose, inspect_composition, inspect_composition_for_purpose,
+};
 use shopify_theme_composer::composition::tree::{FrozenTree, TreeKind, freeze_tree};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::ffi::OsStringExt;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
@@ -207,6 +211,258 @@ fn first_publish_accepts_dist_and_nested_runtime_store_targets() {
         assert!(!requested.join("overlays").exists());
     }
 
+    assert!(fixture.transaction_names().is_empty());
+}
+
+#[test]
+fn missing_preserving_runtime_delegates_to_the_replacement_transaction() {
+    let fixture = Fixture::new();
+    let plan =
+        inspect_composition_for_purpose(&fixture.root, "alpha-store", CompositionPurpose::Dev)
+            .expect("construct immutable dev plan");
+    let output = fixture.root.join(".runtime/theme/alpha-store");
+
+    let outcome = materialize_preserving(&plan, &output)
+        .expect("publish missing runtime through replacement transaction");
+
+    assert_eq!(outcome.root_sha256(), plan.root_sha256());
+    assert_eq!(outcome.owners(), plan.owners());
+    assert_artifact_matches_plan(&output, &plan);
+    assert!(fixture.transaction_names().is_empty());
+}
+
+#[test]
+fn existing_runtime_is_preserved_in_place_and_reports_the_full_merged_hash() {
+    let fixture = Fixture::new();
+    let plan =
+        inspect_composition_for_purpose(&fixture.root, "alpha-store", CompositionPurpose::Dev)
+            .expect("construct immutable dev plan");
+    let output = fixture.root.join(".runtime/theme/alpha-store");
+    let equal = output.join("layout/theme.liquid");
+    let equal_executable = output.join("assets/tool.js");
+    let executable_class_change = output.join("config/settings_schema.json");
+    let unmanaged = output.join("assets/runtime-only.bin");
+    let former_managed = output.join("blocks/former-managed.liquid");
+    let changed = output.join("templates/product.json");
+    let added = output.join("snippets/additive.liquid");
+    let empty = output.join("sections/runtime-empty");
+
+    write(&output, "layout/theme.liquid", b"source-theme\n");
+    fs::set_permissions(&equal, fs::Permissions::from_mode(0o7600))
+        .expect("retain non-Git physical mode");
+    write(&output, "assets/tool.js", b"source-tool\n");
+    fs::set_permissions(&equal_executable, fs::Permissions::from_mode(0o7700))
+        .expect("retain executable physical mode");
+    write(
+        &output,
+        "config/settings_schema.json",
+        br#"[{"name":"theme_info","theme_name":"Neutral Theme","theme_author":"Example Author","theme_version":"1.0.0"}]"#,
+    );
+    fs::set_permissions(&executable_class_change, fs::Permissions::from_mode(0o755))
+        .expect("seed wrong executable class");
+    write(&output, "assets/runtime-only.bin", b"runtime-only\0bytes\n");
+    fs::set_permissions(&unmanaged, fs::Permissions::from_mode(0o600))
+        .expect("retain unmanaged physical mode");
+    write(
+        &output,
+        "blocks/former-managed.liquid",
+        b"former-managed-runtime\n",
+    );
+    write(&output, "templates/product.json", br#"{"stale":true}"#);
+    fs::create_dir_all(&empty).expect("create empty unmanaged directory");
+
+    let root_before = fs::metadata(&output).expect("inspect runtime root");
+    let assets_before = fs::metadata(output.join("assets")).expect("inspect assets directory");
+    let equal_before = fs::metadata(&equal).expect("inspect equal managed file");
+    let equal_executable_before =
+        fs::metadata(&equal_executable).expect("inspect equal executable file");
+    let executable_before =
+        fs::metadata(&executable_class_change).expect("inspect executable candidate");
+    let unmanaged_before = fs::metadata(&unmanaged).expect("inspect unmanaged file");
+    let changed_before = fs::metadata(&changed).expect("inspect changed managed file");
+
+    fs::write(
+        fixture.root.join("src/layout/theme.liquid"),
+        b"mutated-after-plan\n",
+    )
+    .expect("mutate source after plan");
+    fs::write(
+        fixture.root.join("src/assets/tool.js"),
+        b"mutated-tool-after-plan\n",
+    )
+    .expect("mutate executable source after plan");
+    fs::remove_file(fixture.root.join("overlays/snippets/additive.liquid"))
+        .expect("remove overlay after plan");
+    fs::write(
+        fixture
+            .root
+            .join("stores/alpha-store/templates/product.json"),
+        br#"{"mutated":true}"#,
+    )
+    .expect("mutate store layer after plan");
+
+    let outcome = materialize_preserving(&plan, &output).expect("publish preserving runtime");
+
+    let root_after = fs::metadata(&output).expect("inspect published runtime root");
+    let assets_after = fs::metadata(output.join("assets")).expect("inspect published assets");
+    let equal_after = fs::metadata(&equal).expect("inspect published equal file");
+    let equal_executable_after =
+        fs::metadata(&equal_executable).expect("inspect published equal executable file");
+    let executable_after =
+        fs::metadata(&executable_class_change).expect("inspect published executable file");
+    let unmanaged_after = fs::metadata(&unmanaged).expect("inspect published unmanaged file");
+    let changed_after = fs::metadata(&changed).expect("inspect replaced managed file");
+    assert_eq!(
+        (root_after.dev(), root_after.ino()),
+        (root_before.dev(), root_before.ino())
+    );
+    assert_eq!(
+        (assets_after.dev(), assets_after.ino()),
+        (assets_before.dev(), assets_before.ino())
+    );
+    assert_eq!(
+        (equal_after.dev(), equal_after.ino()),
+        (equal_before.dev(), equal_before.ino())
+    );
+    assert_eq!(
+        (equal_executable_after.dev(), equal_executable_after.ino()),
+        (equal_executable_before.dev(), equal_executable_before.ino())
+    );
+    assert_ne!(
+        (executable_after.dev(), executable_after.ino()),
+        (executable_before.dev(), executable_before.ino())
+    );
+    assert_ne!(
+        (changed_after.dev(), changed_after.ino()),
+        (changed_before.dev(), changed_before.ino())
+    );
+    assert_eq!(
+        (unmanaged_after.dev(), unmanaged_after.ino()),
+        (unmanaged_before.dev(), unmanaged_before.ino())
+    );
+    assert_eq!(
+        equal_after.permissions().mode() & 0o7777,
+        equal_before.permissions().mode() & 0o7777
+    );
+    assert_eq!(
+        equal_executable_after.permissions().mode() & 0o7777,
+        equal_executable_before.permissions().mode() & 0o7777
+    );
+    assert_eq!(executable_after.permissions().mode() & 0o7777, 0o644);
+    assert_eq!(unmanaged_after.permissions().mode() & 0o7777, 0o600);
+    assert_eq!(
+        fs::read(&unmanaged).expect("read unmanaged bytes"),
+        b"runtime-only\0bytes\n"
+    );
+    assert_eq!(
+        fs::read(&former_managed).expect("read former-managed bytes"),
+        b"former-managed-runtime\n"
+    );
+    assert_eq!(
+        fs::read(&changed).expect("read changed managed bytes"),
+        plan.files()
+            .iter()
+            .find(|file| file.path == "templates/product.json")
+            .expect("plan owns product template")
+            .bytes
+    );
+    assert_eq!(
+        fs::read(&added).expect("read absent managed addition"),
+        plan.files()
+            .iter()
+            .find(|file| file.path == "snippets/additive.liquid")
+            .expect("plan owns additive snippet")
+            .bytes
+    );
+    assert_eq!(
+        fs::metadata(&added)
+            .expect("inspect added managed file")
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o644
+    );
+    assert_eq!(
+        fs::metadata(output.join("snippets"))
+            .expect("inspect new managed directory")
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o755
+    );
+    assert!(empty.is_dir());
+
+    let merged = freeze_tree(&output, TreeKind::Source).expect("scan full merged runtime");
+    let merged_hash = merged.root_sha256.expect("merged runtime is nonempty");
+    assert_ne!(merged_hash, plan.root_sha256());
+    assert_eq!(outcome.root_sha256(), merged_hash);
+    let mut expected_owners = plan.owners().to_vec();
+    expected_owners.sort_by(|left, right| left.runtime_path.cmp(&right.runtime_path));
+    assert_eq!(outcome.owners(), expected_owners);
+    assert!(
+        outcome
+            .owners()
+            .windows(2)
+            .all(|owners| owners[0].runtime_path < owners[1].runtime_path)
+    );
+    assert!(outcome.owners().iter().all(|owner| {
+        owner.runtime_path != "assets/runtime-only.bin"
+            && owner.runtime_path != "blocks/former-managed.liquid"
+    }));
+    assert_eq!(merged.files.len(), plan.files().len() + 2);
+    assert!(!output.join("owners.json").exists());
+    assert!(!output.join(".shopify-theme-composer-owners.json").exists());
+    assert!(fixture.transaction_names().is_empty());
+}
+
+#[test]
+fn preserving_rejects_non_dev_disallowed_wrong_store_and_unsafe_runtime_entries() {
+    let fixture = Fixture::new();
+    let dev_plan =
+        inspect_composition_for_purpose(&fixture.root, "alpha-store", CompositionPurpose::Dev)
+            .expect("construct immutable dev plan");
+    let runtime = fixture.root.join(".runtime/theme/alpha-store");
+    let outside = tempfile::tempdir().expect("create outside sentinel root");
+    write(outside.path(), "sentinel", b"outside-safe\n");
+
+    for (plan, target) in [
+        (&fixture.plan, runtime.clone()),
+        (&dev_plan, fixture.root.join("dist/alpha-store")),
+        (&dev_plan, fixture.root.join(".runtime/theme/beta-store")),
+    ] {
+        let error = materialize_preserving(plan, &target)
+            .expect_err("invalid preserving scope must fail before transaction setup");
+        assert_eq!(error.stage(), Some(MaterializationStage::Validate));
+        assert!(!error.committed());
+        assert!(error.recovery_paths().is_empty());
+        assert!(fixture.transaction_names().is_empty());
+    }
+
+    fs::create_dir_all(runtime.join("assets")).expect("create runtime for unsafe scans");
+    symlink(
+        outside.path().join("sentinel"),
+        runtime.join("assets/runtime-link"),
+    )
+    .expect("create unsafe runtime symlink");
+    let symlink_error = materialize_preserving(&dev_plan, &runtime)
+        .expect_err("runtime symlink must fail closed before publication");
+    assert_eq!(symlink_error.stage(), Some(MaterializationStage::Backup));
+    assert_eq!(
+        fs::read(outside.path().join("sentinel")).expect("read outside sentinel"),
+        b"outside-safe\n"
+    );
+    fs::remove_file(runtime.join("assets/runtime-link")).expect("remove unsafe symlink fixture");
+
+    let fifo = runtime.join("assets/runtime-fifo");
+    let status = Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("launch local mkfifo fixture command");
+    assert!(status.success(), "mkfifo fixture command must succeed");
+    let fifo_error = materialize_preserving(&dev_plan, &runtime)
+        .expect_err("runtime FIFO must fail closed before publication");
+    assert_eq!(fifo_error.stage(), Some(MaterializationStage::Backup));
+    assert!(fifo.exists());
     assert!(fixture.transaction_names().is_empty());
 }
 
