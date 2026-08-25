@@ -4,7 +4,7 @@ use super::manifest::OverlaySelection;
 use super::patch_registry::{DeclaredState, Patch, PatchChange, Placement};
 use super::review_evidence::{FrozenReviewEvidenceEntry, FrozenReviewEvidenceSet};
 use super::tree::{FrozenFile, is_store_data_path};
-use crate::evidence::Finding;
+use crate::evidence::{Finding, canonicalize_findings};
 use crate::external::git::{
     GitObjectError, GitObjectResolver, ResolvedPayloadBlob, ResolvedVendorBlob,
 };
@@ -599,47 +599,6 @@ fn finding_message(code: &str) -> &'static str {
         }
         _ => "patch evaluation finding",
     }
-}
-
-const FINDING_RANK: [&str; 19] = [
-    "review_evidence_missing",
-    "review_evidence_invalid",
-    "validation_evidence_missing",
-    "validation_evidence_invalid",
-    "patch_scope_invalid",
-    "patch_structure_invalid",
-    "partial_selection",
-    "retired_payload_selected",
-    "retired_payload_residue",
-    "vendor_locator_invalid",
-    "payload_locator_invalid",
-    "active_payload_missing",
-    "active_payload_unsafe",
-    "current_vendor_unsafe",
-    "store_runtime_conflict",
-    "vendor_path_missing",
-    "vendor_content_drift",
-    "additive_vendor_collision",
-    "payload_content_drift",
-];
-
-pub(crate) fn canonicalize_findings(findings: &mut Vec<Finding>) {
-    findings.sort_by(|left, right| {
-        finding_rank(&left.code)
-            .cmp(&finding_rank(&right.code))
-            .then_with(|| left.path.cmp(&right.path))
-            .then_with(|| left.code.cmp(&right.code))
-            .then_with(|| left.severity.cmp(&right.severity))
-            .then_with(|| left.message.cmp(&right.message))
-    });
-    findings.dedup();
-}
-
-fn finding_rank(code: &str) -> usize {
-    FINDING_RANK
-        .iter()
-        .position(|candidate| *candidate == code)
-        .unwrap_or(FINDING_RANK.len())
 }
 
 fn digest(bytes: &[u8]) -> String {

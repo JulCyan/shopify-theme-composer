@@ -23,6 +23,47 @@ pub struct Finding {
     pub message: String,
 }
 
+const FINDING_RANK: [&str; 19] = [
+    "review_evidence_missing",
+    "review_evidence_invalid",
+    "validation_evidence_missing",
+    "validation_evidence_invalid",
+    "patch_scope_invalid",
+    "patch_structure_invalid",
+    "partial_selection",
+    "retired_payload_selected",
+    "retired_payload_residue",
+    "vendor_locator_invalid",
+    "payload_locator_invalid",
+    "active_payload_missing",
+    "active_payload_unsafe",
+    "current_vendor_unsafe",
+    "store_runtime_conflict",
+    "vendor_path_missing",
+    "vendor_content_drift",
+    "additive_vendor_collision",
+    "payload_content_drift",
+];
+
+pub(crate) fn canonicalize_findings(findings: &mut Vec<Finding>) {
+    findings.sort_by(|left, right| {
+        finding_rank(&left.code)
+            .cmp(&finding_rank(&right.code))
+            .then_with(|| left.path.cmp(&right.path))
+            .then_with(|| left.code.cmp(&right.code))
+            .then_with(|| left.severity.cmp(&right.severity))
+            .then_with(|| left.message.cmp(&right.message))
+    });
+    findings.dedup();
+}
+
+fn finding_rank(code: &str) -> usize {
+    FINDING_RANK
+        .iter()
+        .position(|candidate| *candidate == code)
+        .unwrap_or(FINDING_RANK.len())
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PatchEvidence {
@@ -120,7 +161,19 @@ where
 pub fn evaluation_to_compact_json(
     evidence: &EvaluationEvidence,
 ) -> Result<String, serde_json::Error> {
-    let mut json = serde_json::to_string(evidence)?;
+    let mut normalized = evidence.clone();
+    normalized.selected_files.sort();
+    normalized.excluded_files.sort();
+    normalized.scope_excluded_files.sort();
+    normalized
+        .patches
+        .sort_by(|left, right| left.patch_id.cmp(&right.patch_id));
+    for patch in &mut normalized.patches {
+        canonicalize_findings(&mut patch.findings);
+    }
+    canonicalize_findings(&mut normalized.findings);
+
+    let mut json = serde_json::to_string(&normalized)?;
     json.push('\n');
     Ok(json)
 }
@@ -476,5 +529,190 @@ mod tests {
                 "\"theme-tree-sha256-v2\",\"materializedRootSha256\":\"root-sha\"}\n"
             )
         );
+    }
+
+    #[test]
+    fn compact_evaluation_canonicalizes_caller_order_without_mutating_input() {
+        let patch = |patch_id: &str, findings: Vec<Finding>| PatchEvidence {
+            patch_id: patch_id.to_owned(),
+            declared_state: "active".to_owned(),
+            placement: Some("overlay-replacement".to_owned()),
+            effective_state: Some("ready".to_owned()),
+            applicable: true,
+            selected: true,
+            materialized: false,
+            reviewed_vendor_hashes: BTreeMap::new(),
+            current_vendor_hashes: BTreeMap::new(),
+            reviewed_payload_hashes: BTreeMap::new(),
+            current_payload_hashes: BTreeMap::new(),
+            findings,
+        };
+        let review_invalid = Finding {
+            severity: "error".to_owned(),
+            code: "review_evidence_invalid".to_owned(),
+            path: String::new(),
+            message: "review evidence invalid".to_owned(),
+        };
+        let vendor_missing = Finding {
+            severity: "warning".to_owned(),
+            code: "vendor_path_missing".to_owned(),
+            path: "templates/a.json".to_owned(),
+            message: "current vendor path is missing".to_owned(),
+        };
+        let vendor_missing_near = Finding {
+            message: "near duplicate retained".to_owned(),
+            ..vendor_missing.clone()
+        };
+        let vendor_locator = Finding {
+            severity: "error".to_owned(),
+            code: "vendor_locator_invalid".to_owned(),
+            path: "templates/b.json".to_owned(),
+            message: "vendor locator invalid".to_owned(),
+        };
+        let payload_locator = Finding {
+            severity: "error".to_owned(),
+            code: "payload_locator_invalid".to_owned(),
+            path: "templates/b.json".to_owned(),
+            message: "payload locator invalid".to_owned(),
+        };
+        let vendor_drift = Finding {
+            severity: "warning".to_owned(),
+            code: "vendor_content_drift".to_owned(),
+            path: "templates/b.json".to_owned(),
+            message: "vendor drift".to_owned(),
+        };
+        let invalid_json = Finding {
+            severity: "error".to_owned(),
+            code: "overlay_json_invalid".to_owned(),
+            path: "templates/a.json".to_owned(),
+            message: "a invalid JSON".to_owned(),
+        };
+        let invalid_json_near = Finding {
+            message: "b invalid JSON".to_owned(),
+            ..invalid_json.clone()
+        };
+
+        let left = EvaluationEvidence {
+            schema_version: 1,
+            store: "alpha-store".to_owned(),
+            purpose: "build".to_owned(),
+            manifest_schema_version: 2,
+            manifest_id: "neutral-overlay".to_owned(),
+            include_mode: "all".to_owned(),
+            registry_schema_version: 2,
+            theme_identity: identity(),
+            review_intent: None,
+            selected_files: vec![
+                "sections/z.liquid".to_owned(),
+                "assets/a.js".to_owned(),
+                "assets/a.js".to_owned(),
+            ],
+            excluded_files: vec!["snippets/z.liquid".to_owned(), "assets/b.js".to_owned()],
+            scope_excluded_files: vec!["templates/z.json".to_owned(), "locales/en.json".to_owned()],
+            patches: vec![
+                patch(
+                    "b-patch",
+                    vec![payload_locator.clone(), vendor_locator.clone()],
+                ),
+                patch(
+                    "a-patch",
+                    vec![
+                        vendor_missing_near.clone(),
+                        vendor_missing.clone(),
+                        review_invalid.clone(),
+                        vendor_missing.clone(),
+                    ],
+                ),
+            ],
+            findings: vec![
+                invalid_json_near.clone(),
+                invalid_json.clone(),
+                vendor_drift.clone(),
+                invalid_json.clone(),
+            ],
+            deliverable: false,
+            materialized_root_hash_algorithm: "theme-tree-sha256-v2".to_owned(),
+            materialized_root_sha256: None,
+        };
+        let right = EvaluationEvidence {
+            selected_files: vec![
+                "assets/a.js".to_owned(),
+                "sections/z.liquid".to_owned(),
+                "assets/a.js".to_owned(),
+            ],
+            excluded_files: vec!["assets/b.js".to_owned(), "snippets/z.liquid".to_owned()],
+            scope_excluded_files: vec!["locales/en.json".to_owned(), "templates/z.json".to_owned()],
+            patches: vec![
+                patch(
+                    "a-patch",
+                    vec![
+                        review_invalid,
+                        vendor_missing.clone(),
+                        vendor_missing_near,
+                        vendor_missing,
+                    ],
+                ),
+                patch("b-patch", vec![vendor_locator, payload_locator]),
+            ],
+            findings: vec![
+                invalid_json.clone(),
+                vendor_drift,
+                invalid_json,
+                invalid_json_near,
+            ],
+            ..left.clone()
+        };
+        let left_before = left.clone();
+        let right_before = right.clone();
+
+        let left_json = evaluation_to_compact_json(&left).expect("serialize left evaluation");
+        let right_json = evaluation_to_compact_json(&right).expect("serialize right evaluation");
+
+        assert_eq!(left_json, right_json);
+        assert_eq!(
+            left_json,
+            concat!(
+                "{\"schemaVersion\":1,\"store\":\"alpha-store\",\"purpose\":\"build\",",
+                "\"manifestSchemaVersion\":2,\"manifestId\":\"neutral-overlay\",",
+                "\"includeMode\":\"all\",\"registrySchemaVersion\":2,",
+                "\"themeIdentity\":{\"name\":\"Neutral Theme\",\"author\":\"Example Author\",",
+                "\"version\":\"1.2.3\",\"sourcePath\":\"src/config/settings_schema.json\",",
+                "\"sourceSha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},",
+                "\"reviewIntent\":null,\"selectedFiles\":[\"assets/a.js\",\"assets/a.js\",",
+                "\"sections/z.liquid\"],\"excludedFiles\":[\"assets/b.js\",\"snippets/z.liquid\"],",
+                "\"scopeExcludedFiles\":[\"locales/en.json\",\"templates/z.json\"],\"patches\":[{",
+                "\"patchId\":\"a-patch\",\"declaredState\":\"active\",",
+                "\"placement\":\"overlay-replacement\",\"effectiveState\":\"ready\",",
+                "\"applicable\":true,\"selected\":true,\"materialized\":false,",
+                "\"reviewedVendorHashes\":{},\"currentVendorHashes\":{},",
+                "\"reviewedPayloadHashes\":{},\"currentPayloadHashes\":{},\"findings\":[{",
+                "\"severity\":\"error\",\"code\":\"review_evidence_invalid\",",
+                "\"message\":\"review evidence invalid\"},{\"severity\":\"warning\",",
+                "\"code\":\"vendor_path_missing\",\"path\":\"templates/a.json\",",
+                "\"message\":\"current vendor path is missing\"},{\"severity\":\"warning\",",
+                "\"code\":\"vendor_path_missing\",\"path\":\"templates/a.json\",",
+                "\"message\":\"near duplicate retained\"}]},{\"patchId\":\"b-patch\",",
+                "\"declaredState\":\"active\",\"placement\":\"overlay-replacement\",",
+                "\"effectiveState\":\"ready\",\"applicable\":true,\"selected\":true,",
+                "\"materialized\":false,\"reviewedVendorHashes\":{},\"currentVendorHashes\":{},",
+                "\"reviewedPayloadHashes\":{},\"currentPayloadHashes\":{},\"findings\":[{",
+                "\"severity\":\"error\",\"code\":\"vendor_locator_invalid\",",
+                "\"path\":\"templates/b.json\",\"message\":\"vendor locator invalid\"},{",
+                "\"severity\":\"error\",\"code\":\"payload_locator_invalid\",",
+                "\"path\":\"templates/b.json\",\"message\":\"payload locator invalid\"}]}],",
+                "\"findings\":[{\"severity\":\"warning\",\"code\":\"vendor_content_drift\",",
+                "\"path\":\"templates/b.json\",\"message\":\"vendor drift\"},{",
+                "\"severity\":\"error\",\"code\":\"overlay_json_invalid\",",
+                "\"path\":\"templates/a.json\",\"message\":\"a invalid JSON\"},{",
+                "\"severity\":\"error\",\"code\":\"overlay_json_invalid\",",
+                "\"path\":\"templates/a.json\",\"message\":\"b invalid JSON\"}],",
+                "\"deliverable\":false,\"materializedRootHashAlgorithm\":",
+                "\"theme-tree-sha256-v2\",\"materializedRootSha256\":null}\n"
+            )
+        );
+        assert_eq!(left_json.bytes().filter(|byte| *byte == b'\n').count(), 1);
+        assert_eq!(left_json.as_bytes().last(), Some(&b'\n'));
+        assert_eq!(left, left_before);
+        assert_eq!(right, right_before);
     }
 }

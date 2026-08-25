@@ -3,8 +3,7 @@
 use super::manifest::{IncludeMode, OverlaySelection, select_overlay};
 use super::patch_evaluator::{
     FrozenPatchCurrentState, FrozenPathObservation, PatchAssessment, PatchEffectiveState,
-    PatchObjectResolver, canonicalize_findings, evaluate_patch_current_state,
-    resolve_patch_authority,
+    PatchObjectResolver, evaluate_patch_current_state, resolve_patch_authority,
 };
 use super::patch_registry::{DeclaredState, Patch, Placement};
 use super::review_evidence::freeze_patch_review_evidence;
@@ -13,6 +12,7 @@ use super::tree::{
 };
 use crate::evidence::{
     CheckEvidence, EvaluationEvidence, Finding, OverlayGovernance, PatchEvidence, ThemeIdentity,
+    canonicalize_findings,
 };
 use crate::external::git::{
     GitError, GitObjectError, GitObjectResolver, RepositoryIdentity, ResolvedPayloadBlob,

@@ -2,10 +2,10 @@
 
 ## 状态
 
-- 状态：完成，等待本地提交后的 controller readback。
+- 状态：Task 1C2 与 fix round 1/5 完成，等待本地提交后的 controller readback。
 - 实施范围：Task 1C2 immutable composition plan / no-intent gate / typed evidence / two-view integration。
 - 基线：修改前 isolated full suite 为 `220 passed; 0 failed`。
-- 最终：focused `58/58`；isolated full suite `236/236`；format、strict Clippy、diff-check 均通过。
+- 最终：fix focused GREEN；isolated full suite `237/237`；format、strict Clippy、diff-check 均通过。
 - Active OpenSpec Task 1.1–1.5 checkbox 未修改。
 - 未实现 Task 1D review intent、`review-only` 或 review-only materialization；未进入 Task 1E 全切片 mutation/checkbox close。
 - 未修改 materialization transaction/recovery、dev、Python、README、LICENSE 或 OpenSpec artifact。
@@ -54,12 +54,13 @@ Crate-internal integration：
 - `EvaluationEvidence.patches` 从 `Vec<serde_json::Value>` 改为 `Vec<PatchEvidence>`。
 - `review_intent` 改为 `Option<String>`，本单元始终为 `None`。
 - empty `Finding.path` 在 JSON 中省略；非空 path 保留。
-- 新增 `evaluation_to_compact_json()`：单行 JSON + exactly one final LF。
+- `evaluation_to_compact_json()` clone 后规范化三个 selection arrays、patch rows、每个 patch findings 与 top-level findings，再输出单行 JSON + exactly one final LF；不改变 caller，也不对 selection arrays 发明 dedup。
+- 唯一 canonical finding rank/dedup helper 窄化保留为 `pub(crate)`；`BTreeMap` ordering 与 struct field order 不变。
 - existing outer pretty JSON 保持 two-space + exactly one final LF，不含 owners / `repository_hygiene`。
 
 ### `src/composition/patch_evaluator.rs`
 
-- 将唯一 canonical finding helper `canonicalize_findings` 窄化暴露为 `pub(crate)`，plan 不复制 rank table。
+- 唯一 canonical finding helper 迁至 `evidence` 模块；evaluator 与 plan 复用同一 crate-private helper，不复制第二份 rank table。
 
 ### `src/external/git.rs`
 
@@ -231,3 +232,85 @@ Task 1E：
 - `Cannot Claim`：未运行 non-Unix runtime。
 - `Cannot Claim`：未运行真实 Shopify、auth/credentials/`.env`、network/remote、push/merge/rebase、deploy、readback、Connector、Preview、Publish 或 Live。
 - `Cannot Claim`：未实现或验收 Task 1D review intent/review-only，未完成 Task 1E 全切片 closure/checkbox close。
+
+## Fix round 1/5 — canonical compact evaluation JSON
+
+### Review finding 与修正
+
+- Independent review I1 已修正：public compact serializer 不再保留 caller traversal order。
+- Serializer clone `EvaluationEvidence` 后排序 `selectedFiles`、`excludedFiles`、`scopeExcludedFiles`，保留 array duplicates；按 `patchId` 排序 patch rows；用唯一 finding rank/dedup helper 规范化每个 patch findings 与 top-level findings。
+- 唯一 `FINDING_RANK` 与 `canonicalize_findings` 从 evaluator 窄化迁至 `evidence`；evaluator、plan 与 serializer 共用，public API 未扩大。
+- `BTreeMap` ordering、struct field declaration/wire order、schema、purpose、nullable fields 与 exactly-one-LF contract 未改变。
+
+### Fix TDD：真实 RED 与 GREEN
+
+Production 修正前新增 exact focused test：
+
+```sh
+cargo test evidence::tests::compact_evaluation_canonicalizes_caller_order_without_mutating_input -- --exact --nocapture
+```
+
+真实 RED：exit `101`，`0 passed; 1 failed`；两份语义等价但 caller order 不同的 compact JSON bytes 不相等。失败来自 serializer 未规范化 caller order，不是 compile error 或 fixture error。
+
+最小 GREEN 后同一命令：exit `0`，`1 passed; 0 failed`。Fixture 同时覆盖：
+
+- 三个 shuffled selection arrays，且 duplicate selection value 保留；
+- 两个 reverse-`patchId` rows；
+- shuffled per-patch/top-level findings；
+- exact duplicate finding 删除与 near duplicate finding 保留；
+- 完整 hand-derived compact JSON literal、单行与 exactly one final LF；
+- 两个 caller values 序列化前后均 `Eq`，证明未被修改。
+
+共享 rank/dedup regression：
+
+```sh
+cargo test composition::patch_evaluator::tests::canonicalizes_shuffled_full_rank_and_preserves_near_duplicates -- --exact --nocapture
+# 1 passed; 0 failed
+```
+
+Focused restoration readback：
+
+- `cargo test evidence::tests:: -- --nocapture`：`21/21`；该 filter 同时匹配 review-evidence tests。
+- `cargo test composition::plan::tests:: -- --nocapture`：`34/34`。
+
+### Fix semantic mutation evidence
+
+每个 code mutant 均用 `apply_patch` 单点注入，运行 exact focused serializer test，观察 exit `101` / `0 passed; 1 failed` 后立即反向 `apply_patch` 恢复：
+
+| # | 注入点 | Killer | 结果 |
+| ---: | --- | --- | --- |
+| 1 | 跳过三个 selection arrays 的排序 | `compact_evaluation_canonicalizes_caller_order_without_mutating_input` | killed，caller-order bytes mismatch；已恢复 |
+| 2 | 跳过 patch rows 的 `patchId` 排序 | 同上 | killed，patch-order bytes mismatch；已恢复 |
+| 3 | 跳过 per-patch findings canonicalize/dedup | 同上 | killed，finding order/duplicate mismatch；已恢复 |
+| 4 | 跳过 top-level findings canonicalize/dedup | 同上 | killed，finding order/duplicate mismatch；已恢复 |
+
+Input immutability probe：exact test 在两次 serialization 前分别 clone 两个 caller values，随后断言两者与 snapshots 完全相等。API 接受 `&EvaluationEvidence`，不存在不扩大 unsafe/public boundary 的安全 caller-mutation production 注入点；该 probe 是 brief 允许的 equivalent input-immutability proof，GREEN。总计 `4/4` code mutants killed + `1/1` input probe，所有注入点均已恢复。
+
+恢复扫描只找到一份 rank/dedup 实现：`src/evidence.rs` 中一份 `FINDING_RANK`、一份 `canonicalize_findings`、一份 private `finding_rank`。
+
+### Fix isolated gates
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --all-targets --all-features
+git diff --check
+```
+
+结果：
+
+- format：PASS
+- strict Clippy：PASS，0 warnings/errors
+- full tests：`237 passed; 0 failed`
+  - lib：205
+  - CLI contract：6
+  - materialization contract：10
+  - project contract：16
+- diff-check：PASS
+
+### Fix commit 与边界
+
+- Exact message：`fix(evidence): 规范化评估序列化`
+- SHA 由 controller 在 local commit 成功后执行 `git rev-parse HEAD` readback；报告不预填尚未存在的 object ID，也不为回填 SHA 创建第二个 docs commit。
+- Active OpenSpec checkboxes 未编辑；Task 1D review intent/review-only 与 Task 1E 未开始；public API、materialization transaction/recovery 与 dev 未扩大或修改。
+- 未访问真实 Git repository/Git objects、Shopify、network、remote、credentials、`.env` 或 forbidden workbench；未执行 push/merge/rebase/deploy/publish。
