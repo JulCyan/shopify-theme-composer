@@ -44,7 +44,7 @@
 ## 6. Worktree v2 Development lifecycle
 
 - [x] 6.1 用`worktree_v2.json`写RED version/id/context/prefix/Unicode-limit/unknown/trailing/symlink/corrupt contracts；精确断言new/existing atomic replace后均为`0644`、parent requested `0755`、temp rename前chmod/sync/close与pre-rename identity-proven cleanup，并以保留existing `0600` mode mutant证明RED。
-- [ ] 6.2 写RED state-before-port、second-write、base precedence、256 circular probe、explicit unavailable/exhausted state retention。
+- [x] 6.2 写RED state-before-port、second-write、base precedence、256 circular probe、explicit unavailable/exhausted state retention。
 - [ ] 6.3 实现target declaration→lookup→optional push→append ID→dev与manual exact-id guidance；state保留、zero automatic delete、zero legacy discovery/migration。
 - [ ] 6.4 Mutants覆盖remote-before-safe-state、unconditional push/delete、legacy fallback与port failure删除state。
 
