@@ -6,11 +6,11 @@
 
 ## 1. Composition v2 patch、intent 与 immutable plan prerequisite
 
-- [ ] 1.1 先写RED Rust tests冻结JSON-only registry/evidence exact fields、duplicate/unknown/null/trailing rejection、placement/scope/selection/applicability、state precedence与marker规则。
-- [ ] 1.2 先写RED fake-Git tests冻结4 startup + 3 vendor + 2 payload argv/env/order、SHA-1/256、repo identity与whole-run cancellation；实现local read-only resolver/evaluator，不shell、不remote。
-- [ ] 1.3 先写RED two-view/intent tests：no-intent blocked、selected/unselected applicable review-only、nonapplicable no-target、invalid dominates、current frozen payload、review owner nonwritable、store precedence。
+- [ ] 1.1 先写RED Rust tests冻结JSON-only registry/evidence exact fields、`patches` array、nonempty `changes|validationEvidence`、top-level evidence canonical `ops/...|specs/...` path与same-array no-duplicate path/ref、patch scope subset manifest scope、duplicate/unknown/null/trailing rejection、placement/selection/applicability、state precedence与marker规则。
+- [ ] 1.2 先写RED fake-Git tests冻结4 startup + 3 vendor + 2 payload argv/env/order、SHA-1/256、repo identity与whole-run cancellation；vendor `ls-tree`必须exact requested path、blob、mode `100644|100755`，payload object必须direct blob；实现local read-only resolver/evaluator，不shell、不remote。
+- [ ] 1.3 先写RED current→replacement regression与two-view/intent tests：保留check JSON stdout-only/status0/common registry/theme/allowed-roots/selection/findings/hash fields与`repository_hygiene` exclusion、three early/control error envelopes、first-build stdout/status0、precommit failure status1/stage/recovery guidance；新增no-intent blocked、selected/unselected applicable review-only、nonapplicable no-target、invalid dominates、current frozen payload、review owner nonwritable、store precedence。
 - [ ] 1.4 实现MODIFIED composition最小功能：build optional intent、review-only仅store-scoped `.runtime`且non-deliverable；check无flag，normal build replacement不变。
-- [ ] 1.5 Mutation必须杀死intent-as-no-op/always-error、intent requires selected、intent bypass invalid、input reread、Git reviewed bytes替代current bytes、review write dist/remote；全部composition gates GREEN后才能进入Task 2的dev consumer。
+- [ ] 1.5 Mutation必须杀死zero-change patch、non-array patches、patch scope越过manifest、top-level evidence arbitrary/duplicate ref、vendor ls-tree wrong path/type/mode、check success缺少current common/output field或新增`repository_hygiene`、build success/failure丢失status/stage/guidance、intent-as-no-op/always-error、intent requires selected、intent bypass invalid、input reread、Git reviewed bytes替代current bytes、review write dist/remote；全部composition gates GREEN后才能进入Task 2的dev consumer。
 
 ## 2. CLI、platform 与 exact Plan serialization
 
@@ -43,7 +43,7 @@
 
 ## 6. Worktree v2 Development lifecycle
 
-- [ ] 6.1 用`worktree_v2.json`写RED version/id/context/prefix/Unicode-limit/unknown/trailing/mode/symlink/corrupt contracts。
+- [ ] 6.1 用`worktree_v2.json`写RED version/id/context/prefix/Unicode-limit/unknown/trailing/symlink/corrupt contracts；精确断言new/existing atomic replace后均为`0644`、parent requested `0755`、temp rename前chmod/sync/close与pre-rename identity-proven cleanup，并以保留existing `0600` mode mutant证明RED。
 - [ ] 6.2 写RED state-before-port、second-write、base precedence、256 circular probe、explicit unavailable/exhausted state retention。
 - [ ] 6.3 实现target declaration→lookup→optional push→append ID→dev与manual exact-id guidance；state保留、zero automatic delete、zero legacy discovery/migration。
 - [ ] 6.4 Mutants覆盖remote-before-safe-state、unconditional push/delete、legacy fallback与port failure删除state。

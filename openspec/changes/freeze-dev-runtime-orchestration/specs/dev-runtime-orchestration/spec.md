@@ -258,7 +258,7 @@ List/push parser SHALL 各执行一次typed deserialize且不EOF/end check；fir
 
 系统 SHALL 只使用state path exact `<root>/.runtime/shopify/worktree-dev.json`与bytes fixture `tests/fixtures/dev_contract/worktree_v2.json`。JSON field order为`version,id,development_context`,optional `ports`，two-space+LF；unknown fields accepted，trailing JSON rejected。Version exact2；id exact32 lowercase hex；identity/env/context prefixes分别first16/first12/first6。Context exact `Development (<first6>-<safe-first-host-label>)`，safe Unicode letter/number/mark/hyphen，fallback unknown，≤50 Unicode runes。
 
-New state在port selection前先atomic-write identity/context，port选定后二次write；existing state一次update write。Explicit unavailable或auto exhausted可保留valid no-ports state。Writer与TOML相同current safe single-file identity boundary，state symlink/unsafe required startup artifact在任何remote前fatal。
+New state在port selection前先atomic-write identity/context，port选定后二次write；existing state一次update write。Explicit unavailable或auto exhausted可保留valid no-ports state。Worktree state使用独立exact writer contract：new或existing destination成功atomic replace后的final mode均 MUST exact `0644`，parent directory requested `0755`；same-directory temp在rename前write all bytes、chmod `0644`、sync、close，pre-rename failure只清理identity-proven temp。Writer不保留existing `0600` mode，不fsync parent directory，也不声称host-crash/power-loss durability。State path仍复用current safe single-file capability/identity boundary；state symlink/unsafe required startup artifact在任何remote前fatal。
 
 Base port precedencebuilt-in9296→positive registry default→positive store override。Explicit nonzero范围1..65535并point-in-time TCP4 bind `127.0.0.1`；auto window=`min(256,65535-base+1)`，cached port仅在window内复用，否则从`base + first8hex % window`开始circular probe首个available。
 
@@ -268,6 +268,7 @@ Live顺序为target declaration flush→list exact context→optional push→app
 - **GIVEN** deterministic synthetic id/context/port
 - **WHEN** create state
 - **THEN** first write先于port probe，second记录port且final bytes等于fixture
+- **THEN** new与existing destination成功后mode均exact `0644`，parent requested `0755`
 
 #### Scenario: port failure retains state
 - **GIVEN** explicit unavailable或window exhausted
