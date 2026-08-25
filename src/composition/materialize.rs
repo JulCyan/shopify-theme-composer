@@ -2,7 +2,7 @@
 
 use super::plan::{CompositionPlan, MaterializedOwner, PreflightStatus};
 #[cfg(unix)]
-use super::tree::{FrozenFile, TreeKind, freeze_opened_tree};
+use super::tree::{FrozenFile, OpenedTreeScan, TreeKind, freeze_opened_tree};
 #[cfg(unix)]
 use cap_std::ambient_authority;
 #[cfg(unix)]
@@ -1577,18 +1577,7 @@ fn materialize_preserving_unix(
         .filter(|file| !managed.contains_key(&file.path))
         .cloned()
         .collect::<Vec<_>>();
-    if let Err(context) = write_frozen_files(&target, &parent, &lock, &stage, &unmanaged, false) {
-        return Err(preserving_precommit_failure(
-            MaterializationStage::StageWrite,
-            format!("merge unmanaged runtime into stage: {context}"),
-            &target,
-            &parent,
-            &lock,
-            Some(&stage),
-            None,
-        ));
-    }
-    let desired_files = match scan_transaction_directory(&parent, &stage, &stage.name) {
+    let expected_files = match canonical_preserving_inventory(plan.files(), &unmanaged) {
         Ok(files) => files,
         Err(context) => {
             return Err(preserving_precommit_failure(
@@ -1602,13 +1591,12 @@ fn materialize_preserving_unix(
             ));
         }
     };
-    let desired = frozen_files_by_path(&desired_files);
-    let desired_hash = match super::tree::root_hash(&desired_files) {
+    let desired_hash = match super::tree::root_hash(&expected_files) {
         Ok(hash) => hash,
         Err(error) => {
             return Err(preserving_precommit_failure(
                 MaterializationStage::StageSeal,
-                format!("hash merged preserving stage: {error}"),
+                format!("hash expected preserving inventory: {error}"),
                 &target,
                 &parent,
                 &lock,
@@ -1617,6 +1605,31 @@ fn materialize_preserving_unix(
             ));
         }
     };
+    if let Err(context) = write_frozen_files(&target, &parent, &lock, &stage, &unmanaged, false) {
+        return Err(preserving_precommit_failure(
+            MaterializationStage::StageWrite,
+            format!("merge unmanaged runtime into stage: {context}"),
+            &target,
+            &parent,
+            &lock,
+            Some(&stage),
+            None,
+        ));
+    }
+    if let Err(context) =
+        verify_preserving_merged_stage(&parent, &stage, &expected_files, &desired_hash)
+    {
+        return Err(preserving_precommit_failure(
+            MaterializationStage::StageSeal,
+            context,
+            &target,
+            &parent,
+            &lock,
+            Some(&stage),
+            None,
+        ));
+    }
+    let desired = frozen_files_by_path(&expected_files);
     let changed_paths = preserving_changed_paths(plan.files(), &prior);
     let prior_changed = changed_paths
         .iter()
@@ -1780,7 +1793,7 @@ fn materialize_preserving_unix(
             &target.output_name,
         )
     })
-    .and_then(|()| scan_runtime_matches(&runtime, &desired_files, &desired_hash))
+    .and_then(|()| scan_runtime_matches(&runtime, &expected_files, &desired_hash))
     .and_then(|()| {
         verify_preserving_transaction(
             &parent,
@@ -1838,6 +1851,23 @@ fn frozen_files_by_path(files: &[FrozenFile]) -> BTreeMap<String, FrozenFile> {
         .cloned()
         .map(|file| (file.path.clone(), file))
         .collect()
+}
+
+#[cfg(unix)]
+fn canonical_preserving_inventory(
+    managed: &[FrozenFile],
+    unmanaged: &[FrozenFile],
+) -> Result<Vec<FrozenFile>, String> {
+    let mut expected = BTreeMap::new();
+    for file in managed.iter().chain(unmanaged) {
+        if expected.insert(file.path.clone(), file.clone()).is_some() {
+            return Err(format!(
+                "duplicate path in expected preserving inventory: {}",
+                file.path
+            ));
+        }
+    }
+    Ok(expected.into_values().collect())
 }
 
 #[cfg(unix)]
@@ -1921,12 +1951,30 @@ fn scan_transaction_directory(
     parent: &ParentContext,
     directory: &StageObject,
     name: &OsStr,
-) -> Result<Vec<FrozenFile>, String> {
+) -> Result<OpenedTreeScan, String> {
     directory.verify_at(parent, name)?;
     let scan = freeze_opened_tree(&directory.directory, TreeKind::Source)
         .map_err(|error| format!("scan transaction directory: {error}"))?;
     directory.verify_at(parent, name)?;
-    Ok(scan.tree.files)
+    Ok(scan)
+}
+
+#[cfg(unix)]
+fn verify_preserving_merged_stage(
+    parent: &ParentContext,
+    stage: &StageObject,
+    expected: &[FrozenFile],
+    expected_hash: &str,
+) -> Result<(), String> {
+    let scan = scan_transaction_directory(parent, stage, &stage.name)?;
+    if scan.tree.files != expected {
+        return Err("merged preserving stage differs from immutable expected inventory".to_owned());
+    }
+    if scan.tree.root_sha256.as_deref() != Some(expected_hash) {
+        return Err("merged preserving stage hash differs from expected inventory".to_owned());
+    }
+    verify_exact_artifact_modes(&stage.directory, expected, &scan.directories)?;
+    stage.verify_at(parent, &stage.name)
 }
 
 #[cfg(unix)]
@@ -1935,8 +1983,8 @@ fn verify_recovery_snapshot(
     recovery: &StageObject,
     expected: &[FrozenFile],
 ) -> Result<(), String> {
-    let files = scan_transaction_directory(parent, recovery, &recovery.name)?;
-    if files != expected {
+    let scan = scan_transaction_directory(parent, recovery, &recovery.name)?;
+    if scan.tree.files != expected {
         return Err("recovery snapshot differs from frozen prior files".to_owned());
     }
     Ok(())
@@ -3097,7 +3145,7 @@ fn seal_and_compare(
             plan.root_sha256()
         ));
     }
-    verify_exact_artifact_modes(&stage.directory, plan, &scanned.directories)?;
+    verify_exact_artifact_modes(&stage.directory, plan.files(), &scanned.directories)?;
     stage.verify_at(parent, published_name)
 }
 
@@ -3120,7 +3168,7 @@ fn expected_artifact_directories(plan: &CompositionPlan) -> Vec<String> {
 #[cfg(unix)]
 fn verify_exact_artifact_modes(
     stage: &Dir,
-    plan: &CompositionPlan,
+    files: &[FrozenFile],
     directories: &[String],
 ) -> Result<(), String> {
     for directory in directories {
@@ -3132,7 +3180,7 @@ fn verify_exact_artifact_modes(
             return Err(format!("{directory}: artifact directory mode is not 0755"));
         }
     }
-    for file in plan.files() {
+    for file in files {
         let metadata = stage
             .symlink_metadata(&file.path)
             .map_err(|error| format!("{}: inspect artifact mode: {error}", file.path))?;
@@ -4928,6 +4976,101 @@ stores:
             assert!(moved.exists());
             assert!(transaction_paths(&fixture.root.join(".runtime/theme")).is_empty());
         }
+    }
+
+    fn assert_post_seal_managed_bytes_mutation_fails(relative: &str, existing: bool) {
+        let fixture = Fixture::new();
+        let plan = fixture.dev_plan();
+        let output = fixture.runtime_output();
+        fixture.seed_runtime_from_plan(&plan);
+        let runtime_path = output.join(relative);
+        if existing {
+            fs::write(&runtime_path, b"prior-managed\n").expect("seed changed managed runtime");
+        } else {
+            fs::remove_file(&runtime_path).expect("remove managed runtime for addition");
+        }
+        let before = freeze_tree(&output, TreeKind::Source).expect("freeze prior runtime");
+        let relative = relative.to_owned();
+
+        let error = materialize_preserving_with_hook(&plan, &output, move |point, paths| {
+            if point == TransactionHookPoint::AfterPreservingSnapshot {
+                let stage = paths.stage.as_ref().expect("snapshot hook has stage path");
+                fs::write(stage.join(&relative), b"post-seal-mutated\n")
+                    .expect("mutate sealed managed stage bytes");
+            }
+            Ok(())
+        })
+        .expect_err("post-seal managed bytes cannot become desired authority");
+
+        assert!(matches!(error, MaterializationError::Failed { .. }));
+        assert_eq!(error.stage(), Some(MaterializationStage::StageSeal));
+        assert!(!error.committed());
+        assert!(error.committed_outcome().is_none());
+        assert!(error.recovery_paths().is_empty());
+        assert_eq!(
+            freeze_tree(&output, TreeKind::Source).expect("freeze unchanged runtime"),
+            before
+        );
+        assert!(transaction_paths(&fixture.root.join(".runtime/theme")).is_empty());
+    }
+
+    #[test]
+    fn preserving_rejects_post_seal_changed_managed_bytes() {
+        assert_post_seal_managed_bytes_mutation_fails("layout/theme.liquid", true);
+    }
+
+    #[test]
+    fn preserving_rejects_post_seal_added_managed_bytes() {
+        assert_post_seal_managed_bytes_mutation_fails("config/settings_schema.json", false);
+    }
+
+    fn assert_post_seal_managed_mode_mutation_fails(mutated_mode: u32) {
+        let fixture = Fixture::new();
+        let plan = fixture.dev_plan();
+        let output = fixture.runtime_output();
+        fixture.seed_runtime_from_plan(&plan);
+        write(&output, "layout/theme.liquid", b"prior-theme\n");
+        let before = freeze_tree(&output, TreeKind::Source).expect("freeze prior runtime");
+
+        let error = materialize_preserving_with_hook(&plan, &output, move |point, paths| {
+            if point == TransactionHookPoint::AfterPreservingSnapshot {
+                let stage = paths.stage.as_ref().expect("snapshot hook has stage path");
+                let managed = stage.join("layout/theme.liquid");
+                fs::set_permissions(&managed, fs::Permissions::from_mode(mutated_mode))
+                    .expect("mutate sealed managed physical mode");
+                assert_eq!(
+                    fs::metadata(&managed)
+                        .expect("inspect mutated managed stage mode")
+                        .permissions()
+                        .mode()
+                        & 0o7777,
+                    mutated_mode
+                );
+            }
+            Ok(())
+        })
+        .expect_err("same-Git-class physical mode drift must fail precommit");
+
+        assert!(matches!(error, MaterializationError::Failed { .. }));
+        assert_eq!(error.stage(), Some(MaterializationStage::StageSeal));
+        assert!(!error.committed());
+        assert!(error.committed_outcome().is_none());
+        assert!(error.recovery_paths().is_empty());
+        assert_eq!(
+            freeze_tree(&output, TreeKind::Source).expect("freeze unchanged runtime"),
+            before
+        );
+        assert!(transaction_paths(&fixture.root.join(".runtime/theme")).is_empty());
+    }
+
+    #[test]
+    fn preserving_rejects_post_seal_managed_physical_mode_drift() {
+        assert_post_seal_managed_mode_mutation_fails(0o600);
+    }
+
+    #[test]
+    fn preserving_rejects_post_seal_managed_special_mode_drift() {
+        assert_post_seal_managed_mode_mutation_fails(0o1644);
     }
 
     #[test]
