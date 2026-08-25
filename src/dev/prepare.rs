@@ -24,6 +24,7 @@ pub fn plan_runtime_hydration(options: &DevOptions) -> Result<HydrationPlan, Dev
 
 pub(super) struct HydrationContext {
     pub(super) project_root: PathBuf,
+    pub(super) shopify_store: String,
     pub(super) runtime_root: PathBuf,
     pub(super) hydration: HydrationPlan,
 }
@@ -33,6 +34,7 @@ pub(super) fn plan_runtime_context(options: &DevOptions) -> Result<HydrationCont
     let resolved = resolve_local_inputs(&options)?;
     Ok(HydrationContext {
         project_root: resolved.root,
+        shopify_store: resolved.project.store.shopify_store,
         runtime_root: resolved.runtime_root,
         hydration: resolved.hydration,
     })

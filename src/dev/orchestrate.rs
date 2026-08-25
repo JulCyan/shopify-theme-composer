@@ -2,12 +2,16 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use crate::external::shopify::{PullCommand, run_pull};
+
 use super::prepare::plan_runtime_context;
 use super::{DevError, DevOptions, DevPlan, DevWarning};
 
 pub(super) struct HydrationInvocation {
     pub(super) project_root: PathBuf,
+    pub(super) shopify_store: String,
     pub(super) runtime_root: PathBuf,
+    #[cfg(test)]
     pub(super) command: Vec<String>,
 }
 
@@ -17,15 +21,18 @@ pub(crate) fn run(
     stderr: &mut impl Write,
 ) -> Result<DevPlan, DevError> {
     run_with(options, stdout, stderr, super::prepare, |invocation| {
-        Err(DevError::new(
-            "dev-runtime-hydration-deferred",
-            format!(
-                "Shopify theme pull execution is deferred to the process-adapter slice: cwd={} runtime={} argv=shopify {}",
-                invocation.project_root.display(),
-                invocation.runtime_root.display(),
-                invocation.command.join(" ")
-            ),
+        let status = run_pull(&PullCommand::new(
+            &invocation.project_root,
+            &invocation.shopify_store,
+            &invocation.runtime_root,
         ))
+        .map_err(|error| {
+            DevError::new(
+                "dev-runtime-hydration-start-failed",
+                format!("start Shopify theme pull: {error}"),
+            )
+        })?;
+        Ok(status.code().unwrap_or(1))
     })
 }
 
@@ -55,7 +62,9 @@ where
 
         let invocation = HydrationInvocation {
             project_root: initial.project_root.clone(),
+            shopify_store: initial.shopify_store.clone(),
             runtime_root: initial.runtime_root.clone(),
+            #[cfg(test)]
             command: initial.hydration.command().to_vec(),
         };
         match hydrate(&invocation) {
@@ -65,7 +74,8 @@ where
                     "dev-runtime-hydration-failed",
                     &initial.runtime_root,
                     format!("Shopify theme pull exited with status {status}"),
-                ));
+                )
+                .with_exit_code(status));
             }
             Err(error) => {
                 return Err(error.with_context(format!(

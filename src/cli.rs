@@ -11,11 +11,15 @@ use crate::composition::materialize::{MaterializationError, MaterializationOutco
 use crate::composition::plan::{
     CompositionPurpose, inspect_composition_for_purpose, inspect_composition_with_review_intent,
 };
+#[cfg(not(unix))]
+use crate::dev::DevError;
 #[cfg(unix)]
 use crate::dev::orchestrate_dev;
+#[cfg(unix)]
+use crate::dev::run_dev_lifecycle;
 use crate::dev::{
-    DevArguments, DevError, PlatformSupport, render_dev_live_declaration, render_dev_plan_human,
-    render_dev_plan_json, run_dev_boundary, truncate_dev_arguments,
+    DevArguments, PlatformSupport, render_dev_plan_human, render_dev_plan_json, run_dev_boundary,
+    truncate_dev_arguments,
 };
 use crate::evidence::{pre_report_evidence, to_pretty_json};
 
@@ -190,24 +194,25 @@ fn run_dev(arguments: DevArguments, stdout: &mut impl Write, stderr: &mut impl W
             0
         }
         Ok(plan) => {
-            let rendered = render_dev_live_declaration(&plan, watch);
-            if stdout.write_all(rendered.as_bytes()).is_err() || stdout.flush().is_err() {
-                let _ = writeln!(
-                    stderr,
-                    "error: dev-output-failed: write or flush live dev declaration"
-                );
-                return 1;
+            #[cfg(unix)]
+            {
+                match run_dev_lifecycle(plan, watch, stdout) {
+                    Ok(()) => 0,
+                    Err(error) => {
+                        let _ = writeln!(stderr, "error: {error}");
+                        error.exit_code()
+                    }
+                }
             }
-            let error = DevError::new(
-                "dev-family-deferred",
-                "Shopify theme dev execution is deferred to the process-adapter slice",
-            );
-            let _ = writeln!(stderr, "error: {error}");
-            1
+            #[cfg(not(unix))]
+            {
+                let _ = (plan, watch);
+                1
+            }
         }
         Err(error) => {
             let _ = writeln!(stderr, "error: {error}");
-            1
+            error.exit_code()
         }
     }
 }

@@ -280,6 +280,28 @@ fn four_families_preserve_exact_argv_cwd_environment_and_stdio() {
             true,
         ),
         (
+            "dev-unique",
+            vec![
+                "theme".into(),
+                "dev".into(),
+                "--environment".into(),
+                "alpha-preview".into(),
+                "--path".into(),
+                String::new(),
+                "--nodelete".into(),
+                "--theme-editor-sync".into(),
+                "--port".into(),
+                "9296".into(),
+                "--live-reload".into(),
+                "hot-reload".into(),
+                "--no-color".into(),
+                "--theme".into(),
+                "424242".into(),
+            ],
+            "s:shopify-theme-composer|r:dev-hot-reload",
+            true,
+        ),
+        (
             "list",
             vec![
                 "theme".into(),
@@ -331,13 +353,18 @@ fn four_families_preserve_exact_argv_cwd_environment_and_stdio() {
             expected_record(&fixture, &args, ids, scenario),
             "{scenario} record"
         );
+        let family = if scenario == "dev-unique" {
+            "dev"
+        } else {
+            scenario
+        };
         assert_eq!(
-            String::from_utf8_lossy(&output.stdout).contains(&format!("fake-stdout-{scenario}")),
+            String::from_utf8_lossy(&output.stdout).contains(&format!("fake-stdout-{family}")),
             inherits_stdout,
             "{scenario} stdout inheritance"
         );
         assert!(
-            String::from_utf8_lossy(&output.stderr).contains(&format!("fake-stderr-{scenario}")),
+            String::from_utf8_lossy(&output.stderr).contains(&format!("fake-stderr-{family}")),
             "{scenario} stderr must be inherited"
         );
     }
@@ -489,6 +516,18 @@ fn shopify_process_child_entry() {
             &runtime_root,
             9296,
             "hot-reload",
+        ))
+        .and_then(|mut child| child.wait())
+        .map(|status| {
+            assert_eq!(status.code(), Some(0));
+        }),
+        "dev-unique" => spawn_dev(&DevCommand::for_resolved_development_theme(
+            &project_root,
+            "alpha-preview",
+            &runtime_root,
+            9296,
+            "hot-reload",
+            "424242",
         ))
         .and_then(|mut child| child.wait())
         .map(|status| {

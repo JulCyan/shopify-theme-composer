@@ -395,12 +395,12 @@ fn public_dry_json_failures_emit_zero_partial_plan_and_zero_shopify() {
 }
 
 #[test]
-fn public_missing_live_stops_at_flushed_hydration_family_without_executing_shopify() {
+fn public_missing_live_preserves_positive_pull_exit_after_flushed_declaration() {
     let fixture = CliProjectFixture::new();
 
     let output = fixture.run(&[]);
 
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(97));
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
         format!(
@@ -409,10 +409,7 @@ fn public_missing_live_stops_at_flushed_hydration_family_without_executing_shopi
         )
     );
     let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(
-        stderr.contains("dev-runtime-hydration-deferred"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("dev-runtime-hydration-failed"), "{stderr}");
     assert!(
         stderr.contains(fixture.runtime().to_str().unwrap()),
         "{stderr}"
@@ -422,11 +419,14 @@ fn public_missing_live_stops_at_flushed_hydration_family_without_executing_shopi
     assert!(stderr.contains("retry"), "{stderr}");
     assert!(fixture.root.join("shopify.theme.toml").is_file());
     assert!(!fixture.runtime().exists());
-    fixture.assert_zero_shopify();
+    assert_eq!(
+        fs::read_to_string(&fixture.shopify_log).unwrap(),
+        "unexpected shopify call"
+    );
 }
 
 #[test]
-fn public_existing_live_flushes_exact_plan_and_target_before_deferred_dev_family() {
+fn public_existing_watch_flushes_exact_plan_and_target_before_failing_closed() {
     let fixture = CliProjectFixture::new();
     write_cli_fixture(&fixture.runtime(), "assets/unmanaged.js", b"unmanaged\n");
 
@@ -443,7 +443,7 @@ dev target: store=alpha-store role=development environment=dev-alpha-store conte
         ),
         "stderr={stderr}"
     );
-    assert!(stderr.contains("dev-family-deferred"), "{stderr}");
+    assert!(stderr.contains("dev-watch-deferred"), "{stderr}");
     assert_eq!(
         fs::read(fixture.runtime().join("assets/unmanaged.js")).unwrap(),
         b"unmanaged\n"

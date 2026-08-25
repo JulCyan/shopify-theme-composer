@@ -769,5 +769,206 @@ class CompositionCliBlackBoxTests(unittest.TestCase):
         self.assertEqual(self.sandbox.shopify_calls(), [])
 
 
+class DevLifecycleCliBlackBoxTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.sandbox = CompositionSandbox()
+        self.sandbox.install_unique_dev_contract_inputs()
+        self.expected_shopify_calls = 0
+
+    def tearDown(self) -> None:
+        try:
+            calls = self.sandbox.shopify_calls()
+            self.assertEqual(len(calls), self.expected_shopify_calls, calls)
+            self.assertNotIn("delete", [call["argv"][1] for call in calls])
+        finally:
+            self.sandbox.close()
+
+    def free_port(self) -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.bind(("127.0.0.1", 0))
+            return listener.getsockname()[1]
+
+    def install_existing_runtime(self) -> Path:
+        runtime = self.sandbox.root / ".runtime" / "shopify" / "alpha-store"
+        (runtime / "assets").mkdir(parents=True)
+        (runtime / "assets" / "unmanaged.txt").write_text(
+            "unmanaged\n", encoding="utf-8"
+        )
+        return runtime
+
+    def run_unique(self, scenario: str):
+        self.sandbox.environment["COMPOSER_FAKE_SHOPIFY_SCENARIO"] = scenario
+        return self.sandbox.run(
+            "dev",
+            "--root",
+            str(self.sandbox.root),
+            "--store",
+            "alpha-store",
+            "--worktree-dev",
+            "--port",
+            str(self.free_port()),
+            "--watch=false",
+        )
+
+    def test_existing_context_lists_then_devs_with_exact_appended_id(self) -> None:
+        runtime = self.install_existing_runtime()
+        self.sandbox.seed_v2_worktree_state()
+        self.expected_shopify_calls = 2
+
+        completed = self.run_unique("unique-existing")
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn(
+            "development theme resolved: id=004242 context=Development (012345-alpha-host)\n",
+            completed.stdout,
+        )
+        self.assertIn(
+            "development themes: shopify theme list --store example.myshopify.com --role development --json\n",
+            completed.stdout,
+        )
+        self.assertIn(
+            "cleanup is manual; stopping dev does not delete the theme: "
+            "shopify theme delete --store example.myshopify.com --theme 004242\n",
+            completed.stdout,
+        )
+        self.assertNotIn("list-captured-hidden", completed.stdout)
+        self.assertIn("fake-list-stderr\n", completed.stderr)
+        self.assertIn("fake-dev-stderr\n", completed.stderr)
+
+        calls = self.sandbox.shopify_calls()
+        self.assertEqual([call["argv"][1] for call in calls], ["list", "dev"])
+        self.assertEqual(
+            calls[0],
+            {
+                "agent_ids": "s:shopify-theme-composer|r:dev-hot-reload",
+                "agent_info": "n:shopify-theme-composer|v:0.1.0|p:none|m:none",
+                "argv": [
+                    "theme",
+                    "list",
+                    "--store",
+                    "example.myshopify.com",
+                    "--role",
+                    "development",
+                    "--name",
+                    "Development (012345-alpha-host)",
+                    "--json",
+                    "--no-color",
+                ],
+                "cwd": str(self.sandbox.root),
+            },
+        )
+        self.assertEqual(calls[1]["argv"][-2:], ["--theme", "004242"])
+        self.assertEqual(calls[1]["argv"][0:4], ["theme", "dev", "--environment", "dev-alpha-store-wt-0123456789ab"])
+        self.assertIn(str(runtime), calls[1]["argv"])
+
+    def test_absent_context_pushes_once_and_nonzero_valid_allocation_continues(self) -> None:
+        self.install_existing_runtime()
+        self.sandbox.seed_v2_worktree_state()
+        self.expected_shopify_calls = 3
+
+        completed = self.run_unique("unique-absent")
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn("development theme resolved: id=424242", completed.stdout)
+        self.assertNotIn("push-captured-hidden", completed.stdout)
+        calls = self.sandbox.shopify_calls()
+        self.assertEqual(
+            [call["argv"][1] for call in calls], ["list", "push", "dev"]
+        )
+        self.assertEqual(calls[2]["argv"][-2:], ["--theme", "424242"])
+
+    def test_child_positive_exit_is_the_cli_exit_and_streams_remain_separate(self) -> None:
+        self.install_existing_runtime()
+        self.sandbox.environment["COMPOSER_FAKE_SHOPIFY_SCENARIO"] = "dev-exit-23"
+        self.expected_shopify_calls = 1
+
+        completed = self.sandbox.run(
+            "dev",
+            "--root",
+            str(self.sandbox.root),
+            "--store",
+            "alpha-store",
+            "--theme",
+            "explicit-theme",
+            "--watch=false",
+        )
+
+        self.assertEqual(completed.returncode, 23)
+        self.assertTrue(completed.stdout.endswith("fake-dev-stdout\n"))
+        self.assertIn("fake-dev-stderr\n", completed.stderr)
+        self.assertIn("dev-shopify-exited", completed.stderr)
+        arguments = self.sandbox.shopify_calls()[0]["argv"]
+        self.assertLess(arguments.index("--theme"), arguments.index("--path"))
+
+    def test_missing_runtime_pull_success_precedes_dev(self) -> None:
+        self.sandbox.environment["COMPOSER_FAKE_SHOPIFY_SCENARIO"] = "pull-success"
+        self.expected_shopify_calls = 2
+
+        completed = self.sandbox.run(
+            "dev",
+            "--root",
+            str(self.sandbox.root),
+            "--store",
+            "alpha-store",
+            "--watch=false",
+        )
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertLess(
+            completed.stdout.index("runtime hydration:"),
+            completed.stdout.index("fake-pull-stdout"),
+        )
+        self.assertLess(
+            completed.stdout.index("fake-pull-stdout"),
+            completed.stdout.index("dev plan for alpha-store:"),
+        )
+        self.assertEqual(
+            [call["argv"][1] for call in self.sandbox.shopify_calls()],
+            ["pull", "dev"],
+        )
+        self.assertTrue(
+            (
+                self.sandbox.root
+                / ".runtime"
+                / "shopify"
+                / "alpha-store"
+                / "assets"
+                / "pulled.txt"
+            ).is_file()
+        )
+
+    def test_positive_pull_failure_retains_partial_runtime_and_exact_exit(self) -> None:
+        self.sandbox.environment["COMPOSER_FAKE_SHOPIFY_SCENARIO"] = "pull-fail-17"
+        self.expected_shopify_calls = 1
+
+        completed = self.sandbox.run(
+            "dev",
+            "--root",
+            str(self.sandbox.root),
+            "--store",
+            "alpha-store",
+            "--watch=false",
+        )
+
+        self.assertEqual(completed.returncode, 17)
+        self.assertIn("runtime hydration:", completed.stdout)
+        self.assertIn("fake-pull-stdout", completed.stdout)
+        self.assertNotIn("dev target:", completed.stdout)
+        self.assertIn("dev-runtime-hydration-failed", completed.stderr)
+        self.assertIn("retained", completed.stderr)
+        self.assertEqual(self.sandbox.shopify_calls()[0]["argv"][1], "pull")
+        self.assertTrue(
+            (
+                self.sandbox.root
+                / ".runtime"
+                / "shopify"
+                / "alpha-store"
+                / "assets"
+                / "pulled.txt"
+            ).is_file()
+        )
+        self.assertTrue((self.sandbox.root / "shopify.theme.toml").is_file())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -15,6 +15,8 @@ use crate::composition::plan::{CompositionPlan, PreflightStatus};
 use crate::evidence::EvaluationEvidence;
 
 #[cfg(unix)]
+mod lifecycle;
+#[cfg(unix)]
 mod orchestrate;
 #[cfg(unix)]
 mod prepare;
@@ -25,6 +27,8 @@ mod worktree_port;
 #[cfg(unix)]
 mod worktree_state;
 
+#[cfg(unix)]
+pub(crate) use lifecycle::run as run_dev_lifecycle;
 #[cfg(unix)]
 pub(crate) use orchestrate::run as orchestrate_dev;
 #[cfg(unix)]
@@ -369,6 +373,7 @@ impl PlatformSupport {
 pub struct DevError {
     category: String,
     context: String,
+    exit_code: Option<i32>,
     materialization: Option<Box<MaterializationError>>,
 }
 
@@ -377,6 +382,7 @@ impl DevError {
         Self {
             category: category.into(),
             context: context.into(),
+            exit_code: None,
             materialization: None,
         }
     }
@@ -389,6 +395,7 @@ impl DevError {
         Self {
             category: category.into(),
             context: context.into(),
+            exit_code: None,
             materialization: Some(Box::new(error)),
         }
     }
@@ -403,6 +410,15 @@ impl DevError {
 
     pub fn materialization_error(&self) -> Option<&MaterializationError> {
         self.materialization.as_deref()
+    }
+
+    pub fn exit_code(&self) -> i32 {
+        self.exit_code.unwrap_or(1)
+    }
+
+    pub(crate) fn with_exit_code(mut self, exit_code: i32) -> Self {
+        self.exit_code = Some(exit_code);
+        self
     }
 
     fn with_context(mut self, context: impl AsRef<str>) -> Self {

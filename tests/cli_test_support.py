@@ -182,9 +182,60 @@ from pathlib import Path
 import sys
 
 with Path(os.environ["COMPOSER_FAKE_SHOPIFY_LOG"]).open("a", encoding="utf-8") as log:
-    log.write(json.dumps({"argv": sys.argv[1:]}) + "\\n")
-print("unexpected Shopify invocation", file=sys.stderr)
-raise SystemExit(97)
+    log.write(json.dumps({
+        "argv": sys.argv[1:],
+        "cwd": os.getcwd(),
+        "agent_info": os.environ.get("SHOPIFY_CLI_AGENT_INFO"),
+        "agent_ids": os.environ.get("SHOPIFY_CLI_AGENT_IDS"),
+    }, sort_keys=True) + "\\n")
+
+scenario = os.environ.get("COMPOSER_FAKE_SHOPIFY_SCENARIO")
+arguments = sys.argv[1:]
+family = arguments[1] if len(arguments) > 1 else ""
+if not scenario:
+    print("unexpected Shopify invocation", file=sys.stderr)
+    raise SystemExit(97)
+
+if family == "pull":
+    runtime = Path(arguments[arguments.index("--path") + 1])
+    (runtime / "assets").mkdir(parents=True, exist_ok=True)
+    (runtime / "assets" / "pulled.txt").write_text("pulled-partial\\n", encoding="utf-8")
+    print("fake-pull-stdout")
+    print("fake-pull-stderr", file=sys.stderr)
+    raise SystemExit(17 if scenario == "pull-fail-17" else 0)
+if family == "list":
+    print("fake-list-stderr", file=sys.stderr)
+    if scenario == "list-fail-18":
+        print("list-captured-hidden", end="")
+        raise SystemExit(18)
+    if scenario == "unique-absent":
+        sys.stdout.write("[]")
+    else:
+        sys.stdout.write(json.dumps([{
+            "id": "004242",
+            "name": "Development (012345-alpha-host)",
+            "role": "development",
+            "captured_marker": "list-captured-hidden",
+        }], separators=(",", ":")))
+    raise SystemExit(0)
+if family == "push":
+    print("fake-push-stderr", file=sys.stderr)
+    sys.stdout.write(json.dumps({
+        "theme": {
+            "id": 424242,
+            "role": "development",
+            "captured_marker": "push-captured-hidden",
+        }
+    }, separators=(",", ":")))
+    raise SystemExit(19 if scenario == "unique-absent" else 0)
+if family == "dev":
+    print("fake-dev-stdout")
+    print("fake-dev-stderr", file=sys.stderr)
+    raise SystemExit(23 if scenario == "dev-exit-23" else 0)
+if family == "delete":
+    print("automatic delete is forbidden", file=sys.stderr)
+    raise SystemExit(91)
+raise SystemExit(92)
 """,
         )
 
@@ -244,7 +295,7 @@ raise SystemExit(97)
 
     def seed_v2_worktree_state(self) -> Path:
         state_path = self.root / ".runtime" / "shopify" / "worktree-dev.json"
-        state_path.parent.mkdir(parents=True)
+        state_path.parent.mkdir(parents=True, exist_ok=True)
         state_path.write_bytes(
             b'{\n'
             b'  "version": 2,\n'

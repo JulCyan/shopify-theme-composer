@@ -75,10 +75,17 @@ impl PullCommand {
 pub struct DevCommand {
     project_root: PathBuf,
     environment: String,
-    explicit_theme: Option<String>,
+    theme: DevThemeArgument,
     runtime_root: PathBuf,
     port: u16,
     live_reload: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum DevThemeArgument {
+    None,
+    ExplicitBeforePath(String),
+    ResolvedDevelopmentAtEnd(String),
 }
 
 impl DevCommand {
@@ -93,7 +100,27 @@ impl DevCommand {
         Self {
             project_root: project_root.into(),
             environment: environment.into(),
-            explicit_theme,
+            theme: explicit_theme
+                .map_or(DevThemeArgument::None, DevThemeArgument::ExplicitBeforePath),
+            runtime_root: runtime_root.into(),
+            port,
+            live_reload: live_reload.into(),
+        }
+    }
+
+    /// Builds the unique-worktree form whose proven Development ID is appended.
+    pub fn for_resolved_development_theme(
+        project_root: impl Into<PathBuf>,
+        environment: impl Into<String>,
+        runtime_root: impl Into<PathBuf>,
+        port: u16,
+        live_reload: impl Into<String>,
+        theme_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            project_root: project_root.into(),
+            environment: environment.into(),
+            theme: DevThemeArgument::ResolvedDevelopmentAtEnd(theme_id.into()),
             runtime_root: runtime_root.into(),
             port,
             live_reload: live_reload.into(),
@@ -172,7 +199,7 @@ pub fn spawn_dev(spec: &DevCommand) -> io::Result<Child> {
     command
         .args(["theme", "dev", "--environment"])
         .arg(&spec.environment);
-    if let Some(theme) = &spec.explicit_theme {
+    if let DevThemeArgument::ExplicitBeforePath(theme) = &spec.theme {
         command.args(["--theme", theme]);
     }
     command
@@ -180,7 +207,11 @@ pub fn spawn_dev(spec: &DevCommand) -> io::Result<Child> {
         .arg(&spec.runtime_root)
         .args(["--nodelete", "--theme-editor-sync", "--port"])
         .arg(spec.port.to_string())
-        .args(["--live-reload", &spec.live_reload, "--no-color"])
+        .args(["--live-reload", &spec.live_reload, "--no-color"]);
+    if let DevThemeArgument::ResolvedDevelopmentAtEnd(theme) = &spec.theme {
+        command.args(["--theme", theme]);
+    }
+    command
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
