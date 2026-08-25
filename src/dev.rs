@@ -20,6 +20,8 @@ mod orchestrate;
 mod prepare;
 #[cfg(unix)]
 mod theme_toml;
+#[cfg(unix)]
+mod worktree_state;
 
 #[cfg(unix)]
 pub(crate) use orchestrate::run as orchestrate_dev;
@@ -27,6 +29,11 @@ pub(crate) use orchestrate::run as orchestrate_dev;
 pub use prepare::{plan_runtime_hydration, prepare};
 #[cfg(unix)]
 pub use theme_toml::{ThemeEnvironment, upsert_theme_environment};
+#[cfg(unix)]
+pub use worktree_state::{
+    WORKTREE_STATE_RELATIVE_PATH, WorktreeState, load_or_create_worktree_state,
+    parse_worktree_state, render_worktree_state, write_worktree_state,
+};
 
 const DEFAULT_PORT: u16 = 9292;
 const DEFAULT_LIVE_RELOAD: &str = "hot-reload";
