@@ -159,10 +159,13 @@ fn replace_environment_block(existing: &str, name: &str, block: &str) -> String 
     let mut start = None;
     let mut end = existing.len();
     let mut offset = 0;
+    let mut lexical = TomlLexicalState::default();
     for line in existing.split_inclusive('\n') {
         let line_body = line.strip_suffix('\n').unwrap_or(line);
         let line_body = line_body.strip_suffix('\r').unwrap_or(line_body);
-        if let Some(header) = table_header(line_body) {
+        if lexical.is_top_level()
+            && let Some(header) = table_header(line_body)
+        {
             if start.is_none() && header == target {
                 start = Some(offset);
             } else if start.is_some() {
@@ -170,6 +173,7 @@ fn replace_environment_block(existing: &str, name: &str, block: &str) -> String 
                 break;
             }
         }
+        lexical.scan_line(line_body);
         offset += line.len();
     }
 
@@ -193,6 +197,102 @@ fn replace_environment_block(existing: &str, name: &str, block: &str) -> String 
     }
     next.push('\n');
     next
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum StringState {
+    #[default]
+    None,
+    Basic,
+    Literal,
+    MultilineBasic,
+    MultilineLiteral,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct TomlLexicalState {
+    string: StringState,
+    square_depth: usize,
+    curly_depth: usize,
+}
+
+impl TomlLexicalState {
+    const fn is_top_level(self) -> bool {
+        matches!(self.string, StringState::None) && self.square_depth == 0 && self.curly_depth == 0
+    }
+
+    fn scan_line(&mut self, line: &str) {
+        let bytes = line.as_bytes();
+        let mut index = 0;
+        while index < bytes.len() {
+            match self.string {
+                StringState::MultilineBasic => {
+                    if bytes[index] == b'\\' {
+                        index = (index + 2).min(bytes.len());
+                    } else if bytes[index..].starts_with(b"\"\"\"") {
+                        index += quote_run(&bytes[index..], b'\"');
+                        self.string = StringState::None;
+                    } else {
+                        index += 1;
+                    }
+                }
+                StringState::MultilineLiteral => {
+                    if bytes[index..].starts_with(b"'''") {
+                        index += quote_run(&bytes[index..], b'\'');
+                        self.string = StringState::None;
+                    } else {
+                        index += 1;
+                    }
+                }
+                StringState::Basic => {
+                    if bytes[index] == b'\\' {
+                        index = (index + 2).min(bytes.len());
+                    } else if bytes[index] == b'\"' {
+                        self.string = StringState::None;
+                        index += 1;
+                    } else {
+                        index += 1;
+                    }
+                }
+                StringState::Literal => {
+                    if bytes[index] == b'\'' {
+                        self.string = StringState::None;
+                    }
+                    index += 1;
+                }
+                StringState::None => {
+                    if bytes[index] == b'#' {
+                        break;
+                    }
+                    if bytes[index..].starts_with(b"\"\"\"") {
+                        self.string = StringState::MultilineBasic;
+                        index += 3;
+                    } else if bytes[index..].starts_with(b"'''") {
+                        self.string = StringState::MultilineLiteral;
+                        index += 3;
+                    } else {
+                        match bytes[index] {
+                            b'\"' => self.string = StringState::Basic,
+                            b'\'' => self.string = StringState::Literal,
+                            b'[' => self.square_depth += 1,
+                            b']' => self.square_depth = self.square_depth.saturating_sub(1),
+                            b'{' => self.curly_depth += 1,
+                            b'}' => self.curly_depth = self.curly_depth.saturating_sub(1),
+                            _ => {}
+                        }
+                        index += 1;
+                    }
+                }
+            }
+        }
+        if matches!(self.string, StringState::Basic | StringState::Literal) {
+            self.string = StringState::None;
+        }
+    }
+}
+
+fn quote_run(bytes: &[u8], quote: u8) -> usize {
+    bytes.iter().take_while(|byte| **byte == quote).count()
 }
 
 fn table_header(line: &str) -> Option<&str> {

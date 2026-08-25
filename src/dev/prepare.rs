@@ -1,13 +1,17 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use crate::composition::materialize::{MaterializationError, materialize_preserving};
-use crate::composition::plan::{CompositionPurpose, inspect_composition_with_review_intent};
+use crate::composition::materialize::{
+    MaterializationError, MaterializationOutcome, materialize_preserving,
+};
+use crate::composition::plan::{
+    CompositionPlan, CompositionPurpose, inspect_composition_with_review_intent,
+};
 use crate::project::{ProjectStore, resolve_project_store};
 
 use super::theme_toml::sanitize_environment_name;
 use super::{
-    DevError, DevOptions, DevPlan, DevPlanInput, HydrationPlan, ProvenComposition,
+    DevError, DevOptions, DevPlan, DevPlanInput, DevWarning, HydrationPlan, ProvenComposition,
     ThemeEnvironment, run_prepare_phase_validation, upsert_theme_environment,
 };
 
@@ -20,6 +24,13 @@ pub fn plan_runtime_hydration(options: &DevOptions) -> Result<HydrationPlan, Dev
 }
 
 pub fn prepare(options: DevOptions) -> Result<DevPlan, DevError> {
+    prepare_with_materializer(options, |plan, path| materialize_preserving(plan, path))
+}
+
+fn prepare_with_materializer<F>(options: DevOptions, materializer: F) -> Result<DevPlan, DevError>
+where
+    F: FnOnce(&CompositionPlan, &Path) -> Result<MaterializationOutcome, MaterializationError>,
+{
     let mut options = options.validate_semantics()?;
     let resolved = resolve_local_inputs(&options)?;
     options.root = resolved.root.clone();
@@ -40,11 +51,10 @@ pub fn prepare(options: DevOptions) -> Result<DevPlan, DevError> {
             return Ok(ProvenComposition::from_composition(&immutable));
         }
 
-        let outcome = materialize_preserving(&immutable, &resolved.runtime_root)
-            .map_err(map_materialization_error)?;
-        Ok(ProvenComposition::from_composition_with_hash(
-            &immutable,
-            outcome.root_sha256(),
+        let (outcome, warning) =
+            consume_materialization(materializer(&immutable, &resolved.runtime_root))?;
+        Ok(ProvenComposition::from_materialization(
+            &immutable, &outcome, warning,
         ))
     })?;
 
@@ -281,11 +291,122 @@ fn map_materialization_error(error: MaterializationError) -> DevError {
     DevError::from_materialization(category, context, error)
 }
 
+fn consume_materialization(
+    result: Result<MaterializationOutcome, MaterializationError>,
+) -> Result<(MaterializationOutcome, Option<DevWarning>), DevError> {
+    match result {
+        Ok(outcome) => Ok((outcome, None)),
+        Err(MaterializationError::PublishedCleanup {
+            outcome,
+            context,
+            guidance,
+            recovery_paths,
+        }) => {
+            let outcome = *outcome;
+            let warning =
+                DevWarning::published_cleanup(outcome.clone(), context, guidance, recovery_paths);
+            Ok((outcome, Some(warning)))
+        }
+        Err(error) => Err(map_materialization_error(error)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::composition::materialize::materialize;
+    use crate::composition::materialize::{MaterializationStage, materialize};
+    use crate::composition::plan::inspect_composition_for_purpose;
     use crate::composition::plan::tests::review_only_plan_fixture;
+    use crate::dev::render_dev_plan_json;
+    use serde_json::Value;
+    use std::process::Command;
+
+    struct PrepareFixture {
+        _temp: tempfile::TempDir,
+        root: PathBuf,
+    }
+
+    impl PrepareFixture {
+        fn new() -> Self {
+            let temp = tempfile::tempdir().expect("create prepare fixture");
+            let root = temp.path().canonicalize().expect("canonical fixture root");
+            write_fixture(
+                &root,
+                "src/config/settings_schema.json",
+                br#"[{"name":"theme_info","theme_name":"Neutral Theme","theme_author":"Example Author","theme_version":"1.0.0"}]"#,
+            );
+            write_fixture(&root, "src/layout/theme.liquid", b"managed-theme\n");
+            write_fixture(
+                &root,
+                "stores/alpha-store/templates/product.json",
+                br#"{"store":"alpha"}"#,
+            );
+            write_fixture(
+                &root,
+                "overlays/manifest.json",
+                br#"{"version":2,"id":"neutral-overlay","includeMode":"all","includes":[],"excludes":[],"stores":[],"allStores":true}"#,
+            );
+            write_fixture(
+                &root,
+                "overlays/patches.json",
+                br#"{"version":2,"patches":[]}"#,
+            );
+            write_fixture(
+                &root,
+                "stores-config.yaml",
+                br#"meta:
+  version: 1
+defaults:
+  sourcePath: src
+  runtimePath: .runtime/shopify
+  distPath: dist
+stores:
+  - id: alpha-store
+    label: Alpha Store
+    shopifyStore: example.myshopify.com
+    enabled: true
+    golden: true
+    overlayPath: stores/alpha-store
+    rolloutStatus: baseline-imported
+"#,
+            );
+            let initialized = Command::new("git")
+                .args(["init", "--quiet"])
+                .current_dir(&root)
+                .status()
+                .expect("launch local git init");
+            assert!(initialized.success(), "local git init must succeed");
+            Self { _temp: temp, root }
+        }
+
+        fn options(&self) -> DevOptions {
+            let mut options = DevOptions::try_parse_from([
+                "dev",
+                "--root",
+                self.root.to_str().expect("UTF-8 fixture root"),
+                "--store",
+                "alpha-store",
+            ])
+            .expect("parse prepare fixture options");
+            options.dry_run = true;
+            options
+        }
+
+        fn runtime(&self) -> PathBuf {
+            self.root.join(".runtime/shopify/alpha-store")
+        }
+
+        fn toml(&self) -> PathBuf {
+            self.root.join("shopify.theme.toml")
+        }
+    }
+
+    fn write_fixture(root: &Path, relative: &str, bytes: &[u8]) {
+        let path = root.join(relative);
+        fs::create_dir_all(path.parent().expect("fixture path parent"))
+            .expect("create fixture parent");
+        fs::write(path, bytes).expect("write fixture file");
+    }
 
     #[test]
     fn committed_cleanup_mapping_retains_the_typed_successful_outcome() {
@@ -309,5 +430,100 @@ mod tests {
             .expect("mapped error retains typed materialization source");
         assert!(retained.committed());
         assert!(retained.committed_outcome().is_some());
+    }
+
+    #[test]
+    fn committed_cleanup_continues_prepare_with_actual_outcome_and_typed_warning() {
+        let fixture = PrepareFixture::new();
+        write_fixture(&fixture.runtime(), "assets/unmanaged.js", b"unmanaged\n");
+        let immutable =
+            inspect_composition_for_purpose(&fixture.root, "alpha-store", CompositionPurpose::Dev)
+                .expect("inspect immutable authority before injected cleanup warning");
+        let recovery_path = fixture.root.join(".runtime/shopify/cleanup-proof");
+
+        let plan = prepare_with_materializer(fixture.options(), |plan, runtime| {
+            let outcome = materialize_preserving(plan, runtime)
+                .expect("install preserving runtime before injected cleanup warning");
+            Err(MaterializationError::PublishedCleanup {
+                outcome: Box::new(outcome),
+                context: "injected committed cleanup context".to_owned(),
+                guidance: "inspect the proven cleanup path".to_owned(),
+                recovery_paths: vec![recovery_path.clone()],
+            })
+        })
+        .expect("committed cleanup must continue as a successful Plan");
+
+        assert_eq!(
+            fs::read(fixture.runtime().join("layout/theme.liquid")).unwrap(),
+            b"managed-theme\n"
+        );
+        assert_eq!(
+            fs::read(fixture.runtime().join("assets/unmanaged.js")).unwrap(),
+            b"unmanaged\n"
+        );
+        assert!(fixture.toml().is_file(), "continued Prepare omitted TOML");
+
+        let warning = plan.warning().expect("typed cleanup warning was dropped");
+        assert_eq!(warning.category(), "dev-runtime-published-cleanup");
+        assert_eq!(warning.context(), "injected committed cleanup context");
+        assert_eq!(warning.guidance(), "inspect the proven cleanup path");
+        assert_eq!(warning.recovery_paths(), [recovery_path.as_path()]);
+        assert!(warning.committed_outcome().committed());
+        assert_eq!(plan.runtime_owners(), warning.committed_outcome().owners());
+
+        let json = render_dev_plan_json(&plan).expect("render warning-bearing Plan");
+        let value: Value = serde_json::from_str(&json).expect("parse warning-bearing Plan JSON");
+        assert!(!value.as_object().unwrap().contains_key("warning"));
+        assert_eq!(
+            value["materialized_root_sha256"],
+            warning.committed_outcome().root_sha256()
+        );
+        assert_ne!(
+            warning.committed_outcome().root_sha256(),
+            immutable.root_sha256(),
+            "committed full merged hash collapsed to immutable managed-only hash"
+        );
+        let mut without_warning = plan.clone();
+        without_warning.warning = None;
+        assert_eq!(
+            json,
+            render_dev_plan_json(&without_warning).expect("render warning-free Plan clone")
+        );
+    }
+
+    #[test]
+    fn ordinary_and_rollback_materialization_errors_still_fail_prepare() {
+        for (label, injected) in [
+            (
+                "ordinary",
+                MaterializationError::Failed {
+                    stage: MaterializationStage::StageWrite,
+                    context: "injected ordinary failure".to_owned(),
+                    guidance: "retry after inspection".to_owned(),
+                },
+            ),
+            (
+                "rollback",
+                MaterializationError::RollbackFailed {
+                    stage: MaterializationStage::Publish,
+                    context: "injected rollback uncertainty".to_owned(),
+                    guidance: "preserve recovery evidence".to_owned(),
+                    recovery_paths: Vec::new(),
+                },
+            ),
+        ] {
+            let fixture = PrepareFixture::new();
+            fs::create_dir_all(fixture.runtime()).expect("create existing runtime");
+
+            let error = prepare_with_materializer(fixture.options(), move |_, _| Err(injected))
+                .expect_err("ordinary or rollback error returned a successful Plan");
+
+            assert_eq!(
+                error.category(),
+                "dev-runtime-materialization-failed",
+                "{label}"
+            );
+            assert!(!fixture.toml().exists(), "{label} failure wrote TOML");
+        }
     }
 }

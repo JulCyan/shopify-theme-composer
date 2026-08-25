@@ -221,6 +221,48 @@ fn existing_target_stops_at_any_real_table_and_preserves_exact_mode() {
 }
 
 #[test]
+fn multiline_values_and_aggregates_do_not_create_table_boundaries() {
+    let cases = [
+        (
+            "multiline-basic",
+            "payload = \"\"\"\nbefore\n[not-a-table]\nafter\n\"\"\"\n",
+            "[other]\nkeep = \"basic\"\n",
+        ),
+        (
+            "multiline-literal",
+            "payload = '''\nbefore\n[[not-a-table]]\nafter\n'''\n",
+            "[[products]]\nname = \"literal\"\n",
+        ),
+        (
+            "multiline-aggregate",
+            "payload = [\n  [\"before\"],\n  [1, 2]\n]\n",
+            "[other]\nkeep = \"aggregate\"\n",
+        ),
+    ];
+
+    for (label, old_value, suffix) in cases {
+        let fixture = tempfile::tempdir().expect("create multiline TOML fixture");
+        let path = fixture.path().join(format!("{label}.toml"));
+        fs::write(
+            &path,
+            format!("[environments.dev-alpha-store]\nstore = \"old.example\"\n{old_value}{suffix}"),
+        )
+        .expect("write multiline TOML fixture");
+        let expected = format!(
+            "[environments.dev-alpha-store]\nstore = \"example.myshopify.com\"\nport = 9292\nhost = \"127.0.0.1\"\nlive-reload = \"hot-reload\"\nnodelete = true\n{suffix}"
+        );
+
+        upsert_theme_environment(&path, &normal_environment("dev-alpha-store"))
+            .expect("replace complete target containing multiline value");
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected, "{label}");
+        upsert_theme_environment(&path, &normal_environment("dev-alpha-store"))
+            .expect("consume the rewritten TOML structure again");
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected, "{label}");
+    }
+}
+
+#[test]
 fn bracket_comments_do_not_end_target_block() {
     let fixture = tempfile::tempdir().expect("create TOML fixture");
     let path = fixture.path().join("shopify.theme.toml");

@@ -9,7 +9,7 @@ use std::str::FromStr;
 use clap::{ArgAction, Args, Parser};
 use serde::Serialize;
 
-use crate::composition::materialize::MaterializationError;
+use crate::composition::materialize::{MaterializationError, MaterializationOutcome};
 use crate::composition::plan::MaterializedOwner;
 use crate::composition::plan::{CompositionPlan, PreflightStatus};
 use crate::evidence::EvaluationEvidence;
@@ -499,6 +499,7 @@ pub struct ProvenComposition {
     materialized_root_sha256: String,
     overlay_evaluation: EvaluationEvidence,
     owners: Vec<MaterializedOwner>,
+    warning: Option<DevWarning>,
 }
 
 impl ProvenComposition {
@@ -514,6 +515,7 @@ impl ProvenComposition {
             materialized_root_sha256: materialized_root_sha256.into(),
             overlay_evaluation,
             owners: Vec::new(),
+            warning: None,
         }
     }
 
@@ -524,19 +526,71 @@ impl ProvenComposition {
             materialized_root_sha256: plan.root_sha256().to_owned(),
             overlay_evaluation: plan.expected_evaluation().clone(),
             owners: plan.owners().to_vec(),
+            warning: None,
         }
     }
 
-    fn from_composition_with_hash(plan: &CompositionPlan, root_sha256: &str) -> Self {
+    fn from_materialization(
+        plan: &CompositionPlan,
+        outcome: &MaterializationOutcome,
+        warning: Option<DevWarning>,
+    ) -> Self {
         let mut overlay_evaluation = plan.expected_evaluation().clone();
-        overlay_evaluation.materialized_root_sha256 = Some(root_sha256.to_owned());
+        overlay_evaluation.materialized_root_sha256 = Some(outcome.root_sha256().to_owned());
         Self {
             overlay_status: plan.preflight_status(),
-            deliverable: plan.expected_evaluation().deliverable,
-            materialized_root_sha256: root_sha256.to_owned(),
+            deliverable: outcome.deliverable(),
+            materialized_root_sha256: outcome.root_sha256().to_owned(),
             overlay_evaluation,
-            owners: plan.owners().to_vec(),
+            owners: outcome.owners().to_vec(),
+            warning,
         }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DevWarning {
+    category: String,
+    context: String,
+    guidance: String,
+    recovery_paths: Vec<PathBuf>,
+    committed_outcome: MaterializationOutcome,
+}
+
+impl DevWarning {
+    pub(crate) fn published_cleanup(
+        outcome: MaterializationOutcome,
+        context: String,
+        guidance: String,
+        recovery_paths: Vec<PathBuf>,
+    ) -> Self {
+        Self {
+            category: "dev-runtime-published-cleanup".to_owned(),
+            context,
+            guidance,
+            recovery_paths,
+            committed_outcome: outcome,
+        }
+    }
+
+    pub fn category(&self) -> &str {
+        &self.category
+    }
+
+    pub fn context(&self) -> &str {
+        &self.context
+    }
+
+    pub fn guidance(&self) -> &str {
+        &self.guidance
+    }
+
+    pub fn recovery_paths(&self) -> &[PathBuf] {
+        &self.recovery_paths
+    }
+
+    pub const fn committed_outcome(&self) -> &MaterializationOutcome {
+        &self.committed_outcome
     }
 }
 
@@ -591,6 +645,8 @@ pub struct DevPlan {
     runtime_hydration_remote_read: bool,
     #[serde(skip)]
     runtime_owners: Vec<MaterializedOwner>,
+    #[serde(skip)]
+    warning: Option<DevWarning>,
 }
 
 impl DevPlan {
@@ -664,6 +720,7 @@ impl DevPlan {
             runtime_hydration_command: hydration.command,
             runtime_hydration_remote_read: hydration.remote_read,
             runtime_owners: composition.owners,
+            warning: composition.warning,
         }
     }
 
@@ -685,6 +742,10 @@ impl DevPlan {
 
     pub fn runtime_owners(&self) -> &[MaterializedOwner] {
         &self.runtime_owners
+    }
+
+    pub const fn warning(&self) -> Option<&DevWarning> {
+        self.warning.as_ref()
     }
 }
 
