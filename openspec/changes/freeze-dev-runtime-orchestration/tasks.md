@@ -1,8 +1,8 @@
 ## 0. OpenSpec 与 composition prerequisite gate
 
-- [ ] 0.1 保持proposal同时列出new `dev-runtime-orchestration`与modified `theme-composition`，strict验证native MODIFIED delta完整替换Audit C指定的八个current requirements；current spec在archive前不改。
-- [ ] 0.2 逐byte加载六个`tests/fixtures/dev_contract` neutral fixtures，确认Plan无`theme_name|slot|lease_path|legacy_slot`，TOML唯一token为`shopify-theme-composer`。
-- [ ] 0.3 完成11个dev requirements、fatality、two-Prepare与MODIFIED completeness review；本Task不得写production Rust/Python。
+- [x] 0.1 保持proposal同时列出new `dev-runtime-orchestration`与modified `theme-composition`，strict验证native MODIFIED delta完整替换Audit C指定的八个current requirements；current spec在archive前不改。
+- [x] 0.2 逐byte加载六个`tests/fixtures/dev_contract` neutral fixtures，确认Plan无`theme_name|slot|lease_path|legacy_slot`，TOML唯一token为`shopify-theme-composer`。
+- [x] 0.3 完成11个dev requirements、fatality、two-Prepare与MODIFIED completeness review；本Task不得写production Rust/Python。
 
 ## 1. Composition v2 patch、intent 与 immutable plan prerequisite
 
