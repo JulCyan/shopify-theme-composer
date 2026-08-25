@@ -1,0 +1,8 @@
+{
+  "version": 2,
+  "id": "0123456789abcdef0123456789abcdef",
+  "development_context": "Development (012345-alpha-host)",
+  "ports": {
+    "alpha-store": 49321
+  }
+}

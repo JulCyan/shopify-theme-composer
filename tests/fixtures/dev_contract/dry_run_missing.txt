@@ -1,0 +1,3 @@
+dev plan for alpha-store: runtime=<ROOT>/.runtime/shopify/alpha-store environment=dev-alpha-store overlays=true remote_write=false
+runtime hydration: shopify theme pull --store example.myshopify.com --path <ROOT>/.runtime/shopify/alpha-store --no-color
+command: shopify theme dev --environment dev-alpha-store --path <ROOT>/.runtime/shopify/alpha-store --nodelete --theme-editor-sync --port 9292 --live-reload hot-reload --no-color

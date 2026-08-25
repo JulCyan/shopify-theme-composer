@@ -1,309 +1,437 @@
 ## Purpose
 
-定义 Shopify Theme Composer 如何在保留已审计顺序、文件副作用、子进程与证据边界的前提下准备本地 dev runtime、编排 Shopify CLI Development theme、持续收敛受管文件并监督直接子进程。
+定义 Shopify Theme Composer 如何消费 MODIFIED `theme-composition` 的 immutable inspection/plan/owners，在不新增 orchestration state machine 的前提下准备本地 dev runtime、编排 Development theme、持续收敛受管文件并监督 direct child。
 
 ## ADDED Requirements
 
-### Requirement: dev CLI 参数与早期错误顺序保持冻结
+### Requirement: dev CLI 参数、platform gate 与早期错误顺序
 
-系统 SHALL 通过唯一 `shopify-theme-composer dev` 入口接收已审计的 `--root`、`--store`、`--out`、`--environment`、`--theme`、`--port`、`--live-reload`、`--watch`、`--dry-run`、`--json` 与 `--overlay-review-intent` options。省略 `--root` 时使用`.`；省略`--out`时使用project内`.runtime/shopify/<store>`。系统 MUST 在读取 registry、创建本地 artifact 或启动 Git/Shopify 前依次拒绝缺少 store、`--json` 未同时启用 `--dry-run`、review intent 未同时启用 dry-run，以及不属于 `hot-reload|full-page|off` 的 live-reload mode。
+系统 SHALL 通过唯一 `shopify-theme-composer dev` 接收且只接收下表的nonlegacy flags；不得暴露`--slot`、alias、v1 migration或lease入口。Repeated scalar last-wins；标准parser在first positional停止并忽略该位置及后续tokens。
 
-Flag validation 成功后，系统 SHALL 依次完成 registry/store/runtime resolution、runtime containment/type gate、missing-runtime live preflight、hydration、live Prepare、plan/target declaration、可选 Development allocation、watch readiness 和 Shopify child supervision；不得为了 Rust 重写移动这些可观察 gate。
+| Flag | Type/default | Contract/gate |
+|---|---|---|
+| `--root` | string `.` | project root，后续absolute |
+| `--store` | string empty | semantic required |
+| `--out` | string empty | empty=`<root>/<runtimePath>/<store>`；必须strict descendant |
+| `--environment` | string empty | empty=`dev-<store>`；unique mode禁止explicit value但在materialization后检查 |
+| `--theme` | string empty | optional；与worktree-dev在Prepare早期冲突 |
+| `--port` | int `0` | normal 0→9292；nonzero 1..65535；unique explicit还须当前IPv4-loopback可bind |
+| `--live-reload` | string `hot-reload` | trim后`hot-reload|full-page|off`；empty→default |
+| `--worktree-dev` | bool false | unique Development context/state |
+| `--watch` | bool true | 只影响live watcher，不进入Plan JSON |
+| `--watch-interval` | duration `500ms` | syntactic <=0由watch normalize为500ms |
+| `--watch-debounce` | duration `300ms` | syntactic <=0由watch normalize为300ms |
+| `--dry-run` | bool false | remote-dry，不是filesystem-pure |
+| `--json` | bool false | requires dry-run |
+| `--overlay-review-intent` | string empty | nonempty requires dry-run；功能由MODIFIED composition提供 |
 
-#### Scenario: 早期 flag 错误没有副作用
+Public flag parse/type/help错误最先返回。其后`cfg(not(unix))` MUST 立即以categorized unsupported-platform status 1 fail closed，早于registry、Git、theme/runtime read、TOML/worktree/runtime artifact及Shopify。Unix semantic precedence依次为missing store→JSON guard→nonempty intent/dry-run guard→live-reload；随后registry/runtime gates、worktree/theme conflict、composition、worktree/environment conflict、port、TOML。Whitespace-only intent通过CLI nonempty guard后由composition在任何manifest evaluator/materialization/TOML/Shopify前拒绝。
 
-- **GIVEN** 缺少 `--store`，或给出 `--json` 但未给 `--dry-run`，或给出 review intent 但未给 dry-run，或 live-reload mode 无效
-- **WHEN** 执行 `shopify-theme-composer dev`
-- **THEN** 系统输出对应产品错误类别并以状态 1 退出
-- **THEN** 不读取 theme、调用 Git/Shopify、创建 runtime、写入 TOML 或写入 worktree state
+#### Scenario: parse与semantic precedence
+- **GIVEN** invalid port type且缺store，或依次叠加missing store/JSON/intent/live conflicts
+- **WHEN** parse dev
+- **THEN** parse error先于missing store；随后missing store→JSON→intent→live-reload，且零product side effect
 
-#### Scenario: runtime root 类型在 hydration decision 时验证
+#### Scenario: duplicate与positional semantics
+- **GIVEN** duplicated store及leading/trailing positional
+- **WHEN** parse
+- **THEN** duplicated scalar使用last value；leading positional使后续store被忽略，valid flags后的positional与unknown-looking token被忽略
 
-- **GIVEN** flags 与 registry 有效，但 resolved runtime root 已存在为普通文件或 symlink
-- **WHEN** dev 判断 runtime 是否需要 hydration
-- **THEN** 系统拒绝该 runtime，并且不执行 Shopify pull/dev
+#### Scenario: worktree conflict phase
+- **GIVEN** worktree分别与theme或explicit environment组合
+- **WHEN** Prepare
+- **THEN** theme conflict在materialization前拒绝；environment conflict在materialization后、state/TOML/Shopify前拒绝
 
-#### Scenario: missing Git 在 Shopify 前阻断
+#### Scenario: non-Unix earliest gate
+- **GIVEN** public flags语法可解析且target non-Unix
+- **WHEN** dev返回unsupported
+- **THEN** registry/Git/theme/runtime/TOML/worktree/Shopify调用与mutation count全为0
 
-- **GIVEN** flags、registry 与 runtime path 有效，但 composition governance 所需 Git executable 不存在
-- **WHEN** dev 执行 Prepare
-- **THEN** 系统在任何 Shopify 调用前返回 categorized error
-- **THEN** 不把 Git lookup failure 改写为 hydration、Development allocation 或 child failure
+### Requirement: dry-run Plan JSON 与 artifact matrix
 
-### Requirement: dry-run JSON 与本地 artifact matrix 精确可判定
+`--dry-run --json` MUST exact two-space indent、one final LF、stdout仅Plan；failure不得输出partial Plan。Top-level field order/type/omit如下，internal `RuntimeOwners`与context path永不序列化；Plan不得包含`theme_name|slot|lease_path|legacy_slot`。
 
-`dev --dry-run` SHALL 是 remote-dry 而不是 filesystem-pure：所有 dry-run 均可执行 composition 的四条只读 Git resolver startup，但 MUST 执行零 Shopify 调用。`--json` SHALL 输出 two-space-indented、newline-terminated 的 snake-case Plan JSON；空 worktree/theme optional fields MUST omitted。Missing-runtime row SHALL 报告 hydration required、hydration remote-read=false、remote-write=false，并报告 inspect-only expected materialized hash。
+| # | Field | Type/omit |
+|---:|---|---|
+| 1–4 | `store`,`shopify_store`,`runtime_root`,`environment` | string always |
+| 5 | `theme` | string omit empty |
+| 6–9 | `port` int, `host` string exact `127.0.0.1`, `live_reload` string, `toml_path` string | always |
+| 10 | `development_theme_command` | string array omit empty |
+| 11 | `command` | string array always |
+| 12–16 | `remote_write`,`overlays` bool；`overlay_status` exact `ready|review-only|blocked`；`deliverable` bool；`materialized_root_sha256` string | always |
+| 17 | `overlay_evaluation` | object always；exact composition report shape |
+| 18–19 | `worktree_dev`,`admin_json_protected` | bool always；后者dev false |
+| 20–21 | `development_context`,`worktree_identity` | string omit empty |
+| 22–24 | `theme_role` string；`theme_editor_sync`,`runtime_json_sync` bool | always；role development，两个bool true |
+| 25 | `runtime_hydration_required` | bool always |
+| 26 | `runtime_hydration_command` | string array omit empty |
+| 27 | `runtime_hydration_remote_read` | bool always |
 
-系统 SHALL 保留下列三行 artifact matrix：
+`overlay_evaluation`按MODIFIED composition exact camelCase order：`schemaVersion,store,purpose,manifestSchemaVersion,manifestId,includeMode,registrySchemaVersion,themeIdentity,reviewIntent,selectedFiles,excludedFiles,scopeExcludedFiles,patches,findings,deliverable,materializedRootHashAlgorithm,materializedRootSha256`；patch/finding/null/omit/map/array规则完全沿用composition，不得转成snake case。Hash exact `theme-tree-sha256-v2`；missing runtime报告managed virtual hash，existing runtime报告包含safe unmanaged files的full merged hash。
 
-| Case | Runtime | `shopify.theme.toml` | Worktree state |
+Exact fixtures按bytes加载，仅可替换TempDir root：
+
+- `tests/fixtures/dev_contract/plan_missing_runtime.json`
+- `tests/fixtures/dev_contract/plan_existing_runtime.json`
+- `tests/fixtures/dev_contract/plan_unique_worktree.json`
+- `tests/fixtures/dev_contract/dry_run_missing.txt`
+
+Dry-run artifact matrix：
+
+| Case | Git/Shopify | Runtime | TOML | State |
+|---|---|---|---|---|
+| missing normal | governance local Git；0 Shopify | absent；expected hash | upsert | absent |
+| existing normal | governance local Git；0 Shopify | preserving write，unmanaged retained，full hash | upsert | absent |
+| missing unique | governance local Git；0 Shopify | absent；expected hash | unique env upsert | v2 state write |
+
+Review-intent consumer matrix（composition status/report是唯一authority）：
+
+| Case | Status/report | Runtime/local effect | Remote effect |
 |---|---|---|---|
-| missing default runtime，normal dev | 不创建 runtime；只计算 expected materialization/hash | upsert | 不创建 |
-| existing runtime，normal dev | 更新 managed bytes，保留 unmanaged bytes | upsert | 不创建 |
-| missing default runtime，unique worktree dev | 不创建 runtime；只计算 expected materialization/hash | 以 unique environment upsert | 创建或更新 `.runtime/shopify/worktree-dev.json` |
+| missing runtime + valid intent + dry-run | `review-only`、deliverable=false、managed expected hash nonempty；selected eligible patch materialized=true | runtime absent；TOML upsert；hydration required=true/remote-read=false | 0 Shopify；不进入hydration/list/push/dev/watch |
+| existing runtime + valid intent + dry-run | `review-only`、deliverable=false、full merged hash | preserving publish managed review bytes，保留unmanaged；TOML upsert | 0 Shopify；不进入watch |
+| applicable review-required，无intent | composition blocked | old runtime不变；Prepare在TOML前失败 | 0 Shopify |
+| intent但无applicable review-required target | categorized ordinary error | 无materialization/TOML | 0 Shopify |
+| nonapplicable review-required，无intent | ready unless其它finding blocks | source artifact可继续 | 按普通dry-run仍0 Shopify |
+| applicable unselected review-required + valid intent | review-only；patch materialized=false | source bytes保留 | 0 Shopify |
+| any invalid，含nonapplicable invalid | blocked；intent不能bypass | 无materialization/TOML | 0 Shopify |
+
+所有review-only row MUST NOT产生`dist`、deploy/readback/backfill artifact或remote approval claim。Missing row hash只覆盖managed virtual artifact；existing row含unmanaged时full merged hash可不同。Owners仍只描述managed inventory。
+
+`--watch`与timing flags不进入Plan，`runtime_json_sync=true`即使watch false。Human dry-run exact line order为plan→optional hydration→optional development command→command，bytes由tracked text fixture冻结。
+
+#### Scenario: 三个exact Plan fixtures
+- **GIVEN** 三行neutral setup
+- **WHEN** dry-run JSON
+- **THEN** output逐byte等于对应fixture，0 Shopify，且artifact严格遵循matrix
+
+#### Scenario: no partial Plan
+- **GIVEN** registry/composition/worktree/TOML任一失败
+- **WHEN** requested JSON
+- **THEN** stdout无partial Plan并返回categorized status 1
+
+#### Scenario: review intent missing/existing exact rows
+- **GIVEN** valid applicable review-required patch、intent与dry-run，runtime分别missing或existing+unmanaged
+- **WHEN** dev消费composition expected/success report
+- **THEN** 两行status/hash/runtime/TOML/owner/materialized结果精确遵循consumer matrix，且Shopify family调用为0
+
+#### Scenario: review matrix不能被dev改写
+- **GIVEN** no-intent blocked、no-target intent、nonapplicable、unselected applicable或invalid finding
+- **WHEN** dev消费composition status
+- **THEN** dev不伪造eligibility/hash/owners，也不让intent bypass invalid或启动remote family
+
+### Requirement: missing-runtime hydration、two Prepare 与 late suffix
+
+系统 SHALL 使用hydration argv exact `theme pull --store <shopify-store> --path <absolute-runtime-root> --no-color`。Initial `Lstat`仅以not-exist判required；existing directory跳过，file/symlink拒绝。
+
+| Missing-live phase | Required action |
+|---:|---|
+| 1 | initial hydration plan冻结required/command/remote-read |
+| 2 | independent preliminary `Prepare(DryRun=true)`完整重读/evaluate；missing runtime不materialize但可写TOML/state |
+| 3 | 丢弃preliminary Plan，flush hydration declaration，执行pull |
+| 4 | status 0后重新`Lstat`；missing/file/symlink均失败 |
+| 5 | independent final `Prepare(DryRun=false)`重新读取registry/source/governance并wins/fails，preserving publish |
+| 6 | 仅把initial hydration required/command/remote-read覆盖到final Plan |
+
+Source/registry在两个Prepare间改变时final re-read必须观察later state；不得复用preliminary Plan。Pull nonzero/start failure保留partial tree和真实status；status0 invalid root同样保留。TOML final symlink在phase 2任何remote前失败。Contained wrong-suffix保持TOML→pull→retained tree→final materialization suffix reject→0 dev；不自动cleanup/rollback pull artifacts。
+
+#### Scenario: final evaluation wins
+- **GIVEN** fake pull在两个Prepare间修改managed source或registry
+- **WHEN** final Prepare
+- **THEN** final runtime/report使用later state，preliminary Plan reuse mutant失败，而三hydration fields仍来自initial plan
+
+#### Scenario: status0 runtime gate
+- **GIVEN** pull status0但runtime missing/file/symlink
+- **WHEN** post-child gate
+- **THEN** retained local path、0 dev、status1与manual cleanup category
+
+#### Scenario: late wrong suffix
+- **GIVEN** contained out末级不等于alpha-store且initial missing
+- **WHEN** live dev
+- **THEN** TOML和一次pull先发生，tree retained，suffix error后0 dev
+
+#### Scenario: TOML symlink precedes remote
+- **GIVEN** final `shopify.theme.toml`是symlink
+- **WHEN** preliminary Prepare
+- **THEN** startup artifact unsafe，pull/list/push/dev count全0
+
+### Requirement: preserving runtime、owners、TOML 与 recovery floor
+
+系统 MUST 复用current Rust capability/identity transaction floor并遵循以下managed classification：
+
+| Existing path | Current plan | Outcome |
+|---|---:|---|
+| absent | yes | managed add，plan bytes/mode publish |
+| present bytes+normalized Git executable class equal | yes | unchanged；不rewrite，identity/physical special bits保持 |
+| present bytes或Git class不同 | yes | atomic managed replacement，plan wins |
+| present | no | safe unmanaged preserved exact bytes/normalized mode |
+| formerly managed但current无owner | no | indistinguishable unmanaged，不stale-delete |
+| symlink/nonregular/unsafe/disallowed/identity drift | either | fail closed before commit |
+
+Owners按runtime_path排序并只描述current managed inventory；无sidecar/Plan owners。Managed mode为100644→0644、100755→0755 when written；equal file不normalize 0600/0700/setuid/setgid/sticky。Safe unmanaged进入merged tree；directories不hash。Sealed managed stage后merge、再scan/hash，success root hash覆盖full runtime。
+
+Publication/recovery：
+
+| Boundary | Floor/result |
+|---|---|
+| validate/setup | project/output capability-relative traversal；pre/open/current/post identity；exclusive 0600 lock、0700 stage/recovery |
+| absent destination | NOREPLACE，new occupant不得overwritten |
+| replacement capture | record/verify actual moved identity before cleanup/restoration |
+| publish/readback | per-path gates；reverse rollback；full merged bytes/mode/hash与root/top-level identities验证 |
+| recovery inventory | only identity-proven objects actionable；mismatch/uninspectable仅non-removable context |
+| proven rollback | ordinary error；old state restored |
+| rollback uncertainty | typed fatal；停止cleanup/retry并保留verified lock/recovery/context |
+| committed cleanup failure | `PublishedCleanupError` warning携successful report；publication installed |
+| failed pre-rename mkdir | residual empty directories MAY remain |
 
-#### Scenario: missing-runtime normal dry-run
+TOML exact adapter：
+
+| Contract | Exact value |
+|---|---|
+| new header | `# Local Shopify CLI environments generated by shopify-theme-composer.` then `# This file is intentionally ignored by git.` then blank line |
+| block | `[environments.<sanitized>]` then `store`,optional `theme`,`port`,`host`,`live-reload`,`nodelete=true`，one final LF |
+| boundary | first latertrimmed real TOML table header `[x]`或`[[x]]` of any kind ends target block；preserve unrelated content |
+| mode | new requested 0644；existing mode preserved |
+| final symlink | reject before any remote |
+| writer | sibling temp/write/sync/rename adapter；不是新recovery state machine |
 
-- **GIVEN** default runtime 不存在且未进入 unique worktree dev
-- **WHEN** 执行 `dev --dry-run --json`
-- **THEN** 系统执行 governance Git lookup、写入或更新 `shopify.theme.toml`，但不创建 runtime 且不调用 Shopify
-- **THEN** JSON 报告 hydration required 与 expected root hash，并以状态 0 退出
+Exact TOML fixture为`tests/fixtures/dev_contract/shopify_theme_new.toml`。
 
-#### Scenario: existing-runtime normal dry-run
+#### Scenario: preserving full merged runtime
+- **GIVEN** managed changed/equal、safe unmanaged与former-managed paths
+- **WHEN** publish
+- **THEN** 分类结果、identity/mode、sorted owners及full merged hash精确符合表格
 
-- **GIVEN** runtime 已存在且同时包含 managed path 与中性 unmanaged path
-- **WHEN** 执行 `dev --dry-run --json`
-- **THEN** 系统在 runtime 中更新 managed bytes、保留 unmanaged bytes并 upsert TOML
-- **THEN** 系统调用零 Shopify；不得把 dry-run 泛化为 filesystem-pure
+#### Scenario: destination/ancestor race
+- **GIVEN** check后ancestor或absent/replacement destination被交换/占用
+- **WHEN** mutation
+- **THEN** capability/NOREPLACE gate阻止external overwrite，recovery只列identity-proven objects
 
-#### Scenario: unique worktree dry-run
+#### Scenario: rollback uncertainty与cleanup warning
+- **GIVEN** rollback proof丢失或commit后cleanup失败
+- **WHEN** adapter返回
+- **THEN** 前者fatal并保留lock/recovery；后者warning且successful report继续
 
-- **GIVEN** default runtime 不存在且 repository context 需要 unique worktree dev
-- **WHEN** 执行 `dev --dry-run --json`
-- **THEN** runtime 保持不存在，TOML 使用 unique environment，worktree context/port state 被创建或更新
-- **THEN** 系统调用零 Shopify 并省略不存在的 remote theme allocation
+#### Scenario: TOML exact fixture/table boundary
+- **GIVEN** missing TOML或existing target后紧跟另一种table
+- **WHEN** upsert
+- **THEN** new bytes等于fixture；existing只替换target block并保留其它table/mode
 
-### Requirement: missing-runtime hydration 与 late suffix gate 保持原顺序
+### Requirement: Shopify process argv、cwd、env 与 stdio
 
-Live dev SHALL 仅根据 runtime root 是否存在决定是否 hydration。Missing-runtime live path SHALL 先以 inspect-only Prepare 验证 governance，再在 stdout 声明 hydration，执行一次 pull，并保留 pull 已写入的本地文件；pull 成功后才执行 live Prepare、preserving materialization 与 output store-suffix gate。
+系统 SHALL 只使用structured `std::process::Command`，无shell、PTY、process group/session/pre-exec。四类argv exact：
 
-一个包含于 runtime base、但末级 component 不等于 store id 的 `--out` MUST 保持 late rejection：preflight 可写 TOML，pull 可执行并保留本地 tree，post-pull materialization 随后返回 suffix error，且必须有零次 `theme dev` 调用。系统不得在本 change 把该 gate 前移。
+1. `theme pull --store <shopify-store> --path <absolute-runtime-root> --no-color`
+2. `theme dev --environment <environment> [--theme <explicit-theme>] --path <absolute-runtime-root> --nodelete --theme-editor-sync --port <port> --live-reload <mode> --no-color`
+3. `theme list --store <shopify-store> --role development --name <context> --json --no-color`
+4. `theme push --environment <environment> --path <absolute-runtime-root> --development --development-context <context> --nodelete --json --no-color`
 
-#### Scenario: missing runtime 正常 hydration
+Unique allocation把`--theme <id>`追加到dev argv末尾。Cwd均selected project root；parent env inherited，仅下列keys last-wins override且不`env_clear`：INFO=`n:shopify-theme-composer|v:<CARGO_PKG_VERSION>|p:none|m:none`；hydration IDS=`s:shopify-theme-composer|r:dev-runtime-hydration`；其它family IDS=`s:shopify-theme-composer|r:dev-hot-reload`。Version为compiled package version，`i` omitted。
 
-- **GIVEN** runtime 不存在、preflight governance ready 且 `--out` 末级为 `alpha-store`
-- **WHEN** 执行 live dev
-- **THEN** stdout 的 hydration declaration 先于 pull stdout，pull stderr 保持在 stderr
-- **THEN** pull 完成后 live Prepare 保留 pulled unmanaged bytes、写入 managed bytes并继续 dev
+Pull/dev inherit stdin/stdout/stderr；list/push inherit stdin/stderr且capture stdout，即使nonzero仍保留captured output。Declarations先flush。Missing executable只在对应family execution point出现。
 
-#### Scenario: blocking preflight 禁止 pull
+#### Scenario: four process families
+- **GIVEN** fake executable
+- **WHEN** 各family执行
+- **THEN** exact argv/cwd/env/stdio与capture/inherit semantics成立，无shell/PTY/group
 
-- **GIVEN** runtime 不存在且 inspect-only Prepare 返回 blocking overlay finding
-- **WHEN** 执行 live dev
-- **THEN** 系统在 hydration declaration/pull 前失败
-- **THEN** Shopify 调用计数为零
+#### Scenario: missing executable execution point
+- **GIVEN** existing runtime local Prepare成功但无Shopify executable
+- **WHEN** family开始
+- **THEN** prior local artifacts/declarations保留，在该execution point返回status1
 
-#### Scenario: contained wrong-suffix 在 pull 后拒绝
+### Requirement: Development parser permissive first-value contract
 
-- **GIVEN** `--out` 位于 runtime base 内但末级不是 `alpha-store`，且 runtime 初始不存在
-- **WHEN** 执行 live dev
-- **THEN** 系统先完成 preflight、upsert TOML 与一次 pull，再在 post-pull materialization 返回 store-suffix error
-- **THEN** pulled local tree 与 TOML 保留，`theme dev` 调用计数为零
+List/push parser SHALL 各执行一次typed deserialize且不EOF/end check；first value unknown fields与complete trailing second value accepted。Lookup必须先status success，再要求exact context name、role `development`、nonempty decimal ID且恰一match；duplicate拒绝。Bootstrap先parse/prove role与decimal ID，即使child nonzero仍可接受allocation。ID number/string canonical decimal；malformed/missing/nondevelopment拒绝。禁止`deny_unknown_fields`、EOF check或generic nonzero-first helper。
 
-#### Scenario: hydration failure 保留 partial files 和 exit code
+#### Scenario: permissive lookup/bootstrap
+- **GIVEN** first array/object有unknown fields和trailing second JSON
+- **WHEN** lookup status0或bootstrap nonzero但allocation valid
+- **THEN** 分别reuse/accept exact allocation并继续
 
-- **GIVEN** pull 在写入部分中性 runtime files 后以状态 42 失败
-- **WHEN** dev 等待 hydration child
-- **THEN** partial runtime files 保留且不自动 rollback/cleanup
-- **THEN** stderr 包含 categorized cleanup guidance，主进程返回状态 42
+#### Scenario: duplicate/malformed rejection
+- **GIVEN** duplicate lookup或invalid role/id
+- **WHEN** parse
+- **THEN** categorized failure且不dev
 
-### Requirement: runtime materialization 保留 unmanaged 内容与 owner state
+### Requirement: unique worktree v2 state、port 与 manual lifecycle
 
-Live Prepare 与 existing-runtime dry-run SHALL 从 immutable composition plan 及其 sorted owners 生成 runtime。系统 MUST 更新 managed paths、保留不属于 plan owner inventory 的 pulled/app-owned paths，并把本次成功发布的 runtime/owner snapshot 作为 watch 的 last-good authority；不得用 build 的全量 replacement transaction 删除 unmanaged runtime 内容。
+系统 SHALL 只使用state path exact `<root>/.runtime/shopify/worktree-dev.json`与bytes fixture `tests/fixtures/dev_contract/worktree_v2.json`。JSON field order为`version,id,development_context`,optional `ports`，two-space+LF；unknown fields accepted，trailing JSON rejected。Version exact2；id exact32 lowercase hex；identity/env/context prefixes分别first16/first12/first6。Context exact `Development (<first6>-<safe-first-host-label>)`，safe Unicode letter/number/mark/hyphen，fallback unknown，≤50 Unicode runes。
 
-系统 SHALL 在 selected project root upsert `shopify.theme.toml`，并只创建 dev scope 的 `.runtime/shopify/<store>/`、TOML 与可选 worktree state。Watch 对 runtime JSON 的 accepted editor sync 可以写回其明确 owner 的本地 JSON source；这不形成通用 backfill 行为。
+New state在port selection前先atomic-write identity/context，port选定后二次write；existing state一次update write。Explicit unavailable或auto exhausted可保留valid no-ports state。Writer与TOML相同current safe single-file identity boundary，state symlink/unsafe required startup artifact在任何remote前fatal。
 
-#### Scenario: preserving materialization
+Base port precedencebuilt-in9296→positive registry default→positive store override。Explicit nonzero范围1..65535并point-in-time TCP4 bind `127.0.0.1`；auto window=`min(256,65535-base+1)`，cached port仅在window内复用，否则从`base + first8hex % window`开始circular probe首个available。
 
-- **GIVEN** existing runtime 同时含旧 managed file 与不在 owner inventory 的中性 app-owned file
-- **WHEN** live Prepare 或 existing-runtime dry-run 发布新 plan
-- **THEN** managed file 等于 frozen plan bytes，app-owned file bytes 保持不变
-- **THEN** owner state 与 published runtime snapshot 同步更新为本次 last-good state
+Live顺序为target declaration flush→list exact context→optional push→append exact ID→dev。State保留，无legacy discovery/migration，无automatic delete；输出exact manual actions `shopify theme list --store <store> --role development --json`与`shopify theme delete --store <store> --theme <exact-id>`。
 
-#### Scenario: dev 不生成其它产品 artifact
+#### Scenario: literal state与write order
+- **GIVEN** deterministic synthetic id/context/port
+- **WHEN** create state
+- **THEN** first write先于port probe，second记录port且final bytes等于fixture
 
-- **GIVEN** dev Prepare 成功
-- **WHEN** 检查本地副作用
-- **THEN** 系统不生成 `dist`、deploy artifact、readback evidence bundle 或 backfill artifact
+#### Scenario: port failure retains state
+- **GIVEN** explicit unavailable或window exhausted
+- **WHEN** select
+- **THEN** valid identity/context state可保留且ports omitted，0 remote
 
-### Requirement: Shopify CLI argv、cwd、environment 与 stdio 精确冻结
+#### Scenario: lookup push dev lifecycle
+- **GIVEN** exact context existing或absent
+- **WHEN** unique live
+- **THEN** 分别list→dev或list→push→dev，ID appended，state retained，zero automatic delete
 
-系统 SHALL 通过 structured argv 直接启动 `shopify` executable，禁止 shell 字符串拼接。四类命令 MUST 为：
+### Requirement: watch metadata signature、runtime capture、JSON decisions 与 fatality
 
-1. `shopify theme pull --store <shopify-store> --path <absolute-runtime-root> --no-color`
-2. `shopify theme dev --environment <environment> [--theme <explicit-theme>] --path <absolute-runtime-root> --nodelete --theme-editor-sync --port <port> --live-reload <hot-reload|full-page|off> --no-color`
-3. `shopify theme list --store <shopify-store> --role development --name <development-context> --json --no-color`
-4. `shopify theme push --environment <environment> --path <absolute-runtime-root> --development --development-context <development-context> --nodelete --json --no-color`
+Watcher MUST 遵循下列machine schemas/order/omit，并保持metadata signature与capability-safe runtime capture彼此独立：
 
-Unique allocation 后，resolved `--theme <numeric-id>` SHALL 追加到 dev argv 末尾。所有 Shopify commands SHALL 以 selected project root 为 cwd，并继承 parent environment；后设置的 agent metadata MUST 覆盖同名 inherited values，其它 inherited keys 保持不变。
+| Type | Exact fields |
+|---|---|
+| `RuntimeJSONFile` | `path,sha256`；raw bytes internal |
+| `Change` | `kind,path`,optional `before_sha256,after` |
+| `Decision` | `status,runtime_path`,optional `source_path,source_sha256`,`change_kind,reason`,optional `owner` |
+| `MaterializedOwner` | `runtime_path,layer,source_path,source_sha256,source_mode,runtime_sync_writable`,optional `blocked_reason` |
+| `WatchEvent` | `type`,optional `message,runtime_root,rebuilds(nonzero),runtime_path,source_path,change_kind,reason` |
 
-Metadata MUST 精确为：
+Enums exact：change `create|modify|delete`；decision `applied|no-op|blocked`；event `start|rebuild|warning|error|stop|runtime-json-applied|runtime-json-noop|runtime-json-blocked`。General events lossy/nonblocking；runtime decisions consumer-waiting。
 
-- `SHOPIFY_CLI_AGENT_INFO=n:shopify-theme-composer|v:<CARGO_PKG_VERSION>|p:none|m:none`
-- hydration：`SHOPIFY_CLI_AGENT_IDS=s:shopify-theme-composer|r:dev-runtime-hydration`
-- lookup/bootstrap/dev：`SHOPIFY_CLI_AGENT_IDS=s:shopify-theme-composer|r:dev-hot-reload`
+Input signature exact扫描configured source root→selected store layer root→global overlays root；每root lexical WalkDir，每个nondirectory写`<scan-root>/<relative>|<size>|<mtime-unix-nanoseconds>\n`。不含directory/content/mode/inode/hash；same-size+same-mtime bytes与mode-only edit MAY missed，symlink由later composition处理。Runtime capture另递归拒绝symlink/nonregular，capture allowed roots下lowercase JSON exact bytes/raw SHA并忽略regular nonJSON；initial capture使用capability pre/open/read/post identity，unsafe则0 child；after-ready unsafe发recoverable error、保持snapshot/owners并skip tick。
 
-`<CARGO_PKG_VERSION>` MUST 是编译时真实 package version；未解析的 `i` tag MUST omitted。使用稳定非识别 product/operation label 代替旧 identity 是经批准的 deliberate sanitization divergence，不得复制 prior product/tool identity。
+Per tick order：
 
-Pull 与 dev SHALL inherit stdin/stdout/stderr。List 与 push SHALL inherit stdin/stderr 但 capture stdout；系统不承诺或分配真实 PTY。
+1. capability capture runtime；error则emit/skip tick；
+2. diff sorted path并在成功capture后advance snapshot；
+3. apply decisions sorted，consumer-wait；
+4. updateblocked paths/working owners；
+5. recompute metadata signature；error则emit/skip rebuild；
+6. changed则pending、blocked recheck requested、deadline重置到latest tick+debounce；
+7. due时sorted recheck unresolved blocks并suppress rebuild；
+8. preserving rebuild，分类rebuild/warning/error/fatal。
+
+Decision matrix：
+
+| Owner/class | Create/modify | Delete |
+|---|---|---|
+| writable，current source bytes=owner SHA | strict/generated-header JSON；bytes equal `no-op/bytes_equal`；semantic equal `no-op/json_semantic_equal`；否则capability atomic replace `applied/source_updated` | matching source remove `applied/source_deleted`；absent `no-op/source_already_absent` |
+| nonwritable/governed | equality仍no-op；change `blocked/<blocked_reason|owner_not_writable>` | absent no-op；否则blocked |
+| owner但source bytes drift | semantic equal可no-op；否则 `blocked/source_changed_since_materialization` | same blocked |
+| no owner，accepted store JSON，target absent | NOREPLACE create，synthesize writable owner，`applied/source_created` | `no-op/ownerless_runtime_removed` |
+| no owner，accepted store JSON，target existing | equal no-op/adopt actual SHA；conflict blocked source_changed | ownerless removed no-op |
+| no owner，app-owned preserve | `no-op/app_owned_runtime_preserved`，不block rebuild | ownerless removed no-op |
+| no owner，other | `blocked/owner_not_found` | ownerless removed no-op |
+
+Other exact reasons：`runtime_path_invalid|owner_path_mismatch|owner_source_path_invalid|change_kind_invalid|runtime_change_invalid|runtime_json_invalid|project_root_invalid|owner_source_path_unsafe|source_read_failed|source_write_failed|source_delete_failed`。Generated header只接受recognized leading block comment并保留其后JSON bytes；semantic equality忽略allowed header/format/key order/equivalent number但拒绝invalid/duplicate JSON。Owner drift只比较source byte SHA，`source_mode`不作gate。
+
+Source ancestor unsafe→`blocked/owner_source_path_unsafe`；final leaf/bytes race在可分类时→`blocked/source_changed_since_materialization`，adapter failure用existing write/delete reason；capability traversal/NOREPLACE确保zero external/replacement mutation，child继续。Blocked bytes留在runtime；snapshot只在successful capture后advance；last-good只描述publication/owner authority。Applied/no-op owner changes在later recoverable rebuild failure后仍保留；failed build result不install。
+
+Successful rebuild已经commit后若runtime snapshot refresh失败，new runtime/owners保持installed，emit recoverable error并保留previous snapshot；不得把该post-commit capture error误报为publication rollback。
 
-#### Scenario: hydration process contract
+Live watch始终以absent review intent重新消费composition；遇到review-required rebuild只进入ordinary recoverable blocked/error与last-good retry，MUST NOT隐式生成intent、review-only payload或remote approval。
 
-- **GIVEN** runtime missing 且 hydration 获准
-- **WHEN** 系统启动 pull
-- **THEN** fake executable 观察到 exact pull argv、project-root cwd、hydration metadata override 与分离的 inherited stdout/stderr
+Fatality exhaustive：
 
-#### Scenario: lookup 与 bootstrap capture contract
+| Condition | Result |
+|---|---|
+| required startup artifact unsafe | readiness前fail，0 child |
+| after-ready capture error | lossy error，skip tick，child continues |
+| source signature read error | error，no rebuild tick，child continues |
+| source ancestor/leaf race | blocked/error decision，child continues |
+| ordinary composition/preserving error，old state proven | pending retry，child continues |
+| `PublishedCleanupError` | warning，install success，child continues |
+| rollback uncertainty/unproven restoration | fatal，retain proof-only recovery+lock，no retry |
+| explicit fatal/unexpected watcher return | fatal supervisor path |
 
-- **GIVEN** unique worktree dev 需要查询或创建 Development theme
-- **WHEN** 系统执行 list/push
-- **THEN** stdin/stderr 继承且 stdout 单独 capture 用于单值解析
-- **THEN** fake executable 观察到 exact argv、project-root cwd 与 hot-reload metadata override
+#### Scenario: metadata signature fidelity
+- **GIVEN** same-size/same-mtime bytes edit或mode-only edit
+- **WHEN** compute signature
+- **THEN** signature MAY unchanged；content/mode/identity-hash mutant必须失败exact stream test
 
-#### Scenario: normal dev process contract
+#### Scenario: runtime capture race after readiness
+- **GIVEN** ancestor/leaf swap duringcapture
+- **WHEN** identity gate fails
+- **THEN** error、previous snapshot/owners retained、skip tick、external bytes不进入decision、child continues
 
-- **GIVEN** runtime、target 与 watch readiness 均已准备
-- **WHEN** 系统启动 theme dev
-- **THEN** fake executable 观察到 exact dev argv；显式 theme 保持在原 audited position，worktree allocation theme 追加在 argv 末尾
-- **THEN** stdin/stdout/stderr 继承且 stdout/stderr 不被合并
+#### Scenario: source race局部blocked
+- **GIVEN** source parent/leaf在SHA check后交换
+- **WHEN** apply
+- **THEN** exact existing blocked/error reason、zero external/replacement write/delete、child continues
 
-### Requirement: Development JSON parser 保持 permissive single-decode
+#### Scenario: fatality boundary
+- **GIVEN** ordinary rebuild、cleanup warning、rollback uncertainty
+- **WHEN** watcher分类
+- **THEN** 前两者continue并分别retry/install；只有rollback uncertainty fatal
 
-List 与 push stdout parser SHALL 分别只 decode 第一个 JSON array/object，默认接受第一个值中的 unknown fields，并且 MUST NOT 读取或拒绝其后的第二个完整 JSON value。Parser SHALL 保留 numeric/string decimal ID 输入；lookup 只接受 role 精确为 `development`、name 精确匹配 context、ID 非空十进制且恰好一个 match，重复 match 必须拒绝。Bootstrap 只接受 role `development` 与非空十进制 ID。
+### Requirement: direct-child supervisor、signals 与 platform boundary
 
-Lookup child MUST 成功退出后才可使用解析值。Bootstrap child 即使 non-zero，只要 capture 的第一个 JSON value 已证明有效 Development allocation，系统仍 SHALL 接受 allocation 并继续；不得在本 change 改为 strict EOF/unknown-field schema。
+Supervisor SHALL 仅在watch readiness和Development allocation后注册signal。它只管理direct child，不建group/session/descendant ownership；one-slot signal可coalesce，repeated signal不加速约5秒deadline；simultaneous signal/watcher/child无priority contract。
 
-#### Scenario: permissive lookup value
+| Selected source | Action/direct child | Return |
+|---|---|---|
+| parent SIGINT/SIGTERM | cancel；send same signal；约5秒后kill attempt；mandatory sole wait/reap | child Wait result；不join watcher |
+| fatal/unexpected watcher | cancel；send TERM；same wait/kill/reap | join categorized watcher+child |
+| ordinary child exit | cancel；Wait goroutine已reap | exact child result；不join watcher |
+| child start failure | cancel；无Wait goroutine | start error；不join watcher |
 
-- **GIVEN** list stdout 的第一个 array 含 exact Development context、numeric/string decimal ID 与 unknown field，随后还有第二个完整 JSON object
-- **WHEN** lookup child 状态为 0
-- **THEN** 系统接受第一个 exact match、忽略 unknown/trailing value、跳过 push并继续 dev
+Direct signal-send与kill errors全部忽略（含non-`ESRCH`），但绝不能early return，必须wait/reap。Child positive exit preserved；signal/no numeric/internal fallback1。Non-Unix gate属于R1，不能推迟到project work后。
 
-#### Scenario: duplicate lookup 被拒绝
+#### Scenario: ignored signal/kill error仍reap
+- **GIVEN** ESRCH、non-ESRCH send error或kill error注入
+- **WHEN** selected supervisor path
+- **THEN** error ignored但sole child result mandatory wait/reap，early-return mutant留下unreaped child并失败
 
-- **GIVEN** 第一个 list array 含两个相同 context/name/role 的有效 Development entries
-- **WHEN** parser 解析 lookup stdout
-- **THEN** 系统返回 ambiguous allocation error，不执行 push/dev
+#### Scenario: fatal watcher TERM与join
+- **GIVEN** fatal watcher且child running
+- **WHEN** supervisor
+- **THEN** direct child收TERM、约5秒后kill/reap，返回joined categories
 
-#### Scenario: non-zero bootstrap 仍可证明 allocation
+#### Scenario: ordinary return nonjoin/direct-only
+- **GIVEN** child exit/start failure
+- **WHEN** return
+- **THEN** cancellation requested但不join watcher，不signal process group/descendants
 
-- **GIVEN** lookup 没有 exact match，push stdout 第一个 object 含 valid numeric Development ID、unknown fields 与 trailing second value，但 child non-zero
-- **WHEN** 系统解析 bootstrap output
-- **THEN** 系统接受已证明的 allocation、保留 state并继续 dev
-- **THEN** malformed、missing ID 或 non-Development role 仍必须失败
+### Requirement: stdout、stderr、exit 与 evidence boundary
 
-### Requirement: unique worktree Development lifecycle 只做显式分配和手工清理
+系统 MUST 按下表保持stdout/stderr/exit与evidence boundary：
 
-Unique worktree dev SHALL 通过 `.runtime/shopify/worktree-dev.json` 记录并复用 audited development context 与 port allocation。系统 SHALL 在任何 list/push/dev 前输出 plan 与 remote target declaration；随后先 list exact context，仅在无 exact match 时 push Development theme，并把 resolved ID 追加到 dev argv。
+| Phase/outcome | stdout | stderr/category | Exit/effect/evidence |
+|---|---|---|---|
+| early validation | empty | typed flag/platform/product | 1，zero project/remote effect |
+| dry JSON | exact fixture JSON only | empty | 0；matrix local effects；0 Shopify |
+| dry human | plan→optional hydration/development→command | empty | 0；commands仅plan |
+| live hydration | declaration flush后pull stdout inherited | pull stderr+cleanup context | positive child code else1；partial tree retained；declared remote read only |
+| live Prepare | plan→target flush | none yet | local runtime/TOML written；remote-write intent/publish=false only |
+| list/push | allocation/manual lines；captured stdout不forward | child stderr/parser category | state retained；read/write declaration非readback |
+| recoverable watch | no stdout | watch error | child continues；failed build未install |
+| cleanup warning | no stdout | watch warning | success installed，child continues |
+| runtime decision | no stdout | exact event fields | onlyapplied可mutate explicit local source |
+| child exit/signal | inherited streams | returned error text if nonzero | exact positive child code else1 |
+| fatal watcher | no new stdout | joined categories | terminate/reap；remote state unknown |
+| missing executable | prior declarations remain | execution-point not-found | 1；zero call for missing executable |
 
-Allocation 成功后 stdout SHALL 输出可操作的 manual list/delete guidance。停止 dev、bootstrap failure 或普通 child failure MUST NOT 自动执行 `theme delete`；local worktree context state 保留以便审计/重试。
+Human OS wording/punctuation只需categorical；Plan JSON、argv/cwd/env/stdio、machine tokens、declaration key/order/flush与exit selection exact。Local publication、remote_write=true或fake call不得称remote success/readback/Publish/Live。
 
-#### Scenario: reuse existing exact context
+#### Scenario: direct child exit与stream separation
+- **GIVEN** child写stdout/stderr并exit23
+- **WHEN** wait
+- **THEN** streams分离且main exit23
 
-- **GIVEN** worktree state 已解析 context/port，list 返回唯一 exact Development theme
-- **WHEN** 启动 unique worktree dev
-- **THEN** 调用顺序为 target declaration → list → dev，push 调用计数为零
-- **THEN** dev argv 末尾包含 resolved theme ID
+#### Scenario: recoverable与fatal output
+- **GIVEN** watch recoverable error或fatal return
+- **WHEN** render
+- **THEN** recoverable仅stderr event且child continues；fatal joins category并terminate/reap
 
-#### Scenario: bootstrap new context
+### Requirement: hermetic verification、mutation coverage 与 Cannot Claim
 
-- **GIVEN** list 成功但没有 exact context
-- **WHEN** 启动 unique worktree dev
-- **THEN** 调用顺序为 target declaration → list → push → dev
-- **THEN** context/port state 保留并输出 manual cleanup guidance，不执行 delete
+实现验证 SHALL 使用tracked exact fixtures、Rust focused/full tests、Python stdlib black-box与optional caller-provided oracle differential。Fixture仅包含`alpha-store`、`example.myshopify.com`、synthetic IDs和`<ROOT>`；tests逐byte比较，不canonicalize alias/semantic JSON。Differential unset explicit skip，invalid executable fail，normalization只替换TempDir root。
 
-#### Scenario: bootstrap failure 不自动清理
+Mutation suite MUST覆盖11 requirements、MODIFIED composition prerequisite、two-Prepare reuse、legacy field reintroduction、TOML symlink/table swallowing、preserving ancestor/destination/recovery/rollback-lock、metadata signature strengthening、runtime/source races、source_mode gate、readiness、fatality、signal/kill error reap、process-group/all-path-join。Teardown证明fake children reaped，unexpected Shopify/delete/network/remote action count zero；unsupported cfg证明在registry/Git/mutation前失败。
 
-- **GIVEN** push 未能证明有效 Development allocation
-- **WHEN** unique worktree bootstrap 失败
-- **THEN** 系统不启动 dev、不执行 delete，并保留已经写入的 local worktree state
+真实Shopify/auth/network/theme、interactive PTY/browser、CLI compatibility、Git write/remote、descendants、crash/power-loss、uninsertable race、deploy/readback/backfill/Connector/Publish/Live保持`Cannot Claim`；ignored audits不作为release/runtime input。
 
-### Requirement: watcher 在 child 启动前 ready 并按 last-good 收敛
+#### Scenario: fake-only gates
+- **GIVEN** local suites/fixtures/mutants通过
+- **WHEN** 交付report
+- **THEN** 可声明local contract verified，并列出所有remote/platform/durability Cannot Claim
 
-Watch interval 默认值 SHALL 为 500 ms，debounce 默认值 SHALL 为 300 ms；任一 non-positive configured value MUST normalize 到对应默认值。Watcher SHALL 先冻结 input signature、解析 runtime、载入 owners并 capture 初始 runtime snapshot，然后发出 readiness；Shopify child MUST NOT 在 readiness 前启动，pre-ready fatal error 必须阻止 child start。
-
-Source change SHALL 安排一次 debounced rebuild。Runtime JSON changes SHALL 先分类：owned且允许的 JSON edit 为 `applied` 并可写回对应 source；preserved app-owned JSON 为 `noop`；governed/conflicting edit 为 `blocked`。Recoverable rebuild error MUST 保留上一次 published runtime/owner snapshot 作为 last-good state。Runtime JSON decision event SHALL 等待 consumer 接收后才继续；一般 watch event 可保持 lossy。
-
-#### Scenario: readiness gate
-
-- **GIVEN** watch enabled
-- **WHEN** watcher 建立初始 input/runtime/owner snapshots
-- **THEN** readiness event 先于 Shopify child start
-- **THEN** 初始 snapshot 失败时 child 调用计数为零
-
-#### Scenario: debounced source rebuild
-
-- **GIVEN** watcher ready 且受管 source 在 debounce window 内发生一次或多次变化
-- **WHEN** debounce 到期
-- **THEN** 系统发布一次收敛 rebuild event并在 child 继续运行时更新 runtime
-
-#### Scenario: runtime JSON decision matrix
-
-- **GIVEN** watcher 分别观察 owned allowed JSON、preserved app-owned JSON 与 governed/conflicting JSON 变化
-- **WHEN** watcher 分类变化
-- **THEN** events 分别为 `applied`、`noop`、`blocked`
-- **THEN** 只有 `applied` 可以写回明确 owner source，`noop` 不改 source，`blocked` 保留 last-good runtime/owner state
-
-#### Scenario: recoverable rebuild 保留 last-good
-
-- **GIVEN** 已存在成功 published snapshot，后续 source rebuild 返回 recoverable error
-- **WHEN** watcher 继续运行
-- **THEN** runtime 与 owner authority 保持为此前 last-good snapshot，不把失败候选声明为已应用
-
-### Requirement: supervisor 只管理 direct child 并冻结信号与等待边界
-
-Unix supervisor SHALL 监听 parent `SIGINT` 与 `SIGTERM`，取消 watcher并把同一 signal 只转发给 direct Shopify child。转发后 SHALL 等待 direct child 最多约 5 秒；超时则 kill direct child 并 wait/reap。系统 MUST NOT 创建、拥有或 signal process group，也不得声称清理 descendants。
-
-Fatal watcher return SHALL cancel watcher、向 direct child 发送 `SIGTERM`、按同一 5 秒边界等待/kill，并 join watcher/child errors。Ordinary child exit 或 child start failure SHALL 请求 watcher cancellation，但 MUST 保留 audited non-join return behavior；不得在本 change 等待所有 watcher path 完成。
-
-非已验证 platform MUST 在读取或修改 runtime、写入 dev local artifacts或启动 Shopify child 前 fail-closed，并标记 filesystem identity、signal 与 child lifecycle behavior `Cannot Claim`。
-
-#### Scenario: parent SIGINT 转发到 direct child
-
-- **GIVEN** watcher ready 且 direct child 正在运行
-- **WHEN** parent 收到 SIGINT
-- **THEN** direct child 收到 SIGINT，watcher cancellation 被请求并等待 child
-- **THEN** 中性 child 正常按 SIGINT 结束时主进程返回状态 130
-
-#### Scenario: direct child 忽略 TERM
-
-- **GIVEN** direct child 记录 SIGTERM 但不退出
-- **WHEN** parent SIGTERM 或 fatal watcher 触发 termination
-- **THEN** supervisor 约 5 秒后 kill 并 reap direct child
-- **THEN** 主进程返回状态 1，不声称 descendants 已终止
-
-#### Scenario: ordinary child return 不 join watcher
-
-- **GIVEN** direct child 正常退出或无法 start
-- **WHEN** dev 返回 caller
-- **THEN** supervisor 请求 watcher cancellation，但不等待 watcher 在所有 path 完成
-- **THEN** complete watcher cleanup 保持 `Cannot Claim`
-
-#### Scenario: fatal watcher 终止 child
-
-- **GIVEN** watcher ready 后返回 fatal error且 direct child 仍运行
-- **WHEN** supervisor 接收 fatal watcher result
-- **THEN** direct child 收到 SIGTERM并按 5 秒规则被等待/kill
-- **THEN** watcher 与 child errors 合并为 categorized failure
-
-### Requirement: stdout stderr 与 exit status 保留 evidence 顺序
-
-Live hydration declaration SHALL 先于 pull stdout；plan 与 remote target declarations SHALL 先于 list/push/dev output；manual cleanup guidance SHALL 在 Development allocation 后输出。Child stdout/stderr MUST 按其 family 的 inherit/capture contract 保持分离。
-
-直接 child 的 `ExitError` numeric status SHALL 由主进程保留；missing executable SHALL 在对应 execution point 才出现。Missing Git 在 Shopify 前失败；existing-runtime missing Shopify 可以发生在 local Prepare、plan/target declaration 之后。Signal/forced-kill 与 internal categorized errors SHALL 按已冻结 mapping 返回，不得把 remote-write declaration误称为 Publish/Live 成功。
-
-#### Scenario: direct child exit code 透传
-
-- **GIVEN** theme dev child 分别写 stdout/stderr 后以状态 23 退出
-- **WHEN** 主进程等待 child
-- **THEN** stdout/stderr 保持分离，主进程状态为 23
-
-#### Scenario: Shopify executable 在运行点缺失
-
-- **GIVEN** existing runtime 的 local Prepare 成功但 PATH 中没有 Shopify executable
-- **WHEN** dev 已输出 plan 与 remote target declaration并准备启动相应 Shopify family
-- **THEN** 系统在该 execution point 返回 executable-not-found 类别和状态 1
-- **THEN** 已有 local artifacts 保留，不声称 remote action 已发生
-
-### Requirement: dev 验证仅使用 hermetic fake 并分层声明远程效果
-
-实现验证 SHALL 使用中性 TempDir、临时 PATH 中的 fake `git`/`shopify`、Rust tests 与 Python stdlib black-box/differential harness。Fake evidence 可证明 argv、cwd、environment、stdio wiring、files、events、ordering、exit/signal behavior，但 MUST NOT 证明真实 Shopify auth/network/theme contents、真实 interactive terminal/PTY、browser hot reload 或 Shopify CLI version compatibility。
-
-Dev Plan/报告 SHALL 区分：hydration 与 unique lookup 是 declared remote read；Development bootstrap 与 theme dev 是 declared remote write；publish=false。没有真实 readback 时不得声称 remote success；停止 dev 不得声称 Development theme 已删除。
-
-#### Scenario: fake-only contract suite 全绿
-
-- **GIVEN** Rust 与 Python hermetic suites 在 fake executable 上全部通过
-- **WHEN** 生成阶段交付报告
-- **THEN** 报告可声明 local runtime/argv/order/supervisor contract 已验证
-- **THEN** real Shopify/auth/network、remote contents、true PTY、descendant cleanup、atomic crash recovery、deploy、readback、backfill、Connector、Publish 与 Live 均标记 `Cannot Claim`
+#### Scenario: teardown无外部副作用
+- **GIVEN** 任一success/failure test
+- **WHEN** teardown
+- **THEN** direct fake children已reap，unexpected Shopify/delete/network/remote counts为0
