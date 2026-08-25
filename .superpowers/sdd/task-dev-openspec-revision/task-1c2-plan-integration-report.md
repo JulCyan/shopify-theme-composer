@@ -23,7 +23,7 @@
 Active OpenSpec 与现有 frozen API/test 未发现合同冲突。冻结审计 baseline object
 `6fae358a6dcecb51dbc77ae775e2bf3fa665b850` 不在本地 object database，未进行其
 provenance-only source differential；实现以 active OpenSpec 为规范，并保留已审查 API 的现有行为。
-未读取禁止的 `shopify-theme-workbench`。
+未读取被排除的项目目录。
 
 ## 修改文件与 API
 

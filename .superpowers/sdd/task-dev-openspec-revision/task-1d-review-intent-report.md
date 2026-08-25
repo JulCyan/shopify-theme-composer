@@ -211,7 +211,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-targets --all-features
 python3 -m unittest discover -s tests/blackbox -p 'test_*.py' -v
 python3 -m unittest discover -s tests/differential -p 'test_*.py' -v
-/Users/julcyan/.npm/_npx/833275e9fcb28e00/node_modules/.bin/openspec validate freeze-dev-runtime-orchestration --type change --strict --no-interactive
+openspec validate freeze-dev-runtime-orchestration --type change --strict --no-interactive
 git diff --check
 ```
 
