@@ -154,6 +154,7 @@ pub(crate) struct DevArguments {
         long,
         default_value = "0",
         allow_hyphen_values = true,
+        value_parser = parse_go_int,
         overrides_with = "port"
     )]
     port: i64,
@@ -173,6 +174,7 @@ pub(crate) struct DevArguments {
         require_equals = true,
         default_missing_value = "true",
         default_value = "false",
+        value_parser = parse_go_bool,
         overrides_with = "worktree_dev"
     )]
     worktree_dev: bool,
@@ -184,6 +186,7 @@ pub(crate) struct DevArguments {
         require_equals = true,
         default_missing_value = "true",
         default_value = "true",
+        value_parser = parse_go_bool,
         overrides_with = "watch"
     )]
     watch: bool,
@@ -211,6 +214,7 @@ pub(crate) struct DevArguments {
         require_equals = true,
         default_missing_value = "true",
         default_value = "false",
+        value_parser = parse_go_bool,
         overrides_with = "dry_run"
     )]
     dry_run: bool,
@@ -222,6 +226,7 @@ pub(crate) struct DevArguments {
         require_equals = true,
         default_missing_value = "true",
         default_value = "false",
+        value_parser = parse_go_bool,
         overrides_with = "json"
     )]
     json: bool,
@@ -609,9 +614,24 @@ impl DevPlan {
 }
 
 pub fn render_dev_plan_json(plan: &DevPlan) -> Result<String, serde_json::Error> {
-    let mut json = serde_json::to_string_pretty(plan)?;
+    let mut json = escape_go_json_html(serde_json::to_string_pretty(plan)?);
     json.push('\n');
     Ok(json)
+}
+
+fn escape_go_json_html(json: String) -> String {
+    let mut escaped = String::with_capacity(json.len());
+    for character in json.chars() {
+        match character {
+            '&' => escaped.push_str("\\u0026"),
+            '<' => escaped.push_str("\\u003c"),
+            '>' => escaped.push_str("\\u003e"),
+            '\u{2028}' => escaped.push_str("\\u2028"),
+            '\u{2029}' => escaped.push_str("\\u2029"),
+            _ => escaped.push(character),
+        }
+    }
+    escaped
 }
 
 pub fn render_dev_plan_human(plan: &DevPlan) -> String {
@@ -749,9 +769,7 @@ fn parse_go_duration(raw: &str) -> Result<i64, String> {
                 return Err(format!("Go duration overflows int64: {raw:?}"));
             }
         }
-        total = total
-            .checked_add(component)
-            .ok_or_else(|| format!("Go duration overflows int64: {raw:?}"))?;
+        total = total.wrapping_add(component);
         if total > limit {
             return Err(format!("Go duration overflows int64: {raw:?}"));
         }
@@ -765,6 +783,122 @@ fn parse_go_duration(raw: &str) -> Result<i64, String> {
         }
     } else {
         i64::try_from(total).map_err(|_| format!("Go duration overflows int64: {raw:?}"))
+    }
+}
+
+fn parse_go_int(raw: &str) -> Result<i64, String> {
+    let (negative, unsigned) = match raw.as_bytes().first() {
+        Some(b'-') => (true, &raw[1..]),
+        Some(b'+') => (false, &raw[1..]),
+        _ => (false, raw),
+    };
+    if unsigned.is_empty() {
+        return Err(format!("invalid Go int {raw:?}"));
+    }
+
+    let bytes = unsigned.as_bytes();
+    let (base, digits) = if bytes[0] == b'0' {
+        if bytes.len() >= 3 {
+            match bytes[1].to_ascii_lowercase() {
+                b'b' => (2_u64, &unsigned[2..]),
+                b'o' => (8_u64, &unsigned[2..]),
+                b'x' => (16_u64, &unsigned[2..]),
+                _ => (8_u64, &unsigned[1..]),
+            }
+        } else {
+            (8_u64, &unsigned[1..])
+        }
+    } else {
+        (10_u64, unsigned)
+    };
+
+    let mut magnitude = 0_u64;
+    let mut has_underscore = false;
+    for byte in digits.bytes() {
+        if byte == b'_' {
+            has_underscore = true;
+            continue;
+        }
+        let digit = match byte {
+            b'0'..=b'9' => u64::from(byte - b'0'),
+            b'a'..=b'z' => u64::from(byte - b'a') + 10,
+            b'A'..=b'Z' => u64::from(byte - b'A') + 10,
+            _ => return Err(format!("invalid Go int {raw:?}")),
+        };
+        if digit >= base {
+            return Err(format!("invalid Go int {raw:?}"));
+        }
+        magnitude = magnitude
+            .checked_mul(base)
+            .and_then(|value| value.checked_add(digit))
+            .ok_or_else(|| format!("Go int overflows target int: {raw:?}"))?;
+    }
+    if has_underscore && !go_int_underscore_ok(raw) {
+        return Err(format!("invalid Go int {raw:?}"));
+    }
+
+    let cutoff = 1_u64 << (isize::BITS - 1);
+    if negative {
+        if magnitude > cutoff {
+            return Err(format!("Go int overflows target int: {raw:?}"));
+        }
+        if magnitude == 1_u64 << 63 {
+            Ok(i64::MIN)
+        } else {
+            Ok(-(magnitude as i64))
+        }
+    } else if magnitude >= cutoff {
+        Err(format!("Go int overflows target int: {raw:?}"))
+    } else {
+        Ok(magnitude as i64)
+    }
+}
+
+fn go_int_underscore_ok(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut index = usize::from(matches!(bytes.first(), Some(b'+' | b'-')));
+    let mut previous_was_digit = false;
+    let mut hexadecimal = false;
+
+    if bytes.len().saturating_sub(index) >= 2
+        && bytes[index] == b'0'
+        && matches!(bytes[index + 1].to_ascii_lowercase(), b'b' | b'o' | b'x')
+    {
+        hexadecimal = bytes[index + 1].eq_ignore_ascii_case(&b'x');
+        index += 2;
+        previous_was_digit = true;
+    }
+
+    let mut previous_was_underscore = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        let is_digit = byte.is_ascii_digit()
+            || (hexadecimal && matches!(byte.to_ascii_lowercase(), b'a'..=b'f'));
+        if is_digit {
+            previous_was_digit = true;
+            previous_was_underscore = false;
+        } else if byte == b'_' {
+            if !previous_was_digit {
+                return false;
+            }
+            previous_was_digit = false;
+            previous_was_underscore = true;
+        } else {
+            if previous_was_underscore {
+                return false;
+            }
+            previous_was_digit = false;
+        }
+        index += 1;
+    }
+    !previous_was_underscore
+}
+
+fn parse_go_bool(raw: &str) -> Result<bool, String> {
+    match raw {
+        "1" | "t" | "T" | "TRUE" | "true" | "True" => Ok(true),
+        "0" | "f" | "F" | "FALSE" | "false" | "False" => Ok(false),
+        _ => Err(format!("invalid Go bool {raw:?}")),
     }
 }
 

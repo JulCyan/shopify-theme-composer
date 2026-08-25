@@ -214,6 +214,8 @@ fn parser_preserves_go_boolean_and_duration_forms() {
         ("-9223372036854775.808us", i64::MIN),
         ("-9223372036s854ms775us808ns", i64::MIN),
         ("-2562047h47m16.854775808s", i64::MIN),
+        ("9223372036854775808ns9223372036854775808ns", 0),
+        ("-9223372036854775808ns9223372036854775808ns", 0),
     ] {
         let parsed = parse(&["--watch-interval", raw]).expect("parse Go duration");
         assert_eq!(
@@ -227,6 +229,72 @@ fn parser_preserves_go_boolean_and_duration_forms() {
             parse(&["--watch-interval", raw]).is_err(),
             "accepted {raw:?}"
         );
+    }
+}
+
+#[test]
+fn parser_preserves_go_int_and_bool_grammars() {
+    for (raw, expected) in [
+        ("0", 0),
+        ("010", 8),
+        ("0o10", 8),
+        ("0O10", 8),
+        ("0x2450", 9_296),
+        ("0X10", 16),
+        ("0b10", 2),
+        ("0B10", 2),
+        ("1_000", 1_000),
+        ("0x_10", 16),
+        ("+0x10", 16),
+        ("-0x1", -1),
+        ("9223372036854775807", i64::MAX),
+        ("-9223372036854775808", i64::MIN),
+    ] {
+        let parsed = parse(&["--port", raw]).expect("parse Go int");
+        assert_eq!(parsed.port, expected, "{raw}");
+    }
+    for raw in [
+        "08",
+        "0x",
+        "_1",
+        "1__0",
+        "1_",
+        "0b2",
+        "9223372036854775808",
+        "-9223372036854775809",
+    ] {
+        assert!(parse(&["--port", raw]).is_err(), "accepted {raw:?}");
+    }
+
+    for (raw, expected) in [
+        ("1", true),
+        ("t", true),
+        ("T", true),
+        ("TRUE", true),
+        ("true", true),
+        ("True", true),
+        ("0", false),
+        ("f", false),
+        ("F", false),
+        ("FALSE", false),
+        ("false", false),
+        ("False", false),
+    ] {
+        let parsed = parse(&[
+            &format!("--worktree-dev={raw}"),
+            &format!("--watch={raw}"),
+            &format!("--dry-run={raw}"),
+            &format!("--json={raw}"),
+        ])
+        .expect("parse Go bool");
+        assert_eq!(parsed.worktree_dev, expected, "worktree-dev={raw}");
+        assert_eq!(parsed.watch, expected, "watch={raw}");
+        assert_eq!(parsed.dry_run, expected, "dry-run={raw}");
+        assert_eq!(parsed.json, expected, "json={raw}");
+    }
+    for raw in ["", "yes", "on", "TRUE "] {
+        let argument = format!("--watch={raw}");
+        assert!(parse(&[&argument]).is_err(), "accepted {raw:?}");
     }
 }
 
@@ -469,6 +537,62 @@ fn three_plan_fixtures_are_byte_exact_and_nonlegacy() {
             assert!(!json.contains(absent));
         }
     }
+}
+
+#[test]
+fn plan_json_preserves_go_html_and_line_separator_escaping() {
+    let root = Path::new("/synthetic/project&<edge>\u{2028}\u{2029}");
+    let hash = "fc8894706dfd40d714da67bcca25395c1504f657f77f7231e1ef89f6425f1c65";
+    let plan = DevPlan::from_input(plan_input(
+        root,
+        hash,
+        HydrationPlan::required(
+            "example.myshopify.com",
+            root.join(".runtime/shopify/alpha-store"),
+            false,
+        ),
+    ));
+
+    let actual = render_dev_plan_json(&plan).expect("serialize escaped plan");
+    let raw_root = root.to_str().expect("UTF-8 synthetic root");
+    let escaped_root = r"/synthetic/project\u0026\u003cedge\u003e\u2028\u2029";
+    let expected =
+        expected_fixture("plan_missing_runtime.json", root).replace(raw_root, escaped_root);
+
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn nonempty_theme_has_exact_field_order_and_command_position() {
+    let fixture = tempfile::tempdir().expect("create fixture root");
+    let root = fixture.path();
+    let hash = "fc8894706dfd40d714da67bcca25395c1504f657f77f7231e1ef89f6425f1c65";
+    let mut input = plan_input(
+        root,
+        hash,
+        HydrationPlan::required(
+            "example.myshopify.com",
+            root.join(".runtime/shopify/alpha-store"),
+            false,
+        ),
+    );
+    input.options.theme = "synthetic-theme".to_owned();
+
+    let actual =
+        render_dev_plan_json(&DevPlan::from_input(input)).expect("serialize explicit theme plan");
+    let expected = expected_fixture("plan_missing_runtime.json", root)
+        .replacen(
+            "  \"environment\": \"dev-alpha-store\",\n  \"port\": 9292,",
+            "  \"environment\": \"dev-alpha-store\",\n  \"theme\": \"synthetic-theme\",\n  \"port\": 9292,",
+            1,
+        )
+        .replacen(
+            "    \"dev-alpha-store\",\n    \"--path\",",
+            "    \"dev-alpha-store\",\n    \"--theme\",\n    \"synthetic-theme\",\n    \"--path\",",
+            1,
+        );
+
+    assert_eq!(actual, expected);
 }
 
 #[test]

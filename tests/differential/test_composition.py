@@ -177,6 +177,75 @@ class CompositionDifferentialTests(unittest.TestCase):
         if hasattr(self, "reference"):
             self.reference.close()
 
+    def test_dev_parser_go_int_bool_and_duration_boundaries_match(self) -> None:
+        cases = [
+            ("int-octal", ("dev", "--port", "010")),
+            ("int-hex", ("dev", "--port", "0x2450")),
+            ("int-binary", ("dev", "--port", "0b10")),
+            ("int-underscore", ("dev", "--port", "1_000")),
+            ("int-signed", ("dev", "--port", "-0x1")),
+            ("int-invalid-octal", ("dev", "--port", "08")),
+            (
+                "int-overflow",
+                ("dev", "--port", "9223372036854775808"),
+            ),
+            *[
+                (f"bool-{value}", ("dev", f"--watch={value}"))
+                for value in (
+                    "1",
+                    "t",
+                    "T",
+                    "TRUE",
+                    "true",
+                    "True",
+                    "0",
+                    "f",
+                    "F",
+                    "FALSE",
+                    "false",
+                    "False",
+                    "yes",
+                )
+            ],
+            (
+                "duration-wrap-positive",
+                (
+                    "dev",
+                    "--watch-interval",
+                    "9223372036854775808ns9223372036854775808ns",
+                ),
+            ),
+            (
+                "duration-wrap-negative",
+                (
+                    "dev",
+                    "--watch-interval",
+                    "-9223372036854775808ns9223372036854775808ns",
+                ),
+            ),
+            (
+                "duration-overflow",
+                ("dev", "--watch-interval", "9223372036854775808ns1ns"),
+            ),
+        ]
+
+        for label, arguments in cases:
+            with self.subTest(label=label):
+                rust = self.rust.run(*arguments, binary=composer_binary())
+                reference = self.reference.run(*arguments, binary=self.oracle)
+
+                self.assertEqual(rust.returncode, reference.returncode)
+                self.assertEqual(rust.stdout, reference.stdout)
+                self.assertEqual(
+                    "--store is required" in rust.stderr,
+                    "--store is required" in reference.stderr,
+                )
+
+        self.assertEqual(self.rust.git_calls(), [])
+        self.assertEqual(self.reference.git_calls(), [])
+        self.assertEqual(self.rust.shopify_calls(), [])
+        self.assertEqual(self.reference.shopify_calls(), [])
+
     def test_common_check_json_matches_after_narrow_normalization(self) -> None:
         rust = self.rust.run(
             "check",
