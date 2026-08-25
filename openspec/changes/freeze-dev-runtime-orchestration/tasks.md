@@ -28,11 +28,11 @@
 
 ## 4. TOML、hydration 与两个独立 Prepare
 
-- [ ] 4.1 先用`shopify_theme_new.toml`写RED exact header/key/order/final-LF/new0644/existing-mode/any-table-boundary tests；final symlink必须在0 remote前失败。
-- [ ] 4.2 先写RED三行dry-run matrix、status0 missing/file/symlink、partial pull status、late wrong-suffix和retained-tree tests。
-- [ ] 4.3 先写RED mutation：fake pull在preliminary/final之间改source与registry，final evaluation观察later state且只复制initial hydration三fields。
-- [ ] 4.4 实现straight-line initial plan→independent dry Prepare→pull→Lstat→independent live Prepare；preliminary Plan丢弃，不新增state machine。
-- [ ] 4.5 Mutants前移suffix、复用preliminary Plan、pull后才reject TOML symlink或吞掉其它TOML table均必须RED。
+- [x] 4.1 先用`shopify_theme_new.toml`写RED exact header/key/order/final-LF/new0644/existing-mode/any-table-boundary tests；final symlink必须在0 remote前失败。
+- [x] 4.2 先写RED三行dry-run matrix、status0 missing/file/symlink、partial pull status、late wrong-suffix和retained-tree tests。
+- [x] 4.3 先写RED mutation：fake pull在preliminary/final之间改source与registry，final evaluation观察later state且只复制initial hydration三fields。
+- [x] 4.4 实现straight-line initial plan→independent dry Prepare→pull→Lstat→independent live Prepare；preliminary Plan丢弃，不新增state machine。
+- [x] 4.5 Mutants前移suffix、复用preliminary Plan、pull后才reject TOML symlink或吞掉其它TOML table均必须RED。
 
 ## 5. Shopify process adapters、metadata 与 permissive parsers
 
