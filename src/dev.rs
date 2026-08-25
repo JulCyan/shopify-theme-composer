@@ -9,8 +9,20 @@ use std::str::FromStr;
 use clap::{ArgAction, Args, Parser};
 use serde::Serialize;
 
+use crate::composition::materialize::MaterializationError;
+use crate::composition::plan::MaterializedOwner;
 use crate::composition::plan::{CompositionPlan, PreflightStatus};
 use crate::evidence::EvaluationEvidence;
+
+#[cfg(unix)]
+mod prepare;
+#[cfg(unix)]
+mod theme_toml;
+
+#[cfg(unix)]
+pub use prepare::{plan_runtime_hydration, prepare};
+#[cfg(unix)]
+pub use theme_toml::{ThemeEnvironment, upsert_theme_environment};
 
 const DEFAULT_PORT: u16 = 9292;
 const DEFAULT_LIVE_RELOAD: &str = "hot-reload";
@@ -340,26 +352,44 @@ impl PlatformSupport {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug)]
 pub struct DevError {
-    category: &'static str,
+    category: String,
     context: String,
+    materialization: Option<Box<MaterializationError>>,
 }
 
 impl DevError {
-    pub fn new(category: &'static str, context: impl Into<String>) -> Self {
+    pub fn new(category: impl Into<String>, context: impl Into<String>) -> Self {
         Self {
-            category,
+            category: category.into(),
             context: context.into(),
+            materialization: None,
         }
     }
 
-    pub const fn category(&self) -> &'static str {
-        self.category
+    pub(crate) fn from_materialization(
+        category: impl Into<String>,
+        context: impl Into<String>,
+        error: MaterializationError,
+    ) -> Self {
+        Self {
+            category: category.into(),
+            context: context.into(),
+            materialization: Some(Box::new(error)),
+        }
+    }
+
+    pub fn category(&self) -> &str {
+        &self.category
     }
 
     pub fn context(&self) -> &str {
         &self.context
+    }
+
+    pub fn materialization_error(&self) -> Option<&MaterializationError> {
+        self.materialization.as_deref()
     }
 }
 
@@ -369,7 +399,13 @@ impl fmt::Display for DevError {
     }
 }
 
-impl std::error::Error for DevError {}
+impl std::error::Error for DevError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.materialization
+            .as_deref()
+            .map(|error| error as &(dyn std::error::Error + 'static))
+    }
+}
 
 pub fn run_dev_boundary<T, F>(
     options: DevOptions,
@@ -442,6 +478,18 @@ impl HydrationPlan {
             remote_read: false,
         }
     }
+
+    pub const fn is_required(&self) -> bool {
+        self.required
+    }
+
+    pub fn command(&self) -> &[String] {
+        &self.command
+    }
+
+    pub const fn remote_read(&self) -> bool {
+        self.remote_read
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -450,6 +498,7 @@ pub struct ProvenComposition {
     deliverable: bool,
     materialized_root_sha256: String,
     overlay_evaluation: EvaluationEvidence,
+    owners: Vec<MaterializedOwner>,
 }
 
 impl ProvenComposition {
@@ -464,6 +513,7 @@ impl ProvenComposition {
             deliverable,
             materialized_root_sha256: materialized_root_sha256.into(),
             overlay_evaluation,
+            owners: Vec::new(),
         }
     }
 
@@ -473,6 +523,19 @@ impl ProvenComposition {
             deliverable: plan.expected_evaluation().deliverable,
             materialized_root_sha256: plan.root_sha256().to_owned(),
             overlay_evaluation: plan.expected_evaluation().clone(),
+            owners: plan.owners().to_vec(),
+        }
+    }
+
+    fn from_composition_with_hash(plan: &CompositionPlan, root_sha256: &str) -> Self {
+        let mut overlay_evaluation = plan.expected_evaluation().clone();
+        overlay_evaluation.materialized_root_sha256 = Some(root_sha256.to_owned());
+        Self {
+            overlay_status: plan.preflight_status(),
+            deliverable: plan.expected_evaluation().deliverable,
+            materialized_root_sha256: root_sha256.to_owned(),
+            overlay_evaluation,
+            owners: plan.owners().to_vec(),
         }
     }
 }
@@ -526,6 +589,8 @@ pub struct DevPlan {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     runtime_hydration_command: Vec<String>,
     runtime_hydration_remote_read: bool,
+    #[serde(skip)]
+    runtime_owners: Vec<MaterializedOwner>,
 }
 
 impl DevPlan {
@@ -544,6 +609,11 @@ impl DevPlan {
             composition,
         } = input;
         let theme = (!options.theme.is_empty()).then_some(options.theme);
+        let theme_role = if theme.is_some() {
+            "explicit"
+        } else {
+            "development"
+        };
         let mut command = vec![
             "theme".to_owned(),
             "dev".to_owned(),
@@ -587,12 +657,13 @@ impl DevPlan {
             admin_json_protected: false,
             development_context: development_context.filter(|value| !value.is_empty()),
             worktree_identity: worktree_identity.filter(|value| !value.is_empty()),
-            theme_role: "development".to_owned(),
+            theme_role: theme_role.to_owned(),
             theme_editor_sync: true,
             runtime_json_sync: true,
             runtime_hydration_required: hydration.required,
             runtime_hydration_command: hydration.command,
             runtime_hydration_remote_read: hydration.remote_read,
+            runtime_owners: composition.owners,
         }
     }
 
@@ -610,6 +681,10 @@ impl DevPlan {
 
     pub const fn runtime_json_sync(&self) -> bool {
         self.runtime_json_sync
+    }
+
+    pub fn runtime_owners(&self) -> &[MaterializedOwner] {
+        &self.runtime_owners
     }
 }
 

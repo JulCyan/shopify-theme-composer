@@ -590,6 +590,11 @@ fn nonempty_theme_has_exact_field_order_and_command_position() {
             "    \"dev-alpha-store\",\n    \"--path\",",
             "    \"dev-alpha-store\",\n    \"--theme\",\n    \"synthetic-theme\",\n    \"--path\",",
             1,
+        )
+        .replacen(
+            "  \"theme_role\": \"development\",",
+            "  \"theme_role\": \"explicit\",",
+            1,
         );
 
     assert_eq!(actual, expected);
