@@ -427,28 +427,35 @@ mod tests {
     }
 
     #[test]
-    fn patch_registry_rejects_malformed_nested_entries() {
+    fn patch_registry_rejects_each_malformed_entry_and_top_level_shape() {
         let valid_manifest = manifest("all", "[]", "[]", "[]", true);
-        let fixture = overlay(
-            &valid_manifest,
-            r#"{"version":2,"patches":[{"unfrozen":"entry"},null,9]}"#,
-            &[("assets/a.js", b"a")],
-        );
-        let error = selection(fixture.path(), "alpha-store", &[])
-            .expect_err("malformed nested patch registry");
-        assert_eq!(error.category(), "patch-registry-invalid", "{error}");
 
-        for registry in [
-            r#"{"version":1,"patches":[]}"#,
-            r#"{"version":2,"patches":null}"#,
-            r#"{"version":2,"patches":[],"extra":true}"#,
-            r#"{"version":2,"version":2,"patches":[]}"#,
-            r#"{"version":2,"patches":[]} false"#,
+        for (name, registry) in [
+            (
+                "unknown patch field",
+                r#"{"version":2,"patches":[{"unfrozen":"entry"}]}"#,
+            ),
+            ("null patch", r#"{"version":2,"patches":[null]}"#),
+            ("number patch", r#"{"version":2,"patches":[9]}"#),
+            ("wrong version", r#"{"version":1,"patches":[]}"#),
+            ("null patches", r#"{"version":2,"patches":null}"#),
+            (
+                "unknown top field",
+                r#"{"version":2,"patches":[],"extra":true}"#,
+            ),
+            (
+                "duplicate version",
+                r#"{"version":2,"version":2,"patches":[]}"#,
+            ),
+            ("trailing value", r#"{"version":2,"patches":[]} false"#),
         ] {
             let overlay = overlay(&valid_manifest, registry, &[("assets/a.js", b"a")]);
-            let error =
-                selection(overlay.path(), "alpha-store", &[]).expect_err("invalid registry");
-            assert_eq!(error.category(), "patch-registry-invalid", "{error}");
+            let error = selection(overlay.path(), "alpha-store", &[]).expect_err(name);
+            assert_eq!(
+                error.category(),
+                "patch-registry-invalid",
+                "{name}: {error}"
+            );
         }
     }
 

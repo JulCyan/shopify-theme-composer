@@ -691,6 +691,32 @@ mod tests {
     }
 
     #[test]
+    fn array_elements_reject_null_and_scalar_types_independently() {
+        for (name, input) in [
+            ("null-patch", r#"{"version":2,"patches":[null]}"#.to_owned()),
+            ("number-patch", r#"{"version":2,"patches":[9]}"#.to_owned()),
+            (
+                "null-change",
+                replace_array(VALID_REPLACEMENT, "changes", "[null]"),
+            ),
+            (
+                "number-change",
+                replace_array(VALID_REPLACEMENT, "changes", "[9]"),
+            ),
+            (
+                "null-evidence",
+                replace_array(VALID_REPLACEMENT, "validationEvidence", "[null]"),
+            ),
+            (
+                "number-evidence",
+                replace_array(VALID_REPLACEMENT, "validationEvidence", "[9]"),
+            ),
+        ] {
+            assert!(parse(input.as_bytes()).is_err(), "{name} must fail");
+        }
+    }
+
+    #[test]
     fn nested_objects_reject_unknown_duplicate_missing_null_type_and_enum_mutations() {
         let mutations = [
             (
@@ -903,7 +929,7 @@ mod tests {
     #[test]
     fn semantic_validation_rejects_empty_duplicate_and_invalid_identity_constraints() {
         for field in ["changes", "validationEvidence"] {
-            let input = replace_array_with_empty(VALID_REPLACEMENT, field);
+            let input = replace_array(VALID_REPLACEMENT, field, "[]");
             assert!(parse(input.as_bytes()).is_err(), "empty {field} must fail");
         }
 
@@ -976,35 +1002,60 @@ mod tests {
     }
 
     #[test]
-    fn duplicates_are_rejected_within_and_across_patch_ownership_arrays() {
-        let duplicate_change = mutate_once(
-            VALID_REPLACEMENT,
-            "            }, {\n                \"path\": \"assets/foundation.js\"",
-            "            }, {\n                \"path\": \"sections/foundation.liquid\"",
-        );
-        assert!(parse(duplicate_change.as_bytes()).is_err());
+    fn duplicate_change_path_is_rejected_with_self_consistent_tree_path() {
+        let input = VALID_REPLACEMENT.replace("assets/foundation.js", "sections/foundation.liquid");
 
-        let duplicate_evidence = mutate_once(
-            VALID_REPLACEMENT,
-            "\"path\": \"ops/reviews/second.json\",\n                \"sha256\": \"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"",
-            "\"path\": \"specs/reviews/first.json\",\n                \"sha256\": \"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"",
-        );
-        assert!(parse(duplicate_evidence.as_bytes()).is_err());
+        let error = parse(input.as_bytes()).expect_err("duplicate change path");
 
-        let second_patch = extract_patch(VALID_REPLACEMENT)
+        assert_eq!(
+            error.to_string(),
+            "patches.json: duplicate change path \"sections/foundation.liquid\" within patch \"foundation-review\""
+        );
+    }
+
+    #[test]
+    fn duplicate_evidence_path_is_rejected_for_different_and_identical_refs() {
+        let different_hash = mutate_once(
+            VALID_REPLACEMENT,
+            "ops/reviews/second.json",
+            "specs/reviews/first.json",
+        );
+        let error = parse(different_hash.as_bytes()).expect_err("same path with different hash");
+        assert_eq!(
+            error.to_string(),
+            "patches.json: duplicate validationEvidence path \"specs/reviews/first.json\""
+        );
+
+        let identical_ref = different_hash.replace(
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        );
+        assert!(parse(identical_ref.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn duplicate_patch_id_is_rejected_when_every_owned_path_is_distinct() {
+        let first = extract_patch(VALID_REPLACEMENT);
+        let second = distinct_patch(first, "foundation-review");
+        let input = registry_with_patches(&[first, &second]);
+
+        let error = parse(input.as_bytes()).expect_err("duplicate patch id");
+
+        assert_eq!(
+            error.to_string(),
+            "patches.json: duplicate patch id \"foundation-review\""
+        );
+    }
+
+    #[test]
+    fn duplicate_payload_owner_across_distinct_patches_is_rejected() {
+        let first = extract_patch(VALID_REPLACEMENT);
+        let second = first
             .replace("foundation-review", "foundation-review-two")
-            .replace("assets/foundation.js", "assets/foundation-two.js")
-            .replace("src/assets/foundation.js", "src/assets/foundation-two.js");
-        let duplicate_owner =
-            VALID_REPLACEMENT.replacen("]\n    }", &format!(",{second_patch}]\n    }}"), 1);
-        assert!(parse(duplicate_owner.as_bytes()).is_err());
+            .replace("assets/foundation.js", "assets/foundation-two.js");
+        let input = registry_with_patches(&[first, &second]);
 
-        let duplicate_id = VALID_REPLACEMENT.replacen(
-            "]\n    }",
-            &format!(",{}]\n    }}", extract_patch(VALID_REPLACEMENT)),
-            1,
-        );
-        assert!(parse(duplicate_id.as_bytes()).is_err());
+        assert!(parse(input.as_bytes()).is_err());
     }
 
     #[test]
@@ -1068,7 +1119,7 @@ mod tests {
         source.replacen(from, to, 1)
     }
 
-    fn replace_array_with_empty(source: &str, field: &str) -> String {
+    fn replace_array(source: &str, field: &str, replacement: &str) -> String {
         let marker = format!("\"{field}\": [");
         let start = source.find(&marker).expect("array field") + marker.len() - 1;
         let mut depth = 0usize;
@@ -1087,12 +1138,28 @@ mod tests {
             }
         }
         let end = end.expect("array end");
-        format!("{}[]{}", &source[..start], &source[end..])
+        format!("{}{replacement}{}", &source[..start], &source[end..])
     }
 
     fn extract_patch(registry: &str) -> &str {
         let start = registry.find("[{\n").expect("patch start") + 1;
         let end = registry.rfind("}]\n").expect("patch end") + 1;
         &registry[start..end]
+    }
+
+    fn distinct_patch(patch: &str, id: &str) -> String {
+        patch
+            .replace("foundation-review", id)
+            .replace("sections/foundation.liquid", "sections/second.liquid")
+            .replace("assets/foundation.js", "assets/second.js")
+            .replace(
+                "specs/reviews/first.json",
+                "specs/reviews/second-first.json",
+            )
+            .replace("ops/reviews/second.json", "ops/reviews/second-last.json")
+    }
+
+    fn registry_with_patches(patches: &[&str]) -> String {
+        format!(r#"{{"version":2,"patches":[{}]}}"#, patches.join(","))
     }
 }
