@@ -242,7 +242,7 @@ Pull/dev inherit stdin/stdout/stderr；list/push inherit stdin/stderr且capture 
 
 ### Requirement: Development parser permissive first-value contract
 
-List/push parser SHALL 各执行一次typed deserialize且不EOF/end check；first value unknown fields与complete trailing second value accepted。Lookup必须先status success，再要求exact context name、role `development`、nonempty decimal ID且恰一match；duplicate拒绝。Bootstrap先parse/prove role与decimal ID，即使child nonzero仍可接受allocation。ID number/string canonical decimal；malformed/missing/nondevelopment拒绝。禁止`deny_unknown_fields`、EOF check或generic nonzero-first helper。
+List/push parser SHALL 各执行一次typed deserialize且不EOF/end check；first value unknown fields与complete trailing second value accepted。Lookup必须先status success，再要求exact context name、role `development`、nonempty decimal ID且恰一match；duplicate拒绝。Lookup first value top-level `null`为no match；array `null` row与nonmatching row的`name:null`/`role:null`按zero-value selection语义忽略，后续exact valid row仍可获胜；matching row的`id:null`仍malformed。Bootstrap先parse/prove role与decimal ID，即使child nonzero仍可接受allocation；top-level/theme/id/role `null`均不得形成allocation。ID number/string canonical decimal；malformed/missing/nondevelopment拒绝。除上述lookup null/default边界外，错误类型不得宽松转换。禁止`deny_unknown_fields`、EOF check或generic nonzero-first helper。
 
 #### Scenario: permissive lookup/bootstrap
 - **GIVEN** first array/object有unknown fields和trailing second JSON
@@ -253,6 +253,16 @@ List/push parser SHALL 各执行一次typed deserialize且不EOF/end check；fir
 - **GIVEN** duplicate lookup或invalid role/id
 - **WHEN** parse
 - **THEN** categorized failure且不dev
+
+#### Scenario: lookup null/default no-match boundary
+- **GIVEN** status0 list first value为top-level `null`，或array含`null` row、nonmatching `name:null`/`role:null` row与一个后续exact valid row
+- **WHEN** lookup执行single typed first-value deserialize
+- **THEN** top-level `null`与仅含null/default nonmatch的array返回no match；nullable nonmatch被忽略且后续exact valid ID获胜
+
+#### Scenario: matching与bootstrap null保持invalid
+- **GIVEN** matching lookup row为`id:null`，或bootstrap first value/theme/id/role任一必要边界为`null`
+- **WHEN** 对应parser执行single typed first-value deserialize
+- **THEN** 返回对应categorized parser failure，不产生lookup match或bootstrap allocation
 
 ### Requirement: unique worktree v2 state、port 与 manual lifecycle
 

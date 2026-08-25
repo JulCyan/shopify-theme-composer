@@ -196,6 +196,44 @@ fn lookup_ignores_invalid_nonmatches_and_requires_an_exact_name() {
 }
 
 #[test]
+fn lookup_top_level_null_and_null_rows_are_no_match_defaults() {
+    for stdout in ["null", "[null]"] {
+        let result = resolve_existing_development_theme(&output(0, stdout), CONTEXT)
+            .expect("lookup null/default value");
+
+        assert_eq!(result, None, "{stdout}");
+    }
+}
+
+#[test]
+fn lookup_ignores_null_rows_and_nonmatching_null_string_fields() {
+    let result = resolve_existing_development_theme(
+        &output(
+            0,
+            r#"[null,{"id":{},"name":null,"role":"development"},{"id":true,"name":"another context","role":null},{"id":"88","name":"Development (a1b2c3-alpha)","role":"development"}]"#,
+        ),
+        CONTEXT,
+    )
+    .expect("nullable nonmatches must not hide the exact valid row");
+
+    assert_eq!(result.as_deref(), Some("88"));
+}
+
+#[test]
+fn lookup_matching_id_null_remains_invalid() {
+    assert_category(
+        resolve_existing_development_theme(
+            &output(
+                0,
+                r#"[{"id":null,"name":"Development (a1b2c3-alpha)","role":"development"}]"#,
+            ),
+            CONTEXT,
+        ),
+        "development-theme-list-invalid",
+    );
+}
+
+#[test]
 fn lookup_requires_exact_development_role_for_an_exact_name() {
     assert_category(
         resolve_existing_development_theme(
@@ -271,5 +309,33 @@ fn bootstrap_requires_the_exact_development_role() {
             CONTEXT,
         ),
         "development-theme-bootstrap-invalid",
+    );
+}
+
+#[test]
+fn bootstrap_null_boundaries_never_prove_an_allocation() {
+    let cases = [
+        ("top-level null", "null"),
+        ("missing theme", r#"{}"#),
+        ("null theme", r#"{"theme":null}"#),
+        ("null id", r#"{"theme":{"id":null,"role":"development"}}"#),
+        ("null role", r#"{"theme":{"id":"0043","role":null}}"#),
+    ];
+
+    for (case_name, stdout) in cases {
+        let error =
+            resolve_allocated_development_theme(&output(0, stdout), CONTEXT).expect_err(case_name);
+
+        assert_eq!(
+            error.category(),
+            "development-theme-bootstrap-invalid",
+            "{case_name}"
+        );
+        assert!(error.context().contains(CONTEXT), "{case_name}");
+    }
+
+    assert_category(
+        resolve_allocated_development_theme(&output(24, "null"), CONTEXT),
+        "development-theme-bootstrap-failed",
     );
 }

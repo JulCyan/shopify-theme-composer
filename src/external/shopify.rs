@@ -260,9 +260,9 @@ pub fn resolve_allocated_development_theme(
 struct ListedTheme {
     #[serde(default)]
     id: Value,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_nullable_string")]
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_nullable_string")]
     role: String,
 }
 
@@ -285,17 +285,19 @@ fn parse_development_theme_list(
     development_context: &str,
 ) -> Result<Option<String>, DevelopmentThemeError> {
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-    let themes = Vec::<ListedTheme>::deserialize(&mut deserializer).map_err(|error| {
-        DevelopmentThemeError::new(
-            "development-theme-list-invalid",
-            format!(
-                "Shopify Development theme list for {development_context:?} was not valid JSON: {error}; inspect Shopify CLI output before retrying"
-            ),
-        )
-    })?;
+    let themes = Option::<Vec<Option<ListedTheme>>>::deserialize(&mut deserializer).map_err(
+        |error| {
+            DevelopmentThemeError::new(
+                "development-theme-list-invalid",
+                format!(
+                    "Shopify Development theme list for {development_context:?} was not valid JSON: {error}; inspect Shopify CLI output before retrying"
+                ),
+            )
+        },
+    )?;
 
     let mut match_id = None;
-    for theme in themes {
+    for theme in themes.unwrap_or_default().into_iter().flatten() {
         if theme.name != development_context {
             continue;
         }
@@ -327,6 +329,13 @@ fn parse_development_theme_list(
     }
 
     Ok(match_id)
+}
+
+fn deserialize_nullable_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Option::unwrap_or_default)
 }
 
 fn parse_allocated_development_theme(
