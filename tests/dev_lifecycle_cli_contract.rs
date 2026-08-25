@@ -392,6 +392,59 @@ fn watch_true_fails_after_local_declaration_with_zero_remote_and_ignores_legacy_
 }
 
 #[test]
+fn missing_runtime_pull_success_then_default_watch_fails_before_lifecycle_remote() {
+    let fixture = LiveProjectFixture::new();
+    fixture.seed_state();
+    let port = free_port();
+
+    let output = fixture.run(
+        "pull-success",
+        &[
+            "--worktree-dev".to_owned(),
+            "--port".to_owned(),
+            port.to_string(),
+        ],
+    );
+
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8(output.stdout).expect("UTF-8 stdout");
+    let stderr = String::from_utf8(output.stderr).expect("UTF-8 stderr");
+    let hydration = stdout
+        .find("runtime hydration:")
+        .expect("hydration declaration");
+    let pull = stdout
+        .find("fake-pull-stdout\n")
+        .expect("inherited pull stdout");
+    let plan = stdout
+        .find("dev plan for alpha-store:")
+        .expect("final plan declaration");
+    let target = stdout
+        .find("dev target: store=alpha-store")
+        .expect("final target declaration");
+    assert!(hydration < pull && pull < plan && plan < target, "{stdout}");
+    assert!(!stdout.contains("resolving isolated Development theme:"));
+    assert!(stderr.contains("fake-pull-stderr\n"));
+    assert!(stderr.contains("dev-watch-deferred"));
+    assert!(!stderr.contains("fake-list-stderr"));
+    assert!(!stderr.contains("fake-push-stderr"));
+    assert!(!stderr.contains("fake-dev-stderr"));
+
+    let log = fixture.log();
+    let families = log
+        .lines()
+        .filter_map(|line| line.strip_prefix("CALL\t"))
+        .collect::<Vec<_>>();
+    assert_eq!(families, ["pull"]);
+    for forbidden in ["list", "push", "dev", "delete"] {
+        assert!(!families.contains(&forbidden));
+    }
+    assert!(fixture.runtime().join("assets/pulled.txt").is_file());
+    assert!(fixture.runtime().join("layout/theme.liquid").is_file());
+    assert!(fixture.root.join("shopify.theme.toml").is_file());
+    assert!(fixture.state_path().is_file());
+}
+
+#[test]
 fn unavailable_unique_port_retains_state_and_stops_before_every_remote_family() {
     let fixture = LiveProjectFixture::new();
     fixture.install_existing_runtime();
