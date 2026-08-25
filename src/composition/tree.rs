@@ -887,7 +887,10 @@ fn os_bytes(value: &std::ffi::OsStr) -> &[u8] {
 }
 
 #[cfg(unix)]
-fn ensure_same_metadata(before: &Metadata, after: &Metadata) -> Result<(), &'static str> {
+pub(super) fn ensure_same_metadata(
+    before: &Metadata,
+    after: &Metadata,
+) -> Result<(), &'static str> {
     use cap_std::fs::MetadataExt;
 
     if before.file_type() != after.file_type() {

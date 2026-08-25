@@ -443,11 +443,11 @@ fn is_lower_kebab_case(value: &str) -> bool {
         })
 }
 
-fn is_full_object_id(value: &str) -> bool {
+pub(super) fn is_full_object_id(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(is_lower_hex)
 }
 
-fn is_sha256(value: &str) -> bool {
+pub(super) fn is_sha256(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(is_lower_hex)
 }
 
@@ -461,7 +461,7 @@ fn has_direct_src_suffix(path: &str) -> bool {
         .any(|suffix| path.ends_with(suffix))
 }
 
-fn is_canonical_evidence_path(path: &str) -> bool {
+pub(super) fn is_canonical_evidence_path(path: &str) -> bool {
     let mut segments = path.split('/');
     let Some(root) = segments.next() else {
         return false;
