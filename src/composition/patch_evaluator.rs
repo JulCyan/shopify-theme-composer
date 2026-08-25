@@ -233,7 +233,6 @@ pub(crate) fn evaluate_patch_current_state(
                     patch,
                     change,
                     observe(&current.source, &change.path),
-                    &mut current_vendor_hashes,
                     &mut findings,
                 ),
                 (DeclaredState::Retired, Placement::OverlayReplacement) => {
@@ -266,10 +265,18 @@ pub(crate) fn evaluate_patch_current_state(
                 }
             }
 
-            if !is_store_data_path(&change.path)
-                && !matches!(observe(&current.store, &change.path), Observation::Absent)
+            if (patch.declared_state, patch.placement)
+                != (DeclaredState::Retired, Placement::DirectSrc)
             {
-                findings.push(finding("store_runtime_conflict", &change.path));
+                match observe(&current.store, &change.path) {
+                    Observation::Unsafe => {
+                        findings.push(finding("store_runtime_conflict", &change.path));
+                    }
+                    Observation::Safe(_) if !is_store_data_path(&change.path) => {
+                        findings.push(finding("store_runtime_conflict", &change.path));
+                    }
+                    Observation::Absent | Observation::Safe(_) => {}
+                }
             }
         }
 
@@ -411,13 +418,11 @@ fn evaluate_retired_direct(
     patch: &Patch,
     change: &PatchChange,
     source: Observation<'_>,
-    current_vendor_hashes: &mut BTreeMap<String, String>,
     findings: &mut Vec<Finding>,
 ) {
     let clean = match source {
         Observation::Safe(file) => {
             let sha256 = file.sha256();
-            current_vendor_hashes.insert(change.path.clone(), sha256.clone());
             sha256 == change.old_vendor.sha256 && !has_exact_marker_pair(&file.bytes, &patch.id)
         }
         Observation::Absent | Observation::Unsafe => false,
@@ -1001,6 +1006,38 @@ mod tests {
     }
 
     #[test]
+    fn retired_patch_still_schedules_all_vendors_then_all_payloads() {
+        let first = "assets/retired-first.js";
+        let second = "assets/retired-second.js";
+        let patch = patch(
+            "retired-schedule",
+            DeclaredState::Retired,
+            Placement::DirectSrc,
+            vec![change(first), change(second)],
+        );
+        let selection = selection(vec![patch], &[]);
+        let evidence = evidence_for(&selection.patch_registry.patches);
+        let mut resolver = RecordingResolver::default();
+
+        let authority =
+            resolve_patch_authority(&selection, &evidence, "alpha-store", &mut resolver)
+                .expect("retired patch authority resolution");
+
+        assert_eq!(authority.rows.len(), 1);
+        assert_eq!(
+            resolver.calls,
+            vec![
+                "vendor:assets/retired-first.js",
+                "vendor:assets/retired-second.js",
+                "payload:assets/retired-first.js",
+                "payload:assets/retired-second.js",
+            ]
+        );
+        assert!(authority.rows[0].vendor_blobs.iter().all(Option::is_some));
+        assert!(authority.rows[0].payload_blobs.iter().all(Option::is_some));
+    }
+
+    #[test]
     fn active_overlay_ready_retains_exact_current_payload_bytes_mode_and_sha() {
         let path = "sections/hero.liquid";
         let vendor = b"neutral vendor\n";
@@ -1254,6 +1291,18 @@ mod tests {
                 b"lp-patch:reversed-marker:end lp-patch:reversed-marker:begin",
             ),
             (
+                "begin-only-marker",
+                "assets/begin-only.js",
+                b"vendor begin only",
+                b"lp-patch:begin-only-marker:begin",
+            ),
+            (
+                "end-only-marker",
+                "assets/end-only.css",
+                b"vendor end only",
+                b"lp-patch:end-only-marker:end",
+            ),
+            (
                 "binary-marker",
                 "assets/binary.scss",
                 b"vendor binary",
@@ -1312,7 +1361,13 @@ mod tests {
             .map(|row| (row.patch_id.as_str(), row))
             .collect::<BTreeMap<_, _>>();
 
-        for id in ["missing-marker", "duplicate-marker", "reversed-marker"] {
+        for id in [
+            "missing-marker",
+            "duplicate-marker",
+            "reversed-marker",
+            "begin-only-marker",
+            "end-only-marker",
+        ] {
             assert_eq!(
                 finding_codes(rows[id]),
                 vec!["overlay_patch_marker_invalid"],
@@ -1337,7 +1392,7 @@ mod tests {
                 .find(|file| file.path == "assets/binary.scss")
                 .expect("binary snapshot")
                 .bytes,
-            cases[3].3
+            cases[5].3
         );
     }
 
@@ -1508,6 +1563,192 @@ mod tests {
                 .get(overlay_residue_path),
             Some(&digest(b"retired overlay residue"))
         );
+    }
+
+    #[test]
+    fn retired_direct_clean_row_keeps_both_current_hash_maps_and_snapshots_empty() {
+        let path = "assets/retired-clean.js";
+        let patch = patch(
+            "retired-clean",
+            DeclaredState::Retired,
+            Placement::DirectSrc,
+            vec![change(path)],
+        );
+        let selection = selection(vec![patch], &[]);
+        let mut resolver = RecordingResolver::default();
+        let authority = authority(&selection, &mut resolver);
+        let mut current = FrozenPatchCurrentState::default();
+        insert_safe(&mut current.source, path, &reviewed_vendor(path));
+
+        let result = evaluate_patch_current_state(&authority, &current);
+        let row = &result.rows[0];
+
+        assert_eq!(row.effective_state, None);
+        assert!(row.findings.is_empty());
+        assert_eq!(row.current_vendor_hashes, BTreeMap::new());
+        assert_eq!(row.current_payload_hashes, BTreeMap::new());
+        assert!(result.payload_snapshots.is_empty());
+    }
+
+    #[test]
+    fn retired_direct_ignores_patch_level_store_observation() {
+        let path = "assets/retired-store.js";
+        let patch = patch(
+            "retired-store",
+            DeclaredState::Retired,
+            Placement::DirectSrc,
+            vec![change(path)],
+        );
+        let selection = selection(vec![patch], &[]);
+        let mut resolver = RecordingResolver::default();
+        let authority = authority(&selection, &mut resolver);
+        let mut current = FrozenPatchCurrentState::default();
+        insert_safe(&mut current.source, path, &reviewed_vendor(path));
+        current
+            .store
+            .insert(path.to_owned(), FrozenPathObservation::Unsafe);
+
+        let result = evaluate_patch_current_state(&authority, &current);
+
+        assert_eq!(result.rows[0].effective_state, None);
+        assert!(result.rows[0].findings.is_empty());
+    }
+
+    #[test]
+    fn retired_direct_isolates_clean_hash_marker_absent_and_unsafe_predicates() {
+        let clean_path = "assets/retired-clean-only.js";
+        let hash_path = "assets/retired-hash-only.js";
+        let marker_path = "assets/retired-marker-only.js";
+        let absent_path = "assets/retired-absent.js";
+        let unsafe_path = "assets/retired-unsafe.js";
+        let reviewed_hash_bytes = b"reviewed hash-only vendor";
+        let marker_bytes = b"lp-patch:retired-marker-only:begin\nreviewed vendor\nlp-patch:retired-marker-only:end";
+        let patches = vec![
+            patch(
+                "retired-clean-only",
+                DeclaredState::Retired,
+                Placement::DirectSrc,
+                vec![change(clean_path)],
+            ),
+            patch(
+                "retired-hash-only",
+                DeclaredState::Retired,
+                Placement::DirectSrc,
+                vec![change_with(
+                    hash_path,
+                    reviewed_hash_bytes,
+                    &reviewed_payload(hash_path),
+                )],
+            ),
+            patch(
+                "retired-marker-only",
+                DeclaredState::Retired,
+                Placement::DirectSrc,
+                vec![change_with(
+                    marker_path,
+                    marker_bytes,
+                    &reviewed_payload(marker_path),
+                )],
+            ),
+            patch(
+                "retired-absent",
+                DeclaredState::Retired,
+                Placement::DirectSrc,
+                vec![change(absent_path)],
+            ),
+            patch(
+                "retired-unsafe",
+                DeclaredState::Retired,
+                Placement::DirectSrc,
+                vec![change(unsafe_path)],
+            ),
+        ];
+        let selection = selection(patches, &[]);
+        let mut resolver = RecordingResolver::default()
+            .with_vendor(hash_path, reviewed_hash_bytes)
+            .with_vendor(marker_path, marker_bytes);
+        let authority = authority(&selection, &mut resolver);
+        let mut current = FrozenPatchCurrentState::default();
+        insert_safe(
+            &mut current.source,
+            clean_path,
+            &reviewed_vendor(clean_path),
+        );
+        insert_safe(
+            &mut current.source,
+            hash_path,
+            b"changed hash-only vendor without markers",
+        );
+        insert_safe(&mut current.source, marker_path, marker_bytes);
+        current
+            .source
+            .insert(absent_path.to_owned(), FrozenPathObservation::Absent);
+        current
+            .source
+            .insert(unsafe_path.to_owned(), FrozenPathObservation::Unsafe);
+
+        let result = evaluate_patch_current_state(&authority, &current);
+        let rows = result
+            .rows
+            .iter()
+            .map(|row| (row.patch_id.as_str(), row))
+            .collect::<BTreeMap<_, _>>();
+
+        assert_eq!(rows["retired-clean-only"].effective_state, None);
+        assert!(rows["retired-clean-only"].findings.is_empty());
+        for patch_id in [
+            "retired-hash-only",
+            "retired-marker-only",
+            "retired-absent",
+            "retired-unsafe",
+        ] {
+            assert_eq!(
+                rows[patch_id].effective_state,
+                Some(PatchEffectiveState::Invalid),
+                "{patch_id} must be isolated residue"
+            );
+            assert_eq!(
+                finding_codes(rows[patch_id]),
+                vec!["retired_payload_residue"],
+                "{patch_id} must have only the residue finding"
+            );
+        }
+        for row in &result.rows {
+            assert!(row.current_vendor_hashes.is_empty(), "{}", row.patch_id);
+            assert!(row.current_payload_hashes.is_empty(), "{}", row.patch_id);
+        }
+        assert!(result.payload_snapshots.is_empty());
+    }
+
+    #[test]
+    fn retired_overlay_unsafe_is_residue_without_hash_or_snapshot() {
+        let path = "assets/retired-overlay-unsafe.js";
+        let patch = patch(
+            "retired-overlay-unsafe",
+            DeclaredState::Retired,
+            Placement::OverlayReplacement,
+            vec![change(path)],
+        );
+        let selection = selection(vec![patch], &[]);
+        let mut resolver = RecordingResolver::default();
+        let authority = authority(&selection, &mut resolver);
+        let mut current = FrozenPatchCurrentState::default();
+        current
+            .overlay
+            .insert(path.to_owned(), FrozenPathObservation::Unsafe);
+
+        let result = evaluate_patch_current_state(&authority, &current);
+
+        assert_eq!(
+            result.rows[0].effective_state,
+            Some(PatchEffectiveState::Invalid)
+        );
+        assert_eq!(
+            finding_codes(&result.rows[0]),
+            vec!["retired_payload_residue"]
+        );
+        assert!(result.rows[0].current_payload_hashes.is_empty());
+        assert!(result.payload_snapshots.is_empty());
     }
 
     #[test]
@@ -1738,6 +1979,22 @@ mod tests {
             fatal.calls,
             vec!["vendor:assets/first.js", "vendor:assets/second.js"]
         );
+
+        let mut payload_fatal =
+            RecordingResolver::default().failing("payload:assets/first.js", Failure::Unavailable);
+        let error =
+            resolve_patch_authority(&selection, &evidence, "alpha-store", &mut payload_fatal)
+                .expect_err("payload unavailable must abort the whole run");
+
+        assert_eq!(error.category(), "patch-evaluator-unavailable");
+        assert_eq!(
+            payload_fatal.calls,
+            vec![
+                "vendor:assets/first.js",
+                "vendor:assets/second.js",
+                "payload:assets/first.js",
+            ]
+        );
     }
 
     #[test]
@@ -1812,6 +2069,42 @@ mod tests {
     }
 
     #[test]
+    fn unsafe_allowed_store_json_is_an_exact_blocking_conflict() {
+        let path = "templates/unsafe-product.json";
+        let patch = patch(
+            "unsafe-allowed-store",
+            DeclaredState::Active,
+            Placement::OverlayReplacement,
+            vec![change(path)],
+        );
+        let selection = selection(vec![patch], &[path]);
+        let mut resolver = RecordingResolver::default();
+        let authority = authority(&selection, &mut resolver);
+        let mut current = FrozenPatchCurrentState::default();
+        insert_safe(&mut current.source, path, &reviewed_vendor(path));
+        insert_safe(&mut current.overlay, path, &reviewed_payload(path));
+        current
+            .store
+            .insert(path.to_owned(), FrozenPathObservation::Unsafe);
+
+        let result = evaluate_patch_current_state(&authority, &current);
+
+        assert_eq!(
+            result.rows[0].effective_state,
+            Some(PatchEffectiveState::Invalid)
+        );
+        assert_eq!(
+            finding_tuples(&result.rows[0]),
+            vec![(
+                "error",
+                "store_runtime_conflict",
+                path,
+                "store runtime code conflicts with registered overlay"
+            )]
+        );
+    }
+
+    #[test]
     fn canonical_findings_follow_rank_then_tuple_and_deduplicate_exact_duplicates() {
         let mut findings = vec![
             Finding {
@@ -1866,6 +2159,111 @@ mod tests {
                 .filter(|finding| finding.code == "review_evidence_invalid")
                 .count(),
             1
+        );
+    }
+
+    #[test]
+    fn canonicalizes_shuffled_full_rank_and_preserves_near_duplicates() {
+        let shuffled = [
+            ("overlay_patch_marker_invalid", "error"),
+            ("payload_content_drift", "warning"),
+            ("direct_source_marker_invalid", "error"),
+            ("additive_vendor_collision", "warning"),
+            ("vendor_content_drift", "warning"),
+            ("vendor_path_missing", "warning"),
+            ("store_runtime_conflict", "error"),
+            ("current_vendor_unsafe", "error"),
+            ("active_payload_unsafe", "error"),
+            ("active_payload_missing", "error"),
+            ("payload_locator_invalid", "error"),
+            ("vendor_locator_invalid", "error"),
+            ("retired_payload_residue", "error"),
+            ("retired_payload_selected", "error"),
+            ("partial_selection", "error"),
+            ("patch_structure_invalid", "error"),
+            ("patch_scope_invalid", "error"),
+            ("validation_evidence_invalid", "error"),
+            ("validation_evidence_missing", "error"),
+            ("review_evidence_invalid", "error"),
+            ("review_evidence_missing", "error"),
+        ];
+        let mut findings = shuffled
+            .into_iter()
+            .map(|(code, severity)| Finding {
+                severity: severity.to_owned(),
+                code: code.to_owned(),
+                path: if code == "vendor_content_drift" {
+                    "assets/near.js".to_owned()
+                } else {
+                    "rank-path".to_owned()
+                },
+                message: if code == "vendor_content_drift" {
+                    "current vendor bytes differ from reviewed bytes".to_owned()
+                } else {
+                    format!("literal message for {code}")
+                },
+            })
+            .collect::<Vec<_>>();
+        let exact_duplicate = Finding {
+            severity: "warning".to_owned(),
+            code: "vendor_content_drift".to_owned(),
+            path: "assets/near.js".to_owned(),
+            message: "current vendor bytes differ from reviewed bytes".to_owned(),
+        };
+        findings.push(exact_duplicate.clone());
+        findings.push(Finding {
+            severity: "error".to_owned(),
+            ..exact_duplicate.clone()
+        });
+        findings.push(Finding {
+            message: "alternate vendor drift message".to_owned(),
+            ..exact_duplicate
+        });
+
+        canonicalize_findings(&mut findings);
+
+        assert_eq!(
+            findings
+                .iter()
+                .map(|finding| finding.code.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "review_evidence_missing",
+                "review_evidence_invalid",
+                "validation_evidence_missing",
+                "validation_evidence_invalid",
+                "patch_scope_invalid",
+                "patch_structure_invalid",
+                "partial_selection",
+                "retired_payload_selected",
+                "retired_payload_residue",
+                "vendor_locator_invalid",
+                "payload_locator_invalid",
+                "active_payload_missing",
+                "active_payload_unsafe",
+                "current_vendor_unsafe",
+                "store_runtime_conflict",
+                "vendor_path_missing",
+                "vendor_content_drift",
+                "vendor_content_drift",
+                "vendor_content_drift",
+                "additive_vendor_collision",
+                "payload_content_drift",
+                "direct_source_marker_invalid",
+                "overlay_patch_marker_invalid",
+            ]
+        );
+        assert_eq!(
+            findings
+                .iter()
+                .filter(|finding| finding.code == "vendor_content_drift")
+                .map(|finding| (finding.severity.as_str(), finding.message.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("error", "current vendor bytes differ from reviewed bytes"),
+                ("warning", "alternate vendor drift message"),
+                ("warning", "current vendor bytes differ from reviewed bytes"),
+            ]
         );
     }
 
