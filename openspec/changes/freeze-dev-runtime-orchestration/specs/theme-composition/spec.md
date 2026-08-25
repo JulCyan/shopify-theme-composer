@@ -23,13 +23,13 @@
 - **THEN** 帮助写入stderr，错误类别为`flag: help requested`
 - **THEN** 进程退出状态为1
 
-#### Scenario: required flag缺值
+#### Scenario: required flag 缺少可用 value
 - **GIVEN** `--store`或`--out`被省略、位于argv末尾、下一token是另一个option、使用empty `--flag=`或收到explicit empty string
 - **WHEN** 解析`check`或`build`
 - **THEN** stderr只输出产品类别`--store is required`或`--out is required`，stdout为空，状态1
 - **THEN** 不泄露parser-specific `a value is required`文本，不调用Git或Shopify
 
-#### Scenario: 单个连字符仍是value
+#### Scenario: 单个连字符保持为 flag value
 - **GIVEN** `--store -`或`--out -`后续`--root`缺值
 - **WHEN** 解析argv，无论单个连字符使用独立token或`--flag=-`
 - **THEN** stderr报告真正的`--root`缺值parser category，stdout为空，状态1
@@ -52,19 +52,19 @@
 
 冻结边界 MUST 同时覆盖manifest selection、version-2 registry/evidence、Git-reviewed identity以及current source/overlay/store payload的exact bytes、raw SHA、normalized Git mode和owner。Evaluator完成后materializer不得重读这些输入；overlay drift获intent授权时使用current frozen overlay bytes，而非Git reviewed bytes。
 
-#### Scenario: 冻结合法输入与patch evidence
+#### Scenario: 冻结合法 source 与空或 JSON-only store layer
 - **GIVEN** `src`含最小Theme文件与唯一valid `theme_info`，store为空或只含allowed JSON，并有合法manifest/registry/evidence/current overlay
 - **WHEN** 生成inspection
 - **THEN** plan排序保存bytes、mode、hash、layer/owner及patch evaluation
 - **THEN** 后续materialization不重新打开source、overlay、store、registry或evidence；期间修改任一输入不会改变frozen output
 
-#### Scenario: symlink runtime code或identity drift
+#### Scenario: 输入含 symlink 或 runtime code
 - **GIVEN** 输入含symlink/nonregular/scan identity drift，或store含不允许runtime code
 - **WHEN** 生成plan
 - **THEN** 系统以`source-layer-invalid`、`store-layer-invalid`或`store_runtime_code` exact类别fail closed
 - **THEN** 不创建output
 
-#### Scenario: canonical path保留CR fidelity
+#### Scenario: canonical path 保留 CR fidelity
 - **GIVEN** allowed root的path含CR但不含NUL/LF/backslash
 - **WHEN** freeze/hash
 - **THEN** 保留原UTF-8 bytes并参与hash
@@ -82,13 +82,13 @@ Manifest selection先于registry/evaluator：store out of scope使all payload进
 
 Patch registry为空时，source中不存在的selected overlay仍按managed additive进入artifact并由overlay owner描述。任何与source相交的replacement若没有valid registered patch owner，MUST产生`unregistered_overlay_replacement` error并阻断；nonempty entry不得再返回旧`patch-registry-entry-not-supported`。
 
-#### Scenario: all mode的managed additive overlay
+#### Scenario: all mode 的 managed additive overlay
 - **GIVEN** version 2 manifest对所有store启用、patch registry为version 2 empty array，且overlay payload在source中不存在
 - **WHEN** 为`alpha-store`生成plan
 - **THEN** payload出现在`selectedFiles`，owner layer为`overlays`
 - **THEN** control files不进入artifact
 
-#### Scenario: selected、excluded与scope-excluded
+#### Scenario: selected 与 excluded
 - **GIVEN** selected mode精确include一个existing regular payload并exclude另一个，或target store不在manifest scope
 - **WHEN** selection
 - **THEN** evidence稳定列出互斥canonical sorted selected/excluded/scope-excluded paths
@@ -109,10 +109,16 @@ Patch registry为空时，source中不存在的selected overlay仍按managed add
 - **WHEN** evaluate
 - **THEN** `selected=false`并产生`partial_selection` error
 
-#### Scenario: additive与unregistered intersection
+#### Scenario: 未归属的 source intersection
 - **GIVEN** empty registry下一个selected payload分别不在source或与source相交
 - **WHEN** compose
 - **THEN** 前者作为managed additive并由overlay owner描述；后者产生`unregistered_overlay_replacement`并阻断
+
+#### Scenario: 尚未冻结的 patch entry fail-closed
+- **GIVEN** patch registry 含合法或结构无效的 nonempty version-2 entry
+- **WHEN** 系统解析并 evaluate registry、evidence、Git anchors 与 current payload
+- **THEN** 合法 entry 进入完整 patch evaluation，不返回旧`patch-registry-entry-not-supported`
+- **THEN** 结构、evidence、locator、hash 或 current-state 无效的 entry 以对应 exact finding fail-closed，intent不能bypass
 
 ### Requirement: 外部进程边界只支持 captured Git resolver startup
 
@@ -127,7 +133,7 @@ Startup exact order为：
 
 Project root必须exact repository/worktree root，canonical root/git-dir/common-dir identity被冻结，storage仅`sha1|sha256`。每个vendor locator按registry patch/change顺序执行`cat-file -t <revision>`→`ls-tree -z --full-tree <revision> -- <treePath>`→`cat-file blob <resolved-id>`；`cat-file -t` MUST证明revision直接为commit，`ls-tree`结果 MUST 恰好是requested exact path、type blob、mode `100644|100755`，不得接受alias/path mismatch/tree/nonblob/其它mode。Payload执行`cat-file -t <objectId>`→`cat-file blob <objectId>`且objectId必须直接为blob。Object calls均用`--git-dir=<canonical-common-dir>`，每call前后复核repo identity；context/identity cancellation是whole-run error，普通invalid locator进入stable finding。
 
-#### Scenario: 空registry只有四条startup
+#### Scenario: 空 registry 仍初始化只读 Git resolver
 - **GIVEN** preliminary registry/theme validation、manifest selection与version-2 `patches: []` parse均成功
 - **WHEN** evaluator startup
 - **THEN** fake Git按顺序只收到上述四条structured argv
@@ -138,12 +144,12 @@ Project root必须exact repository/worktree root，canonical root/git-dir/common
 - **WHEN** evaluate vendor与payload
 - **THEN** exact顺序为四startup、三vendor、两payload，SHA-1/SHA-256 object format均可
 
-#### Scenario: resolver startup或identity failure
+#### Scenario: repository identity 或 object format 不受支持
 - **GIVEN** executable missing、root/identity drift或unsupported object format
 - **WHEN** initialize/evaluate
 - **THEN** 系统以`patch-evaluator-unavailable` fail closed，且无frozen source/store writable plan/materialization
 
-#### Scenario: resolver failure保留partial JSON evidence
+#### Scenario: Git resolver startup 失败保留 partial evidence
 - **GIVEN** common registry/theme/manifest/patch parse成功但Git startup失败
 - **WHEN** `check --json`
 - **THEN** stdout先输出governance status blocked、error code `patch-evaluator-unavailable`的two-space partial JSON与final LF并flush
@@ -169,7 +175,7 @@ Eligibility矩阵如下：
 
 Store layer只可覆盖`config/settings_data.json`、top-level `sections/*.json`、`locales/*.json`与`templates/**/*.json`；其它overlay/store same-path conflict或store runtime code MUST阻断。Store JSON可覆盖eligible patch中间bytes并成为final owner；patch row `materialized=true`只说明patch进入intermediate layer，不保证final owner仍overlay。
 
-#### Scenario: store JSON覆盖source或eligible overlay
+#### Scenario: store JSON 覆盖 source 或 overlay JSON
 - **GIVEN** 三层提供允许的same JSON path
 - **WHEN** compose
 - **THEN** artifact使用store bytes，`CompositionPlan` final owner记录`stores` layer、原始source path、SHA-256、mode与`runtime_sync_writable=true`
@@ -180,7 +186,7 @@ Store layer只可覆盖`config/settings_data.json`、top-level `sections/*.json`
 - **WHEN** evaluate with/without intent
 - **THEN** status/materialized/effect精确遵循上表
 
-#### Scenario: store runtime code冲突
+#### Scenario: store 尝试覆盖 runtime code
 - **GIVEN** store覆盖Liquid/asset等不允许path
 - **WHEN** compose
 - **THEN** 系统报告`store_runtime_code`或相应conflict finding并阻断materialization
@@ -205,12 +211,12 @@ Consumer MUST 先检查`PreflightStatus=ready|review-only|blocked`，blocked不�
 
 Outer `check --json`继续保留current error envelope：common evidence尚不可构造的registry/theme/preliminary failure输出generalized zero/pre-report（empty store/source/store-root/status/theme identity、counts 0、`allowed_root_dirs=null`，无shopify_store/evaluation/owners）；manifest/patch control failure在common evidence已知时输出common partial+blocked governance+exact error code；preliminary与control同时invalid时earlier preliminary category wins且不启动manifest/Git。所有partial JSON均two-space+LF并先flush，stderr随后输出category。
 
-#### Scenario: non-adjacent ancestor collision
+#### Scenario: 非相邻 ancestor file collision
 - **GIVEN** files `assets/a`,`assets/a-aux`,`assets/a/b`
 - **WHEN** hash
 - **THEN** prefix collision fail closed，无root hash
 
-#### Scenario: check JSON成功
+#### Scenario: check JSON 成功
 - **GIVEN** 合法composition
 - **WHEN** `check --root <root> --store alpha-store --json`
 - **THEN** stdout只包含two-space indented JSON与final LF，stderr为空，进程状态0
@@ -228,38 +234,38 @@ Outer `check --json`继续保留current error envelope：common evidence尚不�
 - **WHEN** materialize
 - **THEN** 使用frozen bytes/mode/owners；任何reread mutant失败
 
-#### Scenario: common evidence尚不可构造的early failure
+#### Scenario: common evidence 尚不可构造的 early failure
 - **GIVEN** `--store`已通过flag validation，但registry、theme identity、top-level source/store validation或preliminary store JSON在common evidence前失败
 - **WHEN** `check --json`
 - **THEN** stdout先输出typed generalized zero/pre-report：empty store/source/store-root/status/theme identity、counts 0、`allowed_root_dirs=null`，governance schema/status empty且`materialization_allowed=false`
 - **THEN** `shopify_store`、evaluation、error code、owners与`repository_hygiene`均缺席，stdout flush后stderr category，状态1
 - **THEN** 不调用Git/Shopify，不创建`.runtime`、`dist`或其它artifact
 
-#### Scenario: manifest或patch registry control failure保留common partial
+#### Scenario: manifest 或 patch registry control failure 保留 common partial
 - **GIVEN** registry/theme identity/top-level source/store validation与preliminary store JSON成功，但manifest或patch registry parse/selection失败
 - **WHEN** `check --json`
 - **THEN** stdout先输出known common project/theme fields、blocked governance与该control failure exact `error_code`
 - **THEN** stdout flush后stderr category，状态1，且Git resolver/frozen plan/materialization均未开始
 
-#### Scenario: preliminary与control input同时无效
+#### Scenario: preliminary 与 control input 同时无效
 - **GIVEN** theme identity或preliminary store JSON invalid，同时manifest/patch registry也invalid
 - **WHEN** `check --json`
 - **THEN** earlier preliminary category wins，stdout为generalized zero/pre-report且`PlanError`无common evidence
 - **THEN** manifest/patch selection与Git均未开始
 
-#### Scenario: owners保留为structured plan API
+#### Scenario: owners 保留为 structured plan API
 - **GIVEN** source、selected overlay与store JSON完成resolver startup/frozen plan construction
 - **WHEN** composition consumer读取`CompositionPlan`
 - **THEN** owners按path稳定排序，包含layer、source path、SHA-256、mode与runtime-sync-writable
 - **THEN** 后续materialization/dev/backfill tests消费structured API，`check --json`不序列化owners
 
-#### Scenario: plan阶段无副作用
+#### Scenario: plan 阶段无副作用
 - **GIVEN** `.runtime`与`dist`均不存在
 - **WHEN** 执行`check`
 - **THEN** 两目录保持不存在，且不调用Shopify、shell、Git write/remote、network、Connector、Publish或Live
 - **THEN** empty registry只执行已冻结四条read-only Git startup commands
 
-#### Scenario: identical inputs不受遍历顺序影响
+#### Scenario: 同 bytes 不受遍历顺序影响
 - **GIVEN** 两项目具有相同path/mode/bytes但creation order不同
 - **WHEN** plan/hash
 - **THEN** evaluation ordering与materialized root SHA完全相同
@@ -270,13 +276,13 @@ Outer `check --json`继续保留current error envelope：common evidence尚不�
 
 Output拒绝root/project root/input overlap/wrong store/symlink ancestor/outside path。RecoveryPaths只含identity-proven objects；mismatch仅context。Rollback uncertainty保留verified lock/recovery并阻止cleanup/retry；committed cleanup failure携带successful publication report。
 
-#### Scenario: 首次normal build
+#### Scenario: 首次 build
 - **GIVEN** valid ready plan与不存在的`dist/alpha-store`
 - **WHEN** `build --root <root> --store alpha-store --out <root>/dist/alpha-store`
 - **THEN** artifact bytes/mode与plan一致且control files缺席
 - **THEN** stdout包含store、output path、preflight status、`deliverable=true`与root SHA-256，进程状态0
 
-#### Scenario: replacement删除stale artifact文件
+#### Scenario: replacement 删除 stale artifact 文件
 - **GIVEN** existing output含上次artifact managed file与本plan不再包含的stale/unknown root
 - **WHEN** normal build成功发布replacement
 - **THEN** stale file与unknown root均不再存在，新artifact root hash等于plan hash
@@ -286,7 +292,7 @@ Output拒绝root/project root/input overlap/wrong store/symlink ancestor/outside
 - **WHEN** build到store-scoped runtime
 - **THEN** current frozen eligible review bytes被发布、hash验证、deliverable=false且dist不存在
 
-#### Scenario: 发布前失败保留旧artifact
+#### Scenario: 发布前失败保留旧 artifact
 - **GIVEN** existing readable artifact
 - **WHEN** staging、hash或publish在commit前失败且rollback proof成立
 - **THEN** old artifact bytes保持不变，进程状态1，并输出failure stage与recovery guidance
@@ -296,7 +302,7 @@ Output拒绝root/project root/input overlap/wrong store/symlink ancestor/outside
 - **WHEN** transaction返回rollback uncertainty
 - **THEN** 进程失败并保留identity-proven recovery/verified lock/context，禁止retry/cleanup
 
-#### Scenario: unsafe output零副作用
+#### Scenario: 不安全输出没有部分副作用
 - **GIVEN** outside/input overlap/symlink/wrong-store output
 - **WHEN** materialize
 - **THEN** stage/backup/lock前拒绝，input/existing output不变且状态1
@@ -305,7 +311,7 @@ Output拒绝root/project root/input overlap/wrong store/symlink ancestor/outside
 
 系统 SHALL 把成功声明限定为config、capability/identity、local read-only Git object DB、plan/evaluator、local artifact与hermetic tests。Review intent只批准local non-deliverable artifact，不是remote approval。不得从local Git calls、fake process或artifact推导Shopify、Git write/remote/network、deploy、readback、backfill、Connector、Publish或Live；kernel-linearizable namespace CAS、host crash/power-loss durability与所有uninsertable race亦保持Cannot Claim。
 
-#### Scenario: local composition全部通过
+#### Scenario: 本地 composition 全部通过
 - **GIVEN** Rust、Python、mutation及optional differential gates通过
 - **WHEN** 报告结果
 - **THEN** 可声明config、local patch evaluation/artifact contract与tested read-only Git resolver startup/object DB behavior已验证
