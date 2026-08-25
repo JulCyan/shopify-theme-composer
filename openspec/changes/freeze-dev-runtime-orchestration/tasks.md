@@ -36,10 +36,10 @@
 
 ## 5. Shopify process adapters、metadata 与 permissive parsers
 
-- [ ] 5.1 先写RED四family exact argv/cwd/env/stdio/declaration flush/execution-point tests；parent env inherited且INFO/IDS last-wins，0 shell/env-clear/PTY/group。
-- [ ] 5.2 实现pull inherited wait、list/push captured stdout、dev inherited spawn，保留nonzero bootstrap captured output。
-- [ ] 5.3 先写Development parser RED：numeric/string ID、exact name/role、duplicate、unknown first-value fields、trailing second value、lookup status-first、bootstrap allocation-first、lookup top-level/row/name/role null-default no-match与matching/bootstrap null-invalid matrix；实现single typed deserialize且不EOF check。
-- [ ] 5.4 Mutants加入deny_unknown_fields、EOF check、generic nonzero-first、stream merge/env_clear并证明RED。
+- [x] 5.1 先写RED四family exact argv/cwd/env/stdio/declaration flush/execution-point tests；parent env inherited且INFO/IDS last-wins，0 shell/env-clear/PTY/group。
+- [x] 5.2 实现pull inherited wait、list/push captured stdout、dev inherited spawn，保留nonzero bootstrap captured output。
+- [x] 5.3 先写Development parser RED：numeric/string ID、exact name/role、duplicate、unknown first-value fields、trailing second value、lookup status-first、bootstrap allocation-first、lookup top-level/row/name/role null-default no-match与matching/bootstrap null-invalid matrix；实现single typed deserialize且不EOF check。
+- [x] 5.4 Mutants加入deny_unknown_fields、EOF check、generic nonzero-first、stream merge/env_clear并证明RED。
 
 ## 6. Worktree v2 Development lifecycle
 
