@@ -14,10 +14,10 @@
 
 ## 2. CLI、platform 与 exact Plan serialization
 
-- [ ] 2.1 先写RED exact flags/default/precedence/repeated-scalar/positional/worktree-conflict tests，包含non-Unix public post-parse、pre-registry/Git/files gate和零副作用。
-- [ ] 2.2 先对三个Plan JSON及human text fixtures写byte-exact RED：field order/null/omit/map/array/two-space/final-LF/no-partial；禁止四个legacy fields，watch/timing不进Plan。
-- [ ] 2.3 最小实现typed dev options、platform gate、Plan/hydration schemas及composition report映射；review intent只调用Task 1 API。
-- [ ] 2.4 Mutants覆盖positional rejection、legacy field reintroduction、field reorder、late platform gate、intent局部伪造；focused/full gates后提交一个独立slice。
+- [x] 2.1 先写RED exact flags/default/precedence/repeated-scalar/positional/worktree-conflict tests，包含non-Unix public post-parse、pre-registry/Git/files gate和零副作用。
+- [x] 2.2 先对三个Plan JSON及human text fixtures写byte-exact RED：field order/null/omit/map/array/two-space/final-LF/no-partial；禁止四个legacy fields，watch/timing不进Plan。
+- [x] 2.3 最小实现typed dev options、platform gate、Plan/hydration schemas及composition report映射；review intent只调用Task 1 API。
+- [x] 2.4 Mutants覆盖positional rejection、legacy field reintroduction、field reorder、late platform gate、intent局部伪造；focused/full gates后提交一个独立slice。
 
 ## 3. Preserving runtime 与 recovery floor
 
