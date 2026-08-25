@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from cli_test_support import (
     CompositionSandbox,
+    SINGLE_PATCH_DRIFT_BYTES,
     artifact_inventory,
     artifact_root_sha256,
     assert_exact_git_contract,
@@ -92,6 +93,7 @@ class CompositionCliBlackBoxTests(unittest.TestCase):
         self.assertEqual(report["store_status"], "baseline-imported")
         self.assertEqual(report["overlay_governance"]["status"], "ready")
         evaluation = report["overlay_governance"]["evaluation"]
+        self.assertEqual(evaluation["schemaVersion"], 2)
         self.assertFalse(evaluation["deliverable"])
         self.assertIsNone(evaluation["materializedRootSha256"])
         self.assertNotIn("owners", completed.stdout)
@@ -117,6 +119,193 @@ class CompositionCliBlackBoxTests(unittest.TestCase):
         self.assertIn('theme_name="Fixture Theme"', completed.stdout)
         assert_exact_git_contract(self, self.sandbox)
         self.assertEqual(self.sandbox.shopify_calls(), [])
+
+    def test_registered_ready_patch_check_and_build_use_process_contract(self) -> None:
+        fixture = self.sandbox.install_single_patch()
+
+        checked = self.check_json()
+
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        self.assertEqual(checked.stderr, "")
+        report = json.loads(checked.stdout)
+        evaluation = report["overlay_governance"]["evaluation"]
+        self.assertEqual(evaluation["schemaVersion"], 2)
+        self.assertEqual(report["overlay_governance"]["status"], "ready")
+        self.assertEqual(len(evaluation["patches"]), 1)
+        self.assertEqual(evaluation["patches"][0]["patchId"], fixture.patch_id)
+        self.assertEqual(evaluation["patches"][0]["effectiveState"], "ready")
+        self.assertFalse(evaluation["patches"][0]["materialized"])
+        self.assertFalse(evaluation["deliverable"])
+        self.assertIsNone(evaluation["materializedRootSha256"])
+        assert_exact_git_contract(self, self.sandbox, fixture)
+        self.assertEqual(self.sandbox.shopify_calls(), [])
+
+        self.sandbox.clear_calls()
+        built = self.sandbox.run(
+            "build",
+            "--root",
+            str(self.sandbox.root),
+            "--store",
+            "alpha-store",
+            "--out",
+            str(self.sandbox.root / "dist" / "alpha-store"),
+        )
+
+        self.assertEqual(built.returncode, 0, built.stderr)
+        self.assertEqual(built.stderr, "")
+        self.assertIn("status=ready deliverable=true", built.stdout)
+        output = self.sandbox.root / "dist" / "alpha-store"
+        materialized = {entry["path"]: entry for entry in artifact_inventory(output)}
+        self.assertEqual(materialized[fixture.path]["bytes"], fixture.current_overlay_bytes)
+        self.assertEqual(materialized[fixture.path]["mode"], "0100755")
+        assert_exact_git_contract(self, self.sandbox, fixture)
+        self.assertEqual(self.sandbox.shopify_calls(), [])
+
+    def test_registered_overlay_drift_without_intent_blocks_without_artifact(self) -> None:
+        fixture = self.sandbox.install_single_patch(
+            current_overlay_bytes=SINGLE_PATCH_DRIFT_BYTES
+        )
+
+        completed = self.check_json()
+
+        self.assertEqual(completed.returncode, 1)
+        self.assertIn("overlay-governance-blocked", completed.stderr)
+        report = json.loads(completed.stdout)
+        governance = report["overlay_governance"]
+        evaluation = governance["evaluation"]
+        patch = evaluation["patches"][0]
+        self.assertEqual(governance["status"], "blocked")
+        self.assertEqual(governance["error_code"], "overlay-governance-blocked")
+        self.assertEqual(patch["effectiveState"], "review-required")
+        self.assertFalse(patch["materialized"])
+        self.assertEqual(
+            [finding["code"] for finding in patch["findings"]],
+            ["payload_content_drift"],
+        )
+        self.assertEqual(
+            [finding["code"] for finding in evaluation["findings"]],
+            ["payload_content_drift"],
+        )
+        self.assertFalse(evaluation["deliverable"])
+        self.assertIsNone(evaluation["materializedRootSha256"])
+        self.assertFalse((self.sandbox.root / ".runtime").exists())
+        self.assertFalse((self.sandbox.root / "dist").exists())
+        assert_exact_git_contract(self, self.sandbox, fixture)
+
+    def test_review_intent_publishes_current_drift_only_to_runtime(self) -> None:
+        fixture = self.sandbox.install_single_patch(
+            current_overlay_bytes=SINGLE_PATCH_DRIFT_BYTES
+        )
+        output = self.sandbox.root / ".runtime" / "review" / "alpha-store"
+        output.mkdir(parents=True)
+        (output / "stale.txt").write_text("stale", encoding="utf-8")
+        (output / "unknown-root").mkdir()
+        (output / "unknown-root" / "old.txt").write_text("old", encoding="utf-8")
+        sibling = self.sandbox.root / ".runtime" / "review" / "beta-store"
+        sibling.mkdir()
+        (sibling / "keep.txt").write_text("keep", encoding="utf-8")
+        dist = self.sandbox.root / "dist" / "alpha-store"
+        dist.mkdir(parents=True)
+        (dist / "keep.txt").write_text("deliverable remains unchanged", encoding="utf-8")
+
+        completed = self.sandbox.run(
+            "build",
+            "--root",
+            str(self.sandbox.root),
+            "--store",
+            "alpha-store",
+            "--out",
+            str(output),
+            "--overlay-review-intent",
+            "local neutral review",
+        )
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(completed.stderr, "")
+        self.assertRegex(
+            completed.stdout,
+            rf"^built theme for alpha-store at {re.escape(str(output))} overlays=true "
+            r"status=review-only deliverable=false root_sha256=[0-9a-f]{64}\n$",
+        )
+        inventory = artifact_inventory(output)
+        materialized = {entry["path"]: entry for entry in inventory}
+        self.assertEqual(materialized[fixture.path]["bytes"], SINGLE_PATCH_DRIFT_BYTES)
+        self.assertNotEqual(materialized[fixture.path]["bytes"], fixture.reviewed_payload_bytes)
+        self.assertEqual(materialized[fixture.path]["mode"], "0100755")
+        self.assertNotIn("stale.txt", materialized)
+        self.assertFalse((output / "unknown-root").exists())
+        self.assertEqual((sibling / "keep.txt").read_text(encoding="utf-8"), "keep")
+        self.assertEqual(
+            (dist / "keep.txt").read_text(encoding="utf-8"),
+            "deliverable remains unchanged",
+        )
+        root_hash = re.search(r"root_sha256=([0-9a-f]{64})", completed.stdout).group(1)
+        self.assertEqual(root_hash, artifact_root_sha256(inventory))
+        assert_exact_git_contract(self, self.sandbox, fixture)
+
+    def test_review_intent_rejects_dist_before_transaction_side_effects(self) -> None:
+        fixture = self.sandbox.install_single_patch(
+            current_overlay_bytes=SINGLE_PATCH_DRIFT_BYTES
+        )
+        output = self.sandbox.root / "dist" / "alpha-store"
+        output.mkdir(parents=True)
+        (output / "keep.txt").write_text("existing artifact", encoding="utf-8")
+        transaction_sibling = output.parent / ".alpha-store.neutral-sibling"
+        transaction_sibling.write_text("sibling", encoding="utf-8")
+        before = artifact_inventory(output.parent)
+
+        completed = self.sandbox.run(
+            "build",
+            "--root",
+            str(self.sandbox.root),
+            "--store",
+            "alpha-store",
+            "--out",
+            str(output),
+            "--overlay-review-intent",
+            "local neutral review",
+        )
+
+        self.assertEqual(completed.returncode, 1)
+        self.assertEqual(completed.stdout, "")
+        self.assertIn("materialize validate", completed.stderr)
+        self.assertIn("review-only output must stay in the project .runtime tree", completed.stderr)
+        self.assertIn("guidance=", completed.stderr)
+        self.assertEqual(artifact_inventory(output.parent), before)
+        self.assertFalse((self.sandbox.root / ".runtime").exists())
+        assert_exact_git_contract(self, self.sandbox, fixture)
+
+    def test_whitespace_intent_precedes_control_work_and_check_help_hides_flag(self) -> None:
+        (self.sandbox.root / "overlays" / "manifest.json").write_text("{", encoding="utf-8")
+        output = self.sandbox.root / ".runtime" / "review" / "alpha-store"
+
+        completed = self.sandbox.run(
+            "build",
+            "--root",
+            str(self.sandbox.root),
+            "--store",
+            "alpha-store",
+            "--out",
+            str(output),
+            "--overlay-review-intent",
+            "   ",
+        )
+
+        self.assertEqual(completed.returncode, 1)
+        self.assertEqual(completed.stdout, "")
+        self.assertTrue(completed.stderr.startswith("error: overlay-review-intent-invalid:"))
+        self.assertNotIn("overlay-manifest-invalid", completed.stderr)
+        self.assertEqual(self.sandbox.git_calls(), [])
+        self.assertFalse(output.exists())
+        self.assertFalse((self.sandbox.root / "dist").exists())
+
+        check_help = self.sandbox.run("check", "--help")
+        build_help = self.sandbox.run("build", "--help")
+        self.assertEqual(check_help.returncode, 1)
+        self.assertNotIn("--overlay-review-intent", check_help.stderr)
+        self.assertEqual(build_help.returncode, 1)
+        self.assertIn("--overlay-review-intent", build_help.stderr)
+        self.assertEqual(self.sandbox.git_calls(), [])
 
     def test_early_registry_failure_emits_zero_report_before_error_without_git(self) -> None:
         registry = self.sandbox.root / "stores-config.yaml"

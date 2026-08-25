@@ -28,7 +28,7 @@
   "deliverable": true,
   "materialized_root_sha256": "fc8894706dfd40d714da67bcca25395c1504f657f77f7231e1ef89f6425f1c65",
   "overlay_evaluation": {
-    "schemaVersion": 1,
+    "schemaVersion": 2,
     "store": "alpha-store",
     "purpose": "dev",
     "manifestSchemaVersion": 2,

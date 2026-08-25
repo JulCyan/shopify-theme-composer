@@ -1481,7 +1481,7 @@ fn evaluation(
     review_intent: Option<&str>,
 ) -> EvaluationEvidence {
     EvaluationEvidence {
-        schema_version: 1,
+        schema_version: 2,
         store: store.to_owned(),
         purpose: purpose.as_str().to_owned(),
         manifest_schema_version: selection.manifest.version,
@@ -3053,7 +3053,7 @@ esac
         );
 
         let inspection = inspection_evaluation(&plan);
-        assert_eq!(inspection.schema_version, 1);
+        assert_eq!(inspection.schema_version, 2);
         assert_eq!(inspection.purpose, "check");
         assert!(!inspection.deliverable);
         assert_eq!(inspection.materialized_root_sha256, None);
@@ -3084,7 +3084,7 @@ esac
             serde_json::from_str(&pretty).expect("parse actual plan evidence");
         assert_eq!(
             pretty_value["overlay_governance"]["evaluation"]["schemaVersion"],
-            1
+            2
         );
 
         let expected = plan.expected_evaluation();

@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -13,13 +16,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from cli_test_support import (
     CompositionSandbox,
+    SINGLE_PATCH_DRIFT_BYTES,
     artifact_inventory,
+    artifact_root_sha256,
     assert_exact_git_contract,
     composer_binary,
 )
 
 
 AUDIT_BASELINE = "6fae358a6dcecb51dbc77ae775e2bf3fa665b850"
+AUDITED_ORACLE_SHA256 = (
+    "2322f45cbede128934224e687437a5470f04a8b5d4fc6749d579018e949ebf94"
+)
 
 
 class PathNormalizationContractTests(unittest.TestCase):
@@ -68,6 +76,73 @@ class PathNormalizationContractTests(unittest.TestCase):
                     normalize_project_paths(report, self.root)
 
 
+class OracleRunnerGateTests(unittest.TestCase):
+    TARGET = (
+        "tests.differential.test_composition.CompositionDifferentialTests."
+        "test_common_check_json_matches_after_narrow_normalization"
+    )
+
+    def run_target(self, oracle: Path | None) -> subprocess.CompletedProcess[str]:
+        environment = os.environ.copy()
+        if oracle is None:
+            environment.pop("SHOPIFY_THEME_COMPOSER_GO_ORACLE", None)
+        else:
+            environment["SHOPIFY_THEME_COMPOSER_GO_ORACLE"] = str(oracle)
+        return subprocess.run(
+            [sys.executable, "-m", "unittest", self.TARGET, "-v"],
+            cwd=Path(__file__).resolve().parents[2],
+            env=environment,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="strict",
+            timeout=30,
+            check=False,
+        )
+
+    def test_unset_oracle_is_an_explicit_skip(self) -> None:
+        completed = self.run_target(None)
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(completed.stdout, "")
+        self.assertIn("skipped", completed.stderr)
+        self.assertIn("SHOPIFY_THEME_COMPOSER_GO_ORACLE is unset", completed.stderr)
+
+    def test_missing_and_nonexecutable_oracles_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="composer-oracle-gate-") as temporary:
+            temporary_root = Path(temporary)
+            missing = temporary_root / "missing-oracle"
+            nonexecutable = temporary_root / "nonexecutable-oracle"
+            nonexecutable.write_bytes(b"neutral nonexecutable oracle placeholder\n")
+            nonexecutable.chmod(0o644)
+
+            for label, oracle in (("missing", missing), ("nonexecutable", nonexecutable)):
+                with self.subTest(label=label):
+                    completed = self.run_target(oracle)
+                    self.assertNotEqual(completed.returncode, 0)
+                    self.assertEqual(completed.stdout, "")
+                    self.assertIn(
+                        "must name a regular executable file",
+                        completed.stderr,
+                    )
+                    self.assertNotIn("skipped", completed.stderr)
+
+    def test_executable_oracle_with_wrong_sha256_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="composer-oracle-drift-") as temporary:
+            drifted = Path(temporary) / "drifted-oracle"
+            drifted.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            drifted.chmod(0o755)
+
+            completed = self.run_target(drifted)
+
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertEqual(completed.stdout, "")
+        self.assertIn("SHA-256 drifted", completed.stderr)
+        self.assertNotIn("skipped", completed.stderr)
+
+
 class CompositionDifferentialTests(unittest.TestCase):
     def setUp(self) -> None:
         oracle_value = os.environ.get("SHOPIFY_THEME_COMPOSER_GO_ORACLE")
@@ -77,10 +152,20 @@ class CompositionDifferentialTests(unittest.TestCase):
                 f"{AUDIT_BASELINE} differential is skipped"
             )
         self.oracle = Path(oracle_value)
-        if not self.oracle.is_file() or not os.access(self.oracle, os.X_OK):
+        try:
+            oracle_mode = self.oracle.lstat().st_mode
+        except OSError:
+            oracle_mode = 0
+        if not stat.S_ISREG(oracle_mode) or not os.access(self.oracle, os.X_OK):
             self.fail(
-                "SHOPIFY_THEME_COMPOSER_GO_ORACLE must name an executable file for audited "
+                "SHOPIFY_THEME_COMPOSER_GO_ORACLE must name a regular executable file for audited "
                 f"baseline expectation {AUDIT_BASELINE}: {self.oracle}"
+            )
+        actual_sha256 = hashlib.sha256(self.oracle.read_bytes()).hexdigest()
+        if actual_sha256 != AUDITED_ORACLE_SHA256:
+            self.fail(
+                "SHOPIFY_THEME_COMPOSER_GO_ORACLE SHA-256 drifted from the caller-provided "
+                f"audited executable: expected {AUDITED_ORACLE_SHA256}, got {actual_sha256}"
             )
         self.oracle = self.oracle.resolve()
         self.rust = CompositionSandbox()
@@ -191,6 +276,295 @@ class CompositionDifferentialTests(unittest.TestCase):
             assert_exact_git_contract(self, sandbox)
             self.assertEqual(sandbox.shopify_calls(), [])
 
+    def test_registered_ready_replacement_check_and_build_match(self) -> None:
+        rust_fixture = self.rust.install_single_patch()
+        reference_fixture = self.reference.install_single_patch()
+
+        rust_check = self.rust.run(
+            "check",
+            "--root",
+            str(self.rust.root),
+            "--store",
+            "alpha-store",
+            "--json",
+            binary=composer_binary(),
+        )
+        reference_check = self.reference.run(
+            "check",
+            "--root",
+            str(self.reference.root),
+            "--store",
+            "alpha-store",
+            "--json",
+            binary=self.oracle,
+        )
+
+        self.assertEqual(rust_check.returncode, reference_check.returncode)
+        self.assertEqual(rust_check.stderr, reference_check.stderr)
+        rust_report = json.loads(rust_check.stdout)
+        reference_report = json.loads(reference_check.stdout)
+        self.assertNotIn("repository_hygiene", rust_report)
+        self.assertIn("repository_hygiene", reference_report)
+        reference_report.pop("repository_hygiene")
+        self.assertEqual(
+            reference_report["overlay_governance"]["evaluation"]["schemaVersion"],
+            2,
+        )
+        self.assertEqual(
+            normalize_project_paths(rust_report, self.rust.root),
+            normalize_project_paths(reference_report, self.reference.root),
+        )
+        self.assertTrue(rust_check.stdout.endswith("\n"))
+        self.assertTrue(reference_check.stdout.endswith("\n"))
+        assert_exact_git_contract(self, self.rust, rust_fixture)
+        assert_exact_git_contract(self, self.reference, reference_fixture)
+        self.assertEqual(self.rust.shopify_calls(), [])
+        self.assertEqual(self.reference.shopify_calls(), [])
+
+        self.rust.clear_calls()
+        self.reference.clear_calls()
+        arguments = (
+            "build",
+            "--root",
+            ".",
+            "--store",
+            "alpha-store",
+            "--out",
+            "dist/alpha-store",
+        )
+        rust_build = self.rust.run(
+            *arguments, binary=composer_binary(), cwd=self.rust.root
+        )
+        reference_build = self.reference.run(
+            *arguments, binary=self.oracle, cwd=self.reference.root
+        )
+
+        self.assertEqual(rust_build.returncode, reference_build.returncode)
+        self.assertEqual(rust_build.stderr, reference_build.stderr)
+        self.assertEqual(rust_build.stdout, reference_build.stdout)
+        self.assertEqual(
+            artifact_inventory(self.rust.root / "dist" / "alpha-store"),
+            artifact_inventory(self.reference.root / "dist" / "alpha-store"),
+        )
+        self.assertEqual(
+            (self.rust.root / "dist" / "alpha-store" / rust_fixture.path).read_bytes(),
+            rust_fixture.current_overlay_bytes,
+        )
+        self.assertEqual(
+            (
+                self.reference.root
+                / "dist"
+                / "alpha-store"
+                / reference_fixture.path
+            ).read_bytes(),
+            reference_fixture.current_overlay_bytes,
+        )
+        assert_exact_git_contract(self, self.rust, rust_fixture)
+        assert_exact_git_contract(self, self.reference, reference_fixture)
+        self.assertEqual(self.rust.shopify_calls(), [])
+        self.assertEqual(self.reference.shopify_calls(), [])
+
+    def test_registered_drift_without_intent_matches_blocked_contract(self) -> None:
+        rust_fixture = self.rust.install_single_patch(
+            current_overlay_bytes=SINGLE_PATCH_DRIFT_BYTES
+        )
+        reference_fixture = self.reference.install_single_patch(
+            current_overlay_bytes=SINGLE_PATCH_DRIFT_BYTES
+        )
+
+        rust = self.rust.run(
+            "check",
+            "--root",
+            str(self.rust.root),
+            "--store",
+            "alpha-store",
+            "--json",
+            binary=composer_binary(),
+        )
+        reference = self.reference.run(
+            "check",
+            "--root",
+            str(self.reference.root),
+            "--store",
+            "alpha-store",
+            "--json",
+            binary=self.oracle,
+        )
+
+        self.assertEqual(rust.returncode, reference.returncode)
+        self.assertEqual(rust.returncode, 1)
+        assert_blocked_error_contract(self, rust.stderr)
+        assert_blocked_error_contract(self, reference.stderr)
+        rust_report = json.loads(rust.stdout)
+        reference_report = json.loads(reference.stdout)
+        self.assertNotIn("repository_hygiene", rust_report)
+        self.assertIn("repository_hygiene", reference_report)
+        reference_report.pop("repository_hygiene")
+        self.assertEqual(
+            normalize_project_paths(rust_report, self.rust.root),
+            normalize_project_paths(reference_report, self.reference.root),
+        )
+        patch = rust_report["overlay_governance"]["evaluation"]["patches"][0]
+        self.assertEqual(patch["effectiveState"], "review-required")
+        self.assertEqual(
+            [finding["code"] for finding in patch["findings"]],
+            ["payload_content_drift"],
+        )
+        for sandbox, fixture in (
+            (self.rust, rust_fixture),
+            (self.reference, reference_fixture),
+        ):
+            self.assertFalse((sandbox.root / ".runtime").exists())
+            self.assertFalse((sandbox.root / "dist").exists())
+            assert_exact_git_contract(self, sandbox, fixture)
+            self.assertEqual(sandbox.shopify_calls(), [])
+
+    def test_review_intent_runtime_replacement_matches_current_bytes_and_side_effects(
+        self,
+    ) -> None:
+        rust_fixture = self.rust.install_single_patch(
+            current_overlay_bytes=SINGLE_PATCH_DRIFT_BYTES
+        )
+        reference_fixture = self.reference.install_single_patch(
+            current_overlay_bytes=SINGLE_PATCH_DRIFT_BYTES
+        )
+        for sandbox in (self.rust, self.reference):
+            output = sandbox.root / ".runtime" / "review" / "alpha-store"
+            (output / "unknown-root").mkdir(parents=True)
+            (output / "unknown-root" / "stale.txt").write_text(
+                "stale", encoding="utf-8"
+            )
+            sibling = sandbox.root / ".runtime" / "review" / "beta-store"
+            sibling.mkdir(parents=True)
+            (sibling / "keep.txt").write_text("keep", encoding="utf-8")
+            dist = sandbox.root / "dist" / "alpha-store"
+            dist.mkdir(parents=True)
+            (dist / "keep.txt").write_text(
+                "deliverable remains unchanged", encoding="utf-8"
+            )
+
+        arguments = (
+            "build",
+            "--root",
+            ".",
+            "--store",
+            "alpha-store",
+            "--out",
+            ".runtime/review/alpha-store",
+            "--overlay-review-intent",
+            "local neutral review",
+        )
+        rust = self.rust.run(*arguments, binary=composer_binary(), cwd=self.rust.root)
+        reference = self.reference.run(
+            *arguments, binary=self.oracle, cwd=self.reference.root
+        )
+
+        self.assertEqual(rust.returncode, reference.returncode)
+        self.assertEqual(rust.returncode, 0)
+        self.assertEqual(rust.stderr, reference.stderr)
+        self.assertEqual(rust.stderr, "")
+        self.assertEqual(rust.stdout, reference.stdout)
+        rust_facts = parse_build_facts(rust.stdout)
+        reference_facts = parse_build_facts(reference.stdout)
+        self.assertEqual(rust_facts, reference_facts)
+        self.assertEqual(rust_facts["status"], "review-only")
+        self.assertEqual(rust_facts["deliverable"], "false")
+
+        rust_output = self.rust.root / ".runtime" / "review" / "alpha-store"
+        reference_output = (
+            self.reference.root / ".runtime" / "review" / "alpha-store"
+        )
+        rust_inventory = artifact_inventory(rust_output)
+        reference_inventory = artifact_inventory(reference_output)
+        self.assertEqual(rust_inventory, reference_inventory)
+        self.assertEqual(rust_facts["root_sha256"], artifact_root_sha256(rust_inventory))
+        self.assertEqual(
+            {entry["path"]: entry for entry in rust_inventory}[rust_fixture.path],
+            {
+                "path": rust_fixture.path,
+                "bytes": SINGLE_PATCH_DRIFT_BYTES,
+                "mode": "0100755",
+            },
+        )
+        self.assertNotEqual(
+            SINGLE_PATCH_DRIFT_BYTES,
+            rust_fixture.reviewed_payload_bytes,
+        )
+        for sandbox, fixture, output in (
+            (self.rust, rust_fixture, rust_output),
+            (self.reference, reference_fixture, reference_output),
+        ):
+            self.assertFalse((output / "unknown-root").exists())
+            self.assertEqual(
+                (
+                    sandbox.root
+                    / ".runtime"
+                    / "review"
+                    / "beta-store"
+                    / "keep.txt"
+                ).read_text(encoding="utf-8"),
+                "keep",
+            )
+            self.assertEqual(
+                (sandbox.root / "dist" / "alpha-store" / "keep.txt").read_text(
+                    encoding="utf-8"
+                ),
+                "deliverable remains unchanged",
+            )
+            assert_exact_git_contract(self, sandbox, fixture)
+            self.assertEqual(sandbox.shopify_calls(), [])
+
+    def test_review_intent_dist_rejection_matches_semantics_and_zero_mutation(
+        self,
+    ) -> None:
+        rust_fixture = self.rust.install_single_patch(
+            current_overlay_bytes=SINGLE_PATCH_DRIFT_BYTES
+        )
+        reference_fixture = self.reference.install_single_patch(
+            current_overlay_bytes=SINGLE_PATCH_DRIFT_BYTES
+        )
+        before = {}
+        for label, sandbox in (("rust", self.rust), ("reference", self.reference)):
+            output = sandbox.root / "dist" / "alpha-store"
+            output.mkdir(parents=True)
+            (output / "keep.txt").write_text("existing artifact", encoding="utf-8")
+            sibling = output.parent / ".alpha-store.neutral-sibling"
+            sibling.write_text("sibling", encoding="utf-8")
+            before[label] = artifact_inventory(output.parent)
+
+        arguments = (
+            "build",
+            "--root",
+            ".",
+            "--store",
+            "alpha-store",
+            "--out",
+            "dist/alpha-store",
+            "--overlay-review-intent",
+            "local neutral review",
+        )
+        rust = self.rust.run(*arguments, binary=composer_binary(), cwd=self.rust.root)
+        reference = self.reference.run(
+            *arguments, binary=self.oracle, cwd=self.reference.root
+        )
+
+        self.assertEqual(rust.returncode, reference.returncode)
+        self.assertEqual(rust.returncode, 1)
+        self.assertEqual(rust.stdout, reference.stdout)
+        self.assertEqual(rust.stdout, "")
+        assert_review_output_scope_error_contract(self, rust.stderr)
+        assert_review_output_scope_error_contract(self, reference.stderr)
+        self.assertEqual(artifact_inventory(self.rust.root / "dist"), before["rust"])
+        self.assertEqual(
+            artifact_inventory(self.reference.root / "dist"), before["reference"]
+        )
+        self.assertFalse((self.rust.root / ".runtime").exists())
+        self.assertFalse((self.reference.root / ".runtime").exists())
+        assert_exact_git_contract(self, self.rust, rust_fixture)
+        assert_exact_git_contract(self, self.reference, reference_fixture)
+        self.assertEqual(self.rust.shopify_calls(), [])
+        self.assertEqual(self.reference.shopify_calls(), [])
+
 
 def normalize_project_paths(report: dict, project_root: Path) -> dict:
     normalized = copy.deepcopy(report)
@@ -209,6 +583,22 @@ def normalize_project_paths(report: dict, project_root: Path) -> dict:
     normalized["source_root"] = "<PROJECT>/src"
     normalized["store_root"] = "<PROJECT>/stores/alpha-store"
     return normalized
+
+
+def assert_blocked_error_contract(test_case: unittest.TestCase, stderr: str) -> None:
+    lowered = stderr.lower()
+    test_case.assertIn("overlay-governance-blocked", lowered)
+    test_case.assertRegex(lowered, r"(?:overlay|composition)")
+    test_case.assertRegex(lowered, r"block(?:ed|ing)")
+
+
+def assert_review_output_scope_error_contract(
+    test_case: unittest.TestCase, stderr: str
+) -> None:
+    lowered = stderr.lower()
+    test_case.assertIn("review-only output", lowered)
+    test_case.assertIn("must stay", lowered)
+    test_case.assertIn(".runtime", lowered)
 
 
 BUILD_LINE = re.compile(

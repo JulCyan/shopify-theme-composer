@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from dataclasses import dataclass
 from typing import Any
 
 
@@ -25,6 +26,48 @@ FIXED_GIT_ENVIRONMENT = {
     "GIT_NO_REPLACE_OBJECTS": "1",
     "GIT_TERMINAL_PROMPT": "0",
 }
+SINGLE_PATCH_REVIEWED_BYTES = (
+    b"{% comment %} lp-patch:neutral-layout-review:begin {% endcomment %}\n"
+    b"<!doctype html><html><body>reviewed {{ content_for_layout }}</body></html>\n"
+    b"{% comment %} lp-patch:neutral-layout-review:end {% endcomment %}\n"
+)
+SINGLE_PATCH_DRIFT_BYTES = (
+    b"{% comment %} lp-patch:neutral-layout-review:begin {% endcomment %}\n"
+    b"<!doctype html><html><body>current local review {{ content_for_layout }}</body></html>\n"
+    b"{% comment %} lp-patch:neutral-layout-review:end {% endcomment %}\n"
+)
+
+
+@dataclass(frozen=True)
+class SinglePatchFixture:
+    patch_id: str
+    path: str
+    revision: str
+    vendor_blob_id: str
+    payload_object_id: str
+    vendor_bytes: bytes
+    reviewed_payload_bytes: bytes
+    current_overlay_bytes: bytes
+    top_evidence_path: str
+    nested_evidence_path: str
+
+    def expected_object_git_argv(self, common_dir: Path) -> list[list[str]]:
+        prefix = ["--no-replace-objects", f"--git-dir={common_dir}"]
+        return [
+            [*prefix, "cat-file", "-t", self.revision],
+            [
+                *prefix,
+                "ls-tree",
+                "-z",
+                "--full-tree",
+                self.revision,
+                "--",
+                f"src/{self.path}",
+            ],
+            [*prefix, "cat-file", "blob", self.vendor_blob_id],
+            [*prefix, "cat-file", "-t", self.payload_object_id],
+            [*prefix, "cat-file", "blob", self.payload_object_id],
+        ]
 
 
 def composer_binary() -> Path:
@@ -103,21 +146,37 @@ git_environment = {
     if key.upper().startswith("GIT_")
 }
 with Path(os.environ["COMPOSER_FAKE_GIT_LOG"]).open("a", encoding="utf-8") as log:
-    log.write(json.dumps({"argv": sys.argv[1:], "git_env": git_environment}, sort_keys=True) + "\\n")
+    log.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(), "git_env": git_environment}, sort_keys=True) + "\\n")
 
 arguments = sys.argv[1:]
 if arguments[-1:] == ["--show-toplevel"]:
-    value = os.environ["COMPOSER_FAKE_GIT_ROOT"]
+    output = (os.environ["COMPOSER_FAKE_GIT_ROOT"] + "\\n").encode()
 elif arguments[-1:] == ["--absolute-git-dir"]:
-    value = os.environ["COMPOSER_FAKE_GIT_DIR"]
+    output = (os.environ["COMPOSER_FAKE_GIT_DIR"] + "\\n").encode()
 elif arguments[-2:] == ["--path-format=absolute", "--git-common-dir"]:
-    value = os.environ["COMPOSER_FAKE_GIT_COMMON_DIR"]
+    output = (os.environ["COMPOSER_FAKE_GIT_COMMON_DIR"] + "\\n").encode()
 elif arguments[-1:] == ["--show-object-format=storage"]:
-    value = "sha1"
+    output = b"sha1\\n"
 else:
-    print("unexpected fake Git argv", file=sys.stderr)
-    raise SystemExit(91)
-sys.stdout.write(value + "\\n")
+    prefix = ["--no-replace-objects", "--git-dir=" + os.environ["COMPOSER_FAKE_GIT_COMMON_DIR"]]
+    revision = os.environ.get("COMPOSER_FAKE_GIT_REVISION")
+    vendor_blob = os.environ.get("COMPOSER_FAKE_GIT_VENDOR_BLOB")
+    payload_blob = os.environ.get("COMPOSER_FAKE_GIT_PAYLOAD_BLOB")
+    tree_path = os.environ.get("COMPOSER_FAKE_GIT_TREE_PATH")
+    if revision and arguments == prefix + ["cat-file", "-t", revision]:
+        output = b"commit\\n"
+    elif revision and arguments == prefix + ["ls-tree", "-z", "--full-tree", revision, "--", tree_path]:
+        output = ("100644 blob " + vendor_blob + "\\t" + tree_path).encode() + b"\\0"
+    elif vendor_blob and arguments == prefix + ["cat-file", "blob", vendor_blob]:
+        output = bytes.fromhex(os.environ["COMPOSER_FAKE_GIT_VENDOR_BYTES_HEX"])
+    elif payload_blob and arguments == prefix + ["cat-file", "-t", payload_blob]:
+        output = b"blob\\n"
+    elif payload_blob and arguments == prefix + ["cat-file", "blob", payload_blob]:
+        output = bytes.fromhex(os.environ["COMPOSER_FAKE_GIT_PAYLOAD_BYTES_HEX"])
+    else:
+        print("unexpected fake Git argv", file=sys.stderr)
+        raise SystemExit(91)
+sys.stdout.buffer.write(output)
 """,
         )
 
@@ -168,6 +227,135 @@ raise SystemExit(97)
         self.git_log.unlink(missing_ok=True)
         self.shopify_log.unlink(missing_ok=True)
 
+    def install_single_patch(
+        self,
+        *,
+        current_overlay_bytes: bytes | None = None,
+    ) -> SinglePatchFixture:
+        patch_id = "neutral-layout-review"
+        path = "layout/theme.liquid"
+        revision = "1" * 40
+        vendor_blob_id = "2" * 40
+        payload_object_id = "3" * 40
+        vendor_bytes = (self.root / "src" / path).read_bytes()
+        reviewed_payload_bytes = SINGLE_PATCH_REVIEWED_BYTES
+        current_overlay_bytes = (
+            reviewed_payload_bytes
+            if current_overlay_bytes is None
+            else current_overlay_bytes
+        )
+        overlay_path = self.root / "overlays" / path
+        overlay_path.parent.mkdir(parents=True, exist_ok=True)
+        overlay_path.write_bytes(current_overlay_bytes)
+        overlay_path.chmod(0o755)
+
+        nested_evidence_path = "specs/theme-composition/neutral-validation.txt"
+        nested_bytes = b"synthetic validation passed\n"
+        nested_path = self.root / nested_evidence_path
+        nested_path.parent.mkdir(parents=True, exist_ok=True)
+        nested_path.write_bytes(nested_bytes)
+        nested_sha256 = hashlib.sha256(nested_bytes).hexdigest()
+
+        vendor_sha256 = hashlib.sha256(vendor_bytes).hexdigest()
+        payload_sha256 = hashlib.sha256(reviewed_payload_bytes).hexdigest()
+        review_artifact = {
+            "schemaVersion": 2,
+            "patchId": patch_id,
+            "result": "approved",
+            "reviewedVendorHashes": {path: vendor_sha256},
+            "reviewedPayloadLocators": {
+                path: {"kind": "git-blob", "objectId": payload_object_id}
+            },
+            "reviewedPayloadHashes": {path: payload_sha256},
+            "validations": [
+                {
+                    "kind": "test",
+                    "evidence": {
+                        "path": nested_evidence_path,
+                        "sha256": nested_sha256,
+                    },
+                    "result": "pass",
+                }
+            ],
+            "reviewer": "Neutral Reviewer",
+            "reviewedAt": "2024-02-29T12:34:56Z",
+        }
+        review_bytes = (
+            json.dumps(review_artifact, separators=(",", ":"), sort_keys=True) + "\n"
+        ).encode("utf-8")
+        top_evidence_path = "ops/theme-composition/neutral-review.json"
+        top_path = self.root / top_evidence_path
+        top_path.parent.mkdir(parents=True, exist_ok=True)
+        top_path.write_bytes(review_bytes)
+
+        registry = {
+            "version": 2,
+            "patches": [
+                {
+                    "id": patch_id,
+                    "declaredState": "active",
+                    "placement": "overlay-replacement",
+                    "scope": {"stores": [], "allStores": True},
+                    "reason": "Preserve a neutral reviewed local adjustment",
+                    "risk": "low",
+                    "changes": [
+                        {
+                            "path": path,
+                            "oldVendor": {
+                                "locator": {
+                                    "kind": "git-object",
+                                    "revision": revision,
+                                    "treePath": f"src/{path}",
+                                },
+                                "sha256": vendor_sha256,
+                            },
+                            "currentPatched": {
+                                "locator": {
+                                    "kind": "git-blob",
+                                    "objectId": payload_object_id,
+                                },
+                                "sha256": payload_sha256,
+                            },
+                        }
+                    ],
+                    "validationEvidence": [
+                        {
+                            "path": top_evidence_path,
+                            "sha256": hashlib.sha256(review_bytes).hexdigest(),
+                        }
+                    ],
+                    "exitCondition": "Remove after the neutral adjustment is upstream",
+                }
+            ],
+        }
+        (self.root / "overlays" / "patches.json").write_text(
+            json.dumps(registry, separators=(",", ":"), sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        self.environment.update(
+            {
+                "COMPOSER_FAKE_GIT_REVISION": revision,
+                "COMPOSER_FAKE_GIT_VENDOR_BLOB": vendor_blob_id,
+                "COMPOSER_FAKE_GIT_PAYLOAD_BLOB": payload_object_id,
+                "COMPOSER_FAKE_GIT_TREE_PATH": f"src/{path}",
+                "COMPOSER_FAKE_GIT_VENDOR_BYTES_HEX": vendor_bytes.hex(),
+                "COMPOSER_FAKE_GIT_PAYLOAD_BYTES_HEX": reviewed_payload_bytes.hex(),
+            }
+        )
+
+        return SinglePatchFixture(
+            patch_id=patch_id,
+            path=path,
+            revision=revision,
+            vendor_blob_id=vendor_blob_id,
+            payload_object_id=payload_object_id,
+            vendor_bytes=vendor_bytes,
+            reviewed_payload_bytes=reviewed_payload_bytes,
+            current_overlay_bytes=current_overlay_bytes,
+            top_evidence_path=top_evidence_path,
+            nested_evidence_path=nested_evidence_path,
+        )
+
     def expected_git_argv(self) -> list[list[str]]:
         canonical_root = str(self.root)
         canonical_common = str(self.common_dir)
@@ -197,10 +385,18 @@ def _json_lines(path: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
 
-def assert_exact_git_contract(test_case: Any, sandbox: CompositionSandbox) -> None:
+def assert_exact_git_contract(
+    test_case: Any,
+    sandbox: CompositionSandbox,
+    fixture: SinglePatchFixture | None = None,
+) -> None:
     calls = sandbox.git_calls()
-    test_case.assertEqual([call["argv"] for call in calls], sandbox.expected_git_argv())
+    expected = sandbox.expected_git_argv()
+    if fixture is not None:
+        expected.extend(fixture.expected_object_git_argv(sandbox.common_dir))
+    test_case.assertEqual([call["argv"] for call in calls], expected)
     for call in calls:
+        test_case.assertEqual(call["cwd"], str(sandbox.root))
         test_case.assertEqual(call["git_env"], FIXED_GIT_ENVIRONMENT)
 
 
