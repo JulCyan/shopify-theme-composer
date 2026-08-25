@@ -8,7 +8,7 @@ use clap::{
 };
 
 use crate::composition::materialize::{MaterializationError, MaterializationOutcome, materialize};
-use crate::composition::plan::inspect_composition;
+use crate::composition::plan::{CompositionPurpose, inspect_composition_for_purpose};
 use crate::evidence::{pre_report_evidence, to_pretty_json};
 
 #[derive(Parser)]
@@ -25,6 +25,15 @@ enum CompositionCommand {
     Check(CheckArguments),
     /// 构建本地 composition artifact。
     Build(BuildArguments),
+}
+
+impl CompositionCommand {
+    fn purpose(&self) -> CompositionPurpose {
+        match self {
+            Self::Check(_) => CompositionPurpose::Check,
+            Self::Build(_) => CompositionPurpose::Build,
+        }
+    }
 }
 
 #[derive(Args)]
@@ -114,13 +123,19 @@ where
     O: Write,
     E: Write,
 {
+    let purpose = command.purpose();
     match command {
-        CompositionCommand::Check(arguments) => run_check(arguments, stdout, stderr),
-        CompositionCommand::Build(arguments) => run_build(arguments, stdout, stderr),
+        CompositionCommand::Check(arguments) => run_check(arguments, purpose, stdout, stderr),
+        CompositionCommand::Build(arguments) => run_build(arguments, purpose, stdout, stderr),
     }
 }
 
-fn run_check<O, E>(arguments: CheckArguments, stdout: &mut O, stderr: &mut E) -> i32
+fn run_check<O, E>(
+    arguments: CheckArguments,
+    purpose: CompositionPurpose,
+    stdout: &mut O,
+    stderr: &mut E,
+) -> i32
 where
     O: Write,
     E: Write,
@@ -129,7 +144,7 @@ where
         return required_flag(stderr, "--store");
     };
 
-    match inspect_composition(&arguments.root, &store) {
+    match inspect_composition_for_purpose(&arguments.root, &store, purpose) {
         Ok(plan) => {
             let result = if arguments.json {
                 to_pretty_json(plan.evidence())
@@ -204,7 +219,12 @@ fn write_check_summary(
     )
 }
 
-fn run_build<O, E>(arguments: BuildArguments, stdout: &mut O, stderr: &mut E) -> i32
+fn run_build<O, E>(
+    arguments: BuildArguments,
+    purpose: CompositionPurpose,
+    stdout: &mut O,
+    stderr: &mut E,
+) -> i32
 where
     O: Write,
     E: Write,
@@ -215,7 +235,7 @@ where
     let Some(output) = arguments.out.filter(|path| !path.as_os_str().is_empty()) else {
         return required_flag(stderr, "--out");
     };
-    let plan = match inspect_composition(&arguments.root, &store) {
+    let plan = match inspect_composition_for_purpose(&arguments.root, &store, purpose) {
         Ok(plan) => plan,
         Err(error) => {
             let _ = writeln!(stderr, "error: {error}");
@@ -408,6 +428,25 @@ mod tests {
                 .push(format!("{}:flush", self.channel));
             Ok(())
         }
+    }
+
+    #[test]
+    fn check_and_build_commands_map_to_distinct_composition_purposes() {
+        let check = CompositionCommand::Check(CheckArguments {
+            root: PathBuf::from("."),
+            store: Some("alpha-store".to_owned()),
+            json: true,
+        });
+        let build = CompositionCommand::Build(BuildArguments {
+            root: PathBuf::from("."),
+            store: Some("alpha-store".to_owned()),
+            out: Some(PathBuf::from("dist/alpha-store")),
+        });
+
+        assert_eq!(check.purpose(), CompositionPurpose::Check);
+        assert_eq!(check.purpose().as_str(), "check");
+        assert_eq!(build.purpose(), CompositionPurpose::Build);
+        assert_eq!(build.purpose().as_str(), "build");
     }
 
     #[test]

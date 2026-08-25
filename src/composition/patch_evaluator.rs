@@ -623,7 +623,7 @@ const FINDING_RANK: [&str; 19] = [
     "payload_content_drift",
 ];
 
-fn canonicalize_findings(findings: &mut Vec<Finding>) {
+pub(crate) fn canonicalize_findings(findings: &mut Vec<Finding>) {
     findings.sort_by(|left, right| {
         finding_rank(&left.code)
             .cmp(&finding_rank(&right.code))

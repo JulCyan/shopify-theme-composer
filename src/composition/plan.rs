@@ -1,13 +1,23 @@
 //! 不可变 composition plan 与失败顺序。
 
 use super::manifest::{IncludeMode, OverlaySelection, select_overlay};
+use super::patch_evaluator::{
+    FrozenPatchCurrentState, FrozenPathObservation, PatchAssessment, PatchEffectiveState,
+    PatchObjectResolver, canonicalize_findings, evaluate_patch_current_state,
+    resolve_patch_authority,
+};
+use super::patch_registry::{DeclaredState, Patch, Placement};
+use super::review_evidence::freeze_patch_review_evidence;
 use super::tree::{
     ALLOWED_ROOTS, FrozenFile, HASH_ALGORITHM, TreeKind, freeze_tree, is_store_data_path, root_hash,
 };
 use crate::evidence::{
-    CheckEvidence, EvaluationEvidence, Finding, OverlayGovernance, ThemeIdentity,
+    CheckEvidence, EvaluationEvidence, Finding, OverlayGovernance, PatchEvidence, ThemeIdentity,
 };
-use crate::external::git::{GitError, RepositoryIdentity};
+use crate::external::git::{
+    GitError, GitObjectError, GitObjectResolver, RepositoryIdentity, ResolvedPayloadBlob,
+    ResolvedVendorBlob,
+};
 use crate::project::{ProjectStore, resolve_project_store};
 #[cfg(unix)]
 use cap_std::ambient_authority;
@@ -26,6 +36,29 @@ pub enum OwnerLayer {
     Src,
     Overlays,
     Stores,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CompositionPurpose {
+    Check,
+    Build,
+    Dev,
+    Deploy,
+    RawUpgrade,
+    Backfill,
+}
+
+impl CompositionPurpose {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Check => "check",
+            Self::Build => "build",
+            Self::Dev => "dev",
+            Self::Deploy => "deploy",
+            Self::RawUpgrade => "raw-upgrade",
+            Self::Backfill => "backfill",
+        }
+    }
 }
 
 impl OwnerLayer {
@@ -58,6 +91,7 @@ pub struct CompositionPlan {
     store: String,
     repository: RepositoryIdentity,
     evidence: CheckEvidence,
+    expected_evaluation: EvaluationEvidence,
 }
 
 impl CompositionPlan {
@@ -94,6 +128,10 @@ impl CompositionPlan {
 
     pub fn evidence(&self) -> &CheckEvidence {
         &self.evidence
+    }
+
+    pub fn expected_evaluation(&self) -> &EvaluationEvidence {
+        &self.expected_evaluation
     }
 }
 
@@ -146,10 +184,45 @@ impl fmt::Display for PlanError {
 
 impl std::error::Error for PlanError {}
 
-pub fn inspect_composition(root: &Path, store: &str) -> Result<CompositionPlan, PlanError> {
-    inspect_composition_with(root, store, crate::external::git::resolve_repository)
+struct IdentityOnlyPatchResolver;
+
+impl PatchObjectResolver for IdentityOnlyPatchResolver {
+    fn resolve_vendor(
+        &mut self,
+        _change: &super::patch_registry::PatchChange,
+    ) -> Result<ResolvedVendorBlob, GitObjectError> {
+        Err(GitObjectError::Unavailable(GitError::new(
+            "identity-only plan resolver cannot resolve Git objects",
+        )))
+    }
+
+    fn resolve_payload(
+        &mut self,
+        _change: &super::patch_registry::PatchChange,
+    ) -> Result<ResolvedPayloadBlob, GitObjectError> {
+        Err(GitObjectError::Unavailable(GitError::new(
+            "identity-only plan resolver cannot resolve Git objects",
+        )))
+    }
 }
 
+pub fn inspect_composition(root: &Path, store: &str) -> Result<CompositionPlan, PlanError> {
+    inspect_composition_for_purpose(root, store, CompositionPurpose::Check)
+}
+
+pub fn inspect_composition_for_purpose(
+    root: &Path,
+    store: &str,
+    purpose: CompositionPurpose,
+) -> Result<CompositionPlan, PlanError> {
+    inspect_composition_with_patch_resolver(root, store, purpose, |canonical_root| {
+        let resolver = GitObjectResolver::open(canonical_root, Box::new(|| false))?;
+        let identity = resolver.identity().clone();
+        Ok((identity, resolver))
+    })
+}
+
+#[allow(dead_code, reason = "retained identity-only empty-registry test seam")]
 pub(crate) fn inspect_composition_with<F>(
     root: &Path,
     store: &str,
@@ -157,6 +230,26 @@ pub(crate) fn inspect_composition_with<F>(
 ) -> Result<CompositionPlan, PlanError>
 where
     F: FnOnce(&Path) -> Result<RepositoryIdentity, GitError>,
+{
+    inspect_composition_with_patch_resolver(
+        root,
+        store,
+        CompositionPurpose::Check,
+        move |canonical_root| {
+            resolver(canonical_root).map(|identity| (identity, IdentityOnlyPatchResolver))
+        },
+    )
+}
+
+pub(crate) fn inspect_composition_with_patch_resolver<R, F>(
+    root: &Path,
+    store: &str,
+    purpose: CompositionPurpose,
+    resolver: F,
+) -> Result<CompositionPlan, PlanError>
+where
+    R: PatchObjectResolver,
+    F: FnOnce(&Path) -> Result<(RepositoryIdentity, R), GitError>,
 {
     let project = resolve_project_store(root, store)
         .map_err(|error| PlanError::new("store-registry-invalid", error.to_string()))?;
@@ -191,7 +284,7 @@ where
         let category = error.category();
         PlanError::with_evidence(category, error.to_string(), partial(category))
     })?;
-    let repository = resolver(&canonical_root).map_err(|error| {
+    let (repository, mut object_resolver) = resolver(&canonical_root).map_err(|error| {
         PlanError::with_evidence(
             error.category(),
             error.to_string(),
@@ -206,14 +299,23 @@ where
             partial(category),
         ));
     }
-    if !overlay_selection.patch_registry.patches.is_empty() {
-        let category = "patch-registry-entry-not-supported";
-        return Err(PlanError::with_evidence(
-            category,
-            "non-empty version-2 patch registry is not supported",
-            partial(category),
-        ));
-    }
+    let mut patches = overlay_selection.patch_registry.patches.clone();
+    patches.sort_by(|left, right| left.id.cmp(&right.id));
+    let review_evidence =
+        freeze_patch_review_evidence(&canonical_root, &patches).map_err(|error| {
+            let category = "patch-evaluator-unavailable";
+            PlanError::with_evidence(category, error.to_string(), partial(category))
+        })?;
+    let patch_authority = resolve_patch_authority(
+        &overlay_selection,
+        &review_evidence,
+        store,
+        &mut object_resolver,
+    )
+    .map_err(|error| {
+        let category = error.category();
+        PlanError::with_evidence(category, error.to_string(), partial(category))
+    })?;
 
     let source = freeze_tree(&source_root, TreeKind::Source)
         .map_err(|error| post_git_tree_error(error.category(), error.to_string(), &partial))?;
@@ -233,19 +335,41 @@ where
             error.with_fallback_evidence(|| partial(&category))
         },
     )?;
-    let source_paths = source
-        .files
+    let source_files = frozen_file_map(&source.files);
+    let overlay_files = frozen_file_map(&overlay.files);
+    let current = FrozenPatchCurrentState {
+        source: frozen_observations(&source.files),
+        overlay: frozen_observations(&overlay.files),
+        store: frozen_observations(&store_tree.files),
+    };
+    let patch_evaluation = evaluate_patch_current_state(&patch_authority, &current);
+    validate_patch_evaluation_consistency(
+        &patches,
+        &patch_evaluation.rows,
+        &patch_evaluation.payload_snapshots,
+        &source_files,
+        &overlay_files,
+    )
+    .map_err(|context| {
+        let category = "frozen-input-inconsistent";
+        PlanError::with_evidence(category, context, partial(category))
+    })?;
+
+    findings.extend(
+        patch_evaluation
+            .rows
+            .iter()
+            .flat_map(|row| row.findings.iter().cloned()),
+    );
+    let source_paths = source_files.keys().cloned().collect::<BTreeSet<_>>();
+    let registered_overlay_paths = patches
         .iter()
-        .map(|file| file.path.clone())
+        .filter(|patch| patch.placement == Placement::OverlayReplacement)
+        .flat_map(|patch| patch.changes.iter().map(|change| change.path.clone()))
         .collect::<BTreeSet<_>>();
-    let overlay_files = overlay
-        .files
-        .iter()
-        .map(|file| (file.path.as_str(), file))
-        .collect::<BTreeMap<_, _>>();
 
     for path in &overlay_selection.inventory {
-        if source_paths.contains(path) {
+        if !registered_overlay_paths.contains(path) && source_paths.contains(path) {
             findings.push(finding(
                 "unregistered_overlay_replacement",
                 path,
@@ -254,7 +378,10 @@ where
         }
     }
     for path in &overlay_selection.selected {
-        let Some(file) = overlay_files.get(path.as_str()) else {
+        if registered_overlay_paths.contains(path) {
+            continue;
+        }
+        let Some(file) = overlay_files.get(path) else {
             findings.push(finding(
                 "managed_additive_missing",
                 path,
@@ -273,6 +400,15 @@ where
             ));
         }
     }
+    for file in &patch_evaluation.payload_snapshots {
+        if file.path.ends_with(".json") && serde_json::from_slice::<Value>(&file.bytes).is_err() {
+            findings.push(finding(
+                "overlay_json_invalid",
+                &file.path,
+                "registered overlay payload is not strict JSON",
+            ));
+        }
+    }
     for file in &store_tree.files {
         if !is_store_data_path(&file.path) {
             findings.push(finding(
@@ -288,10 +424,18 @@ where
             ));
         }
     }
-    sort_deduplicate_findings(&mut findings);
+    canonicalize_findings(&mut findings);
 
-    let evaluation = evaluation(&overlay_selection, store, &theme_identity, findings.clone());
-    if !findings.is_empty() {
+    let inspection_evaluation = evaluation(
+        &overlay_selection,
+        store,
+        purpose,
+        &theme_identity,
+        &patch_evaluation.rows,
+        findings.clone(),
+    );
+    let blocked = no_intent_blocked(&patch_evaluation.rows, &findings);
+    if blocked {
         let evidence = common_evidence(
             &project,
             &source_root,
@@ -302,7 +446,7 @@ where
                 schema_version: 1,
                 status: "blocked".to_owned(),
                 materialization_allowed: false,
-                evaluation: Some(evaluation),
+                evaluation: Some(inspection_evaluation),
                 error_code: Some("overlay-governance-blocked".to_owned()),
             },
         );
@@ -327,21 +471,64 @@ where
         );
     }
     for path in &overlay_selection.selected {
-        if source_paths.contains(path) {
+        if registered_overlay_paths.contains(path) || source_paths.contains(path) {
             continue;
         }
-        if let Some(file) = overlay_files.get(path.as_str()) {
+        if let Some(file) = overlay_files.get(path) {
             let writable = path.ends_with(".json");
             insert_owned_file(
                 &mut artifact,
                 &mut owners,
-                (*file).clone(),
+                file.clone(),
                 OwnerLayer::Overlays,
                 "overlays",
                 writable,
                 (!writable).then_some("non_json_runtime_sync_unsupported"),
             );
         }
+    }
+    let payload_snapshots = patch_evaluation
+        .payload_snapshots
+        .iter()
+        .map(|file| (file.path.clone(), file.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let patch_by_id = patches
+        .iter()
+        .map(|patch| (patch.id.as_str(), patch))
+        .collect::<BTreeMap<_, _>>();
+    let mut materialized_patch_ids = BTreeSet::new();
+    for row in &patch_evaluation.rows {
+        if !eligible_registered_patch(row) {
+            continue;
+        }
+        let patch = patch_by_id.get(row.patch_id.as_str()).ok_or_else(|| {
+            let category = "frozen-input-inconsistent";
+            PlanError::with_evidence(
+                category,
+                format!("missing registered patch {}", row.patch_id),
+                partial(category),
+            )
+        })?;
+        for change in &patch.changes {
+            let file = payload_snapshots.get(&change.path).ok_or_else(|| {
+                let category = "frozen-input-inconsistent";
+                PlanError::with_evidence(
+                    category,
+                    format!("missing frozen payload snapshot for {}", change.path),
+                    partial(category),
+                )
+            })?;
+            insert_owned_file(
+                &mut artifact,
+                &mut owners,
+                file.clone(),
+                OwnerLayer::Overlays,
+                "overlays",
+                false,
+                Some("registered_overlay_requires_review"),
+            );
+        }
+        materialized_patch_ids.insert(row.patch_id.clone());
     }
     for file in store_tree.files {
         insert_owned_file(
@@ -359,6 +546,12 @@ where
         let category = error.category();
         PlanError::with_evidence(category, error.to_string(), partial(category))
     })?;
+    let mut expected_evaluation = inspection_evaluation.clone();
+    expected_evaluation.deliverable = true;
+    expected_evaluation.materialized_root_sha256 = Some(root_sha256.clone());
+    for patch in &mut expected_evaluation.patches {
+        patch.materialized = materialized_patch_ids.contains(&patch.patch_id);
+    }
     let evidence = common_evidence(
         &project,
         &source_root,
@@ -369,7 +562,7 @@ where
             schema_version: 1,
             status: "ready".to_owned(),
             materialization_allowed: true,
-            evaluation: Some(evaluation),
+            evaluation: Some(inspection_evaluation),
             error_code: None,
         },
     );
@@ -381,7 +574,25 @@ where
         store: store.to_owned(),
         repository,
         evidence,
+        expected_evaluation,
     })
+}
+
+fn no_intent_blocked(rows: &[PatchAssessment], findings: &[Finding]) -> bool {
+    rows.iter().any(|row| {
+        row.effective_state == Some(PatchEffectiveState::Invalid)
+            || (row.declared_state == DeclaredState::Active
+                && row.applicable
+                && row.effective_state == Some(PatchEffectiveState::ReviewRequired))
+    }) || findings.iter().any(|finding| finding.severity == "error")
+}
+
+fn eligible_registered_patch(row: &PatchAssessment) -> bool {
+    row.declared_state == DeclaredState::Active
+        && row.placement == Placement::OverlayReplacement
+        && row.applicable
+        && row.selected
+        && row.effective_state == Some(PatchEffectiveState::Ready)
 }
 
 impl PlanError {
@@ -989,6 +1200,135 @@ fn validate_frozen_store_json(
     Ok(())
 }
 
+fn frozen_file_map(files: &[FrozenFile]) -> BTreeMap<String, FrozenFile> {
+    files
+        .iter()
+        .map(|file| (file.path.clone(), file.clone()))
+        .collect()
+}
+
+fn frozen_observations(files: &[FrozenFile]) -> BTreeMap<String, FrozenPathObservation> {
+    files
+        .iter()
+        .map(|file| (file.path.clone(), FrozenPathObservation::Safe(file.clone())))
+        .collect()
+}
+
+fn validate_patch_evaluation_consistency(
+    patches: &[Patch],
+    rows: &[PatchAssessment],
+    snapshots: &[FrozenFile],
+    source: &BTreeMap<String, FrozenFile>,
+    overlay: &BTreeMap<String, FrozenFile>,
+) -> Result<(), String> {
+    if rows.len() != patches.len() {
+        return Err("patch assessment count differs from frozen registry".to_owned());
+    }
+    let row_by_id = rows
+        .iter()
+        .map(|row| (row.patch_id.as_str(), row))
+        .collect::<BTreeMap<_, _>>();
+    if row_by_id.len() != rows.len() {
+        return Err("patch assessment ids are not unique".to_owned());
+    }
+    let snapshot_by_path = snapshots
+        .iter()
+        .map(|file| (file.path.as_str(), file))
+        .collect::<BTreeMap<_, _>>();
+    if snapshot_by_path.len() != snapshots.len() {
+        return Err("frozen payload snapshot paths are not unique".to_owned());
+    }
+    let mut expected_snapshot_paths = BTreeSet::new();
+
+    for patch in patches {
+        let row = row_by_id
+            .get(patch.id.as_str())
+            .ok_or_else(|| format!("missing assessment for patch {}", patch.id))?;
+        if row.declared_state != patch.declared_state || row.placement != patch.placement {
+            return Err(format!(
+                "assessment declaration differs for patch {}",
+                patch.id
+            ));
+        }
+        let reviewed_vendor = patch
+            .changes
+            .iter()
+            .map(|change| (change.path.clone(), change.old_vendor.sha256.clone()))
+            .collect::<BTreeMap<_, _>>();
+        let reviewed_payload = patch
+            .changes
+            .iter()
+            .map(|change| (change.path.clone(), change.current_patched.sha256.clone()))
+            .collect::<BTreeMap<_, _>>();
+        if row.reviewed_vendor_hashes != reviewed_vendor
+            || row.reviewed_payload_hashes != reviewed_payload
+        {
+            return Err(format!(
+                "assessment reviewed hashes differ for patch {}",
+                patch.id
+            ));
+        }
+
+        let mut current_vendor = BTreeMap::new();
+        let mut current_payload = BTreeMap::new();
+        for change in &patch.changes {
+            match (patch.declared_state, patch.placement) {
+                (DeclaredState::Active, Placement::OverlayReplacement) => {
+                    if let Some(file) = source.get(&change.path) {
+                        current_vendor.insert(change.path.clone(), file.sha256());
+                    }
+                    if let Some(file) = overlay.get(&change.path) {
+                        current_payload.insert(change.path.clone(), file.sha256());
+                        expected_snapshot_paths.insert(change.path.clone());
+                        if snapshot_by_path.get(change.path.as_str()).copied() != Some(file) {
+                            return Err(format!(
+                                "frozen payload snapshot differs from overlay for {}",
+                                change.path
+                            ));
+                        }
+                    }
+                }
+                (DeclaredState::Retired, Placement::OverlayReplacement) => {
+                    if let Some(file) = overlay.get(&change.path) {
+                        current_payload.insert(change.path.clone(), file.sha256());
+                        expected_snapshot_paths.insert(change.path.clone());
+                        if snapshot_by_path.get(change.path.as_str()).copied() != Some(file) {
+                            return Err(format!(
+                                "retired payload snapshot differs from overlay for {}",
+                                change.path
+                            ));
+                        }
+                    }
+                }
+                (DeclaredState::Active, Placement::DirectSrc) => {
+                    if let Some(file) = source.get(&change.path) {
+                        current_payload.insert(change.path.clone(), file.sha256());
+                    }
+                }
+                (DeclaredState::Retired, Placement::DirectSrc) => {}
+            }
+        }
+        if row.current_vendor_hashes != current_vendor
+            || row.current_payload_hashes != current_payload
+        {
+            return Err(format!(
+                "assessment current hashes differ for patch {}",
+                patch.id
+            ));
+        }
+    }
+
+    if snapshot_by_path.keys().copied().collect::<BTreeSet<_>>()
+        != expected_snapshot_paths
+            .iter()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>()
+    {
+        return Err("frozen payload snapshot inventory differs from assessments".to_owned());
+    }
+    Ok(())
+}
+
 fn insert_owned_file(
     artifact: &mut BTreeMap<String, FrozenFile>,
     owners: &mut BTreeMap<String, MaterializedOwner>,
@@ -1021,28 +1361,18 @@ fn finding(code: &str, path: &str, message: &str) -> Finding {
     }
 }
 
-fn sort_deduplicate_findings(findings: &mut Vec<Finding>) {
-    findings.sort_by(|left, right| {
-        (&left.path, &left.code, &left.severity, &left.message).cmp(&(
-            &right.path,
-            &right.code,
-            &right.severity,
-            &right.message,
-        ))
-    });
-    findings.dedup();
-}
-
 fn evaluation(
     selection: &OverlaySelection,
     store: &str,
+    purpose: CompositionPurpose,
     identity: &ThemeIdentity,
+    rows: &[PatchAssessment],
     findings: Vec<Finding>,
 ) -> EvaluationEvidence {
     EvaluationEvidence {
-        schema_version: 2,
+        schema_version: 1,
         store: store.to_owned(),
-        purpose: "check".to_owned(),
+        purpose: purpose.as_str().to_owned(),
         manifest_schema_version: selection.manifest.version,
         manifest_id: selection.manifest.id.clone(),
         include_mode: match selection.manifest.include_mode {
@@ -1050,17 +1380,51 @@ fn evaluation(
             IncludeMode::Selected => "selected",
         }
         .to_owned(),
-        registry_schema_version: 2,
+        registry_schema_version: selection.patch_registry.version,
         theme_identity: identity.clone(),
         review_intent: None,
         selected_files: selection.selected.clone(),
         excluded_files: selection.excluded.clone(),
         scope_excluded_files: selection.scope_excluded.clone(),
-        patches: Vec::new(),
+        patches: rows.iter().map(patch_evidence).collect(),
         findings,
         deliverable: false,
         materialized_root_hash_algorithm: HASH_ALGORITHM.to_owned(),
         materialized_root_sha256: None,
+    }
+}
+
+fn patch_evidence(row: &PatchAssessment) -> PatchEvidence {
+    PatchEvidence {
+        patch_id: row.patch_id.clone(),
+        declared_state: match row.declared_state {
+            DeclaredState::Active => "active",
+            DeclaredState::Retired => "retired",
+        }
+        .to_owned(),
+        placement: Some(
+            match row.placement {
+                Placement::OverlayReplacement => "overlay-replacement",
+                Placement::DirectSrc => "direct-src",
+            }
+            .to_owned(),
+        ),
+        effective_state: row.effective_state.map(|state| {
+            match state {
+                PatchEffectiveState::Invalid => "invalid",
+                PatchEffectiveState::ReviewRequired => "review-required",
+                PatchEffectiveState::Ready => "ready",
+            }
+            .to_owned()
+        }),
+        applicable: row.applicable,
+        selected: row.selected,
+        materialized: false,
+        reviewed_vendor_hashes: row.reviewed_vendor_hashes.clone(),
+        current_vendor_hashes: row.current_vendor_hashes.clone(),
+        reviewed_payload_hashes: row.reviewed_payload_hashes.clone(),
+        current_payload_hashes: row.current_payload_hashes.clone(),
+        findings: row.findings.clone(),
     }
 }
 
@@ -1097,7 +1461,7 @@ fn hex_digest(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use crate::external::git::GitError;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::ffi::OsString;
     use std::fs;
     #[cfg(unix)]
@@ -1186,6 +1550,252 @@ mod tests {
         }"#
     }
 
+    #[derive(Clone)]
+    struct ReplacementSpec {
+        id: String,
+        path: String,
+        declared_state: &'static str,
+        placement: &'static str,
+        stores: Vec<String>,
+        all_stores: bool,
+        vendor_bytes: Vec<u8>,
+        reviewed_payload_bytes: Vec<u8>,
+        source_bytes: Option<Vec<u8>>,
+        overlay_bytes: Option<Vec<u8>>,
+        overlay_mode: u32,
+        evidence_present: bool,
+    }
+
+    impl ReplacementSpec {
+        fn ready(path: &str) -> Self {
+            let vendor_bytes = br#"{"layer":"vendor"}"#.to_vec();
+            let reviewed_payload_bytes = br#"{"layer":"patch"}"#.to_vec();
+            Self {
+                id: "foundation-review".to_owned(),
+                path: path.to_owned(),
+                declared_state: "active",
+                placement: "overlay-replacement",
+                stores: Vec::new(),
+                all_stores: true,
+                source_bytes: Some(vendor_bytes.clone()),
+                overlay_bytes: Some(reviewed_payload_bytes.clone()),
+                vendor_bytes,
+                reviewed_payload_bytes,
+                overlay_mode: 0o644,
+                evidence_present: true,
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum ObjectFailure {
+        Locator,
+        Unavailable,
+    }
+
+    struct RecordingObjectResolver {
+        calls: Rc<RefCell<Vec<String>>>,
+        vendor_bytes: BTreeMap<String, Vec<u8>>,
+        payload_bytes: BTreeMap<String, Vec<u8>>,
+        failures: BTreeMap<String, ObjectFailure>,
+    }
+
+    impl RecordingObjectResolver {
+        fn from_spec(spec: &ReplacementSpec) -> (Self, Rc<RefCell<Vec<String>>>) {
+            let calls = Rc::new(RefCell::new(Vec::new()));
+            (
+                Self {
+                    calls: Rc::clone(&calls),
+                    vendor_bytes: BTreeMap::from([(spec.path.clone(), spec.vendor_bytes.clone())]),
+                    payload_bytes: BTreeMap::from([(
+                        spec.path.clone(),
+                        spec.reviewed_payload_bytes.clone(),
+                    )]),
+                    failures: BTreeMap::new(),
+                },
+                calls,
+            )
+        }
+
+        fn fail(mut self, call: &str, failure: ObjectFailure) -> Self {
+            self.failures.insert(call.to_owned(), failure);
+            self
+        }
+
+        fn failure(&self, call: &str) -> Option<GitObjectError> {
+            match self.failures.get(call) {
+                Some(ObjectFailure::Locator) => Some(GitObjectError::LocatorInvalid {
+                    context: "synthetic locator failure".to_owned(),
+                }),
+                Some(ObjectFailure::Unavailable) => Some(GitObjectError::Unavailable(
+                    GitError::new("synthetic object resolver unavailable"),
+                )),
+                None => None,
+            }
+        }
+    }
+
+    impl PatchObjectResolver for RecordingObjectResolver {
+        fn resolve_vendor(
+            &mut self,
+            change: &super::super::patch_registry::PatchChange,
+        ) -> Result<ResolvedVendorBlob, GitObjectError> {
+            let call = format!("vendor:{}", change.path);
+            self.calls.borrow_mut().push(call.clone());
+            if let Some(error) = self.failure(&call) {
+                return Err(error);
+            }
+            let bytes = self
+                .vendor_bytes
+                .get(&change.path)
+                .cloned()
+                .expect("synthetic vendor bytes");
+            Ok(ResolvedVendorBlob {
+                object_id: "3333333333333333333333333333333333333333".to_owned(),
+                mode: "100644".to_owned(),
+                sha256: hex_digest(&bytes),
+                bytes,
+            })
+        }
+
+        fn resolve_payload(
+            &mut self,
+            change: &super::super::patch_registry::PatchChange,
+        ) -> Result<ResolvedPayloadBlob, GitObjectError> {
+            let call = format!("payload:{}", change.path);
+            self.calls.borrow_mut().push(call.clone());
+            if let Some(error) = self.failure(&call) {
+                return Err(error);
+            }
+            let bytes = self
+                .payload_bytes
+                .get(&change.path)
+                .cloned()
+                .expect("synthetic payload bytes");
+            Ok(ResolvedPayloadBlob {
+                object_id: change.current_patched.locator.object_id.clone(),
+                sha256: hex_digest(&bytes),
+                bytes,
+            })
+        }
+    }
+
+    fn install_replacement(root: &Path, spec: &ReplacementSpec) {
+        if let Some(bytes) = &spec.source_bytes {
+            write(root, &format!("src/{}", spec.path), bytes);
+        }
+        if let Some(bytes) = &spec.overlay_bytes {
+            let relative = format!("overlays/{}", spec.path);
+            write(root, &relative, bytes);
+            #[cfg(unix)]
+            fs::set_permissions(
+                root.join(relative),
+                fs::Permissions::from_mode(spec.overlay_mode),
+            )
+            .expect("set overlay fixture mode");
+        }
+
+        let nested_path = format!("specs/reviews/{}-validation.txt", spec.id);
+        let nested_bytes = b"neutral validation\n";
+        write(root, &nested_path, nested_bytes);
+        let vendor_hashes = BTreeMap::from([(spec.path.clone(), hex_digest(&spec.vendor_bytes))]);
+        let payload_hashes =
+            BTreeMap::from([(spec.path.clone(), hex_digest(&spec.reviewed_payload_bytes))]);
+        let payload_locators = BTreeMap::from([(
+            spec.path.clone(),
+            serde_json::json!({
+                "kind": "git-blob",
+                "objectId": "2222222222222222222222222222222222222222"
+            }),
+        )]);
+        let artifact = serde_json::json!({
+            "schemaVersion": 2,
+            "patchId": spec.id,
+            "result": "approved",
+            "reviewedVendorHashes": vendor_hashes,
+            "reviewedPayloadLocators": payload_locators,
+            "reviewedPayloadHashes": payload_hashes,
+            "validations": [{
+                "kind": "test",
+                "evidence": {
+                    "path": nested_path,
+                    "sha256": hex_digest(nested_bytes)
+                },
+                "result": "pass"
+            }],
+            "reviewer": "neutral-reviewer",
+            "reviewedAt": "2026-01-02T03:04:05Z"
+        });
+        let mut artifact_bytes = serde_json::to_vec(&artifact).expect("serialize review fixture");
+        artifact_bytes.push(b'\n');
+        let artifact_path = format!("ops/reviews/{}.json", spec.id);
+        if spec.evidence_present {
+            write(root, &artifact_path, &artifact_bytes);
+        }
+
+        let registry = serde_json::json!({
+            "version": 2,
+            "patches": [{
+                "id": spec.id,
+                "declaredState": spec.declared_state,
+                "placement": spec.placement,
+                "scope": {
+                    "stores": spec.stores,
+                    "allStores": spec.all_stores
+                },
+                "reason": "preserve neutral reviewed behavior",
+                "risk": "low",
+                "changes": [{
+                    "path": spec.path,
+                    "oldVendor": {
+                        "locator": {
+                            "kind": "git-object",
+                            "revision": "1111111111111111111111111111111111111111",
+                            "treePath": format!("src/{}", spec.path)
+                        },
+                        "sha256": hex_digest(&spec.vendor_bytes)
+                    },
+                    "currentPatched": {
+                        "locator": {
+                            "kind": "git-blob",
+                            "objectId": "2222222222222222222222222222222222222222"
+                        },
+                        "sha256": hex_digest(&spec.reviewed_payload_bytes)
+                    }
+                }],
+                "validationEvidence": [{
+                    "path": artifact_path,
+                    "sha256": hex_digest(&artifact_bytes)
+                }],
+                "exitCondition": "remove after neutral parity"
+            }]
+        });
+        write(
+            root,
+            "overlays/patches.json",
+            &serde_json::to_vec(&registry).expect("serialize registry fixture"),
+        );
+    }
+
+    fn inspect_with_object_resolver(
+        root: &Path,
+        store: &str,
+        purpose: CompositionPurpose,
+        resolver: RecordingObjectResolver,
+    ) -> Result<CompositionPlan, PlanError> {
+        inspect_composition_with_patch_resolver(root, store, purpose, move |canonical_root| {
+            Ok((identity(canonical_root), resolver))
+        })
+    }
+
+    fn inspection_evaluation(plan: &CompositionPlan) -> &EvaluationEvidence {
+        plan.evidence()
+            .overlay_governance
+            .evaluation
+            .as_ref()
+            .expect("plan inspection evaluation")
+    }
+
     fn identity(root: &Path) -> RepositoryIdentity {
         RepositoryIdentity {
             project_root: root.to_path_buf(),
@@ -1243,6 +1853,73 @@ esac
                     .expect("canonical plan fake common dir")
                     .into_os_string(),
             ),
+        ];
+        (fixture, environment, record)
+    }
+
+    #[cfg(unix)]
+    fn fake_object_git(
+        project_root: &Path,
+        spec: &ReplacementSpec,
+    ) -> (tempfile::TempDir, Vec<(OsString, OsString)>, PathBuf) {
+        let fixture = tempfile::tempdir().expect("create object-capable fake Git");
+        let bin = fixture.path().join("bin");
+        let git_dir = fixture.path().join("git-dir");
+        let common_dir = fixture.path().join("common-dir");
+        fs::create_dir(&bin).expect("create object fake bin");
+        fs::create_dir(&git_dir).expect("create object fake git dir");
+        fs::create_dir(&common_dir).expect("create object fake common dir");
+        let vendor = fixture.path().join("vendor-bytes");
+        let payload = fixture.path().join("payload-bytes");
+        fs::write(&vendor, &spec.vendor_bytes).expect("write fake vendor bytes");
+        fs::write(&payload, &spec.reviewed_payload_bytes).expect("write fake payload bytes");
+        let executable = bin.join("git");
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_GIT_RECORD"
+case "$*" in
+  *--show-toplevel) printf '%s\n' "$FAKE_PROJECT_ROOT" ;;
+  *--absolute-git-dir) printf '%s\n' "$FAKE_GIT_DIR" ;;
+  *--git-common-dir) printf '%s\n' "$FAKE_COMMON_DIR" ;;
+  *--show-object-format=storage) printf 'sha1\n' ;;
+  *"cat-file -t 1111111111111111111111111111111111111111") printf 'commit\n' ;;
+  *"ls-tree -z --full-tree 1111111111111111111111111111111111111111 -- "*) printf '100644 blob 3333333333333333333333333333333333333333\t%s\000' "$FAKE_TREE_PATH" ;;
+  *"cat-file blob 3333333333333333333333333333333333333333") /bin/cat "$FAKE_VENDOR_FILE" ;;
+  *"cat-file -t 2222222222222222222222222222222222222222") printf 'blob\n' ;;
+  *"cat-file blob 2222222222222222222222222222222222222222") /bin/cat "$FAKE_PAYLOAD_FILE" ;;
+  *) exit 91 ;;
+esac
+"#,
+        )
+        .expect("write object-capable fake Git");
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
+            .expect("make object fake Git executable");
+        let record = fixture.path().join("calls");
+        let environment = vec![
+            ("PATH".into(), bin.into_os_string()),
+            ("FAKE_GIT_RECORD".into(), record.clone().into_os_string()),
+            (
+                "FAKE_PROJECT_ROOT".into(),
+                project_root.as_os_str().to_owned(),
+            ),
+            (
+                "FAKE_GIT_DIR".into(),
+                git_dir
+                    .canonicalize()
+                    .expect("canonical object fake git dir")
+                    .into_os_string(),
+            ),
+            (
+                "FAKE_COMMON_DIR".into(),
+                common_dir
+                    .canonicalize()
+                    .expect("canonical object fake common dir")
+                    .into_os_string(),
+            ),
+            ("FAKE_TREE_PATH".into(), format!("src/{}", spec.path).into()),
+            ("FAKE_VENDOR_FILE".into(), vendor.into_os_string()),
+            ("FAKE_PAYLOAD_FILE".into(), payload.into_os_string()),
         ];
         (fixture, environment, record)
     }
@@ -1974,7 +2651,7 @@ esac
 
     #[cfg(unix)]
     #[test]
-    fn nonempty_patch_registry_is_rejected_only_after_git_startup() {
+    fn nonempty_patch_registry_reaches_object_resolution_instead_of_temporary_rejection() {
         let fixture = fixture();
         let canonical = fixture.path().canonicalize().expect("canonical fixture");
         write(
@@ -1987,7 +2664,7 @@ esac
         let error = inspect_with(fixture.path(), "alpha-store", move |root| {
             crate::external::git::resolve_repository_with_environment(root, environment)
         })
-        .expect_err("unsupported registry blocks");
+        .expect_err("identity-only seam must fail closed for object resolution");
 
         assert_eq!(
             fs::read_to_string(record)
@@ -1996,8 +2673,31 @@ esac
                 .count(),
             4
         );
-        assert_eq!(error.category(), "patch-registry-entry-not-supported");
+        assert_eq!(error.category(), "patch-evaluator-unavailable");
         assert!(error.evidence().is_some());
+    }
+
+    #[test]
+    fn ready_plan_keeps_distinct_inspection_and_expected_evaluation_views() {
+        let fixture = fixture();
+        let plan = inspect_with(fixture.path(), "alpha-store", |root| Ok(identity(root)))
+            .expect("construct ready plan");
+        let inspection = plan
+            .evidence()
+            .overlay_governance
+            .evaluation
+            .as_ref()
+            .expect("inspection evaluation");
+        let expected = plan.expected_evaluation();
+
+        assert!(!inspection.deliverable);
+        assert_eq!(inspection.materialized_root_sha256, None);
+        assert!(expected.deliverable);
+        assert_eq!(
+            expected.materialized_root_sha256.as_deref(),
+            Some(plan.root_sha256())
+        );
+        assert_ne!(inspection, expected);
     }
 
     #[cfg(unix)]
@@ -2019,6 +2719,45 @@ esac
                 .count(),
             4
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_plan_git_adapter_keeps_four_startup_three_vendor_two_payload_order() {
+        let fixture = fixture();
+        let spec = ReplacementSpec::ready("templates/adapter.json");
+        install_replacement(fixture.path(), &spec);
+        let canonical = fixture.path().canonicalize().expect("canonical fixture");
+        let (_fake, environment, record) = fake_object_git(&canonical, &spec);
+
+        let plan = inspect_composition_with_patch_resolver(
+            fixture.path(),
+            "alpha-store",
+            CompositionPurpose::Check,
+            move |root| {
+                let resolver =
+                    GitObjectResolver::with_environment(root, environment, Box::new(|| false))?;
+                Ok((resolver.identity().clone(), resolver))
+            },
+        )
+        .expect("real Git adapter replacement plan");
+
+        assert!(plan.expected_evaluation().patches[0].materialized);
+        let calls = fs::read_to_string(record).expect("read object adapter calls");
+        let calls = calls.lines().collect::<Vec<_>>();
+        assert_eq!(calls.len(), 9);
+        assert!(calls[0].ends_with("rev-parse --show-toplevel"));
+        assert!(calls[1].ends_with("rev-parse --absolute-git-dir"));
+        assert!(calls[2].ends_with("rev-parse --path-format=absolute --git-common-dir"));
+        assert!(calls[3].ends_with("rev-parse --show-object-format=storage"));
+        assert!(calls[4].ends_with("cat-file -t 1111111111111111111111111111111111111111"));
+        assert!(calls[5].ends_with(&format!(
+            "ls-tree -z --full-tree 1111111111111111111111111111111111111111 -- src/{}",
+            spec.path
+        )));
+        assert!(calls[6].ends_with("cat-file blob 3333333333333333333333333333333333333333"));
+        assert!(calls[7].ends_with("cat-file -t 2222222222222222222222222222222222222222"));
+        assert!(calls[8].ends_with("cat-file blob 2222222222222222222222222222222222222222"));
     }
 
     #[test]
@@ -2103,6 +2842,690 @@ esac
             .expect("inspect plan");
         assert!(!fixture.path().join(".runtime").exists());
         assert!(!fixture.path().join("dist").exists());
+    }
+
+    #[test]
+    fn selected_ready_replacement_uses_current_snapshot_mode_owner_and_two_views() {
+        let fixture = fixture();
+        let mut spec = ReplacementSpec::ready("templates/replacement.json");
+        spec.overlay_mode = 0o755;
+        install_replacement(fixture.path(), &spec);
+        let (resolver, calls) = RecordingObjectResolver::from_spec(&spec);
+
+        let plan = inspect_with_object_resolver(
+            fixture.path(),
+            "alpha-store",
+            CompositionPurpose::Check,
+            resolver,
+        )
+        .expect("ready registered replacement plan");
+
+        assert_eq!(
+            calls.borrow().as_slice(),
+            [
+                "vendor:templates/replacement.json",
+                "payload:templates/replacement.json"
+            ]
+        );
+        let file = plan
+            .files()
+            .iter()
+            .find(|file| file.path == spec.path)
+            .expect("registered payload in artifact");
+        assert_eq!(file.bytes, spec.overlay_bytes.clone().unwrap());
+        assert_eq!(file.mode, 0o100755);
+        let owner = plan
+            .owners()
+            .iter()
+            .find(|owner| owner.runtime_path == spec.path)
+            .expect("registered overlay owner");
+        assert_eq!(owner.layer, OwnerLayer::Overlays);
+        assert_eq!(owner.source_path, "overlays/templates/replacement.json");
+        assert_eq!(owner.source_sha256, hex_digest(&file.bytes));
+        assert_eq!(owner.source_mode, 0o100755);
+        assert!(!owner.runtime_sync_writable);
+        assert_eq!(
+            owner.blocked_reason.as_deref(),
+            Some("registered_overlay_requires_review")
+        );
+
+        let inspection = inspection_evaluation(&plan);
+        assert_eq!(inspection.schema_version, 1);
+        assert_eq!(inspection.purpose, "check");
+        assert!(!inspection.deliverable);
+        assert_eq!(inspection.materialized_root_sha256, None);
+        assert_eq!(inspection.patches.len(), 1);
+        assert_eq!(inspection.patches[0].patch_id, spec.id);
+        assert_eq!(inspection.patches[0].declared_state, "active");
+        assert_eq!(
+            inspection.patches[0].placement.as_deref(),
+            Some("overlay-replacement")
+        );
+        assert_eq!(
+            inspection.patches[0].effective_state.as_deref(),
+            Some("ready")
+        );
+        assert!(inspection.patches[0].applicable);
+        assert!(inspection.patches[0].selected);
+        assert!(!inspection.patches[0].materialized);
+        assert!(inspection.patches[0].findings.is_empty());
+        assert!(inspection.findings.is_empty());
+
+        let pretty = crate::evidence::to_pretty_json(plan.evidence())
+            .expect("serialize actual plan inspection");
+        assert!(pretty.ends_with("}\n"));
+        assert!(!pretty.ends_with("\n\n"));
+        assert!(!pretty.contains("owners"));
+        assert!(!pretty.contains("repository_hygiene"));
+        let pretty_value: Value =
+            serde_json::from_str(&pretty).expect("parse actual plan evidence");
+        assert_eq!(
+            pretty_value["overlay_governance"]["evaluation"]["schemaVersion"],
+            1
+        );
+
+        let expected = plan.expected_evaluation();
+        assert!(expected.deliverable);
+        assert_eq!(
+            expected.materialized_root_sha256.as_deref(),
+            Some(plan.root_sha256())
+        );
+        assert!(expected.patches[0].materialized);
+        assert_eq!(root_hash(plan.files()).unwrap(), plan.root_sha256());
+        assert!(
+            plan.owners()
+                .windows(2)
+                .all(|pair| pair[0].runtime_path < pair[1].runtime_path)
+        );
+        assert_eq!(
+            expected.patches[0]
+                .current_payload_hashes
+                .get(&spec.path)
+                .map(String::as_str),
+            Some(hex_digest(&file.bytes).as_str())
+        );
+
+        let files = plan.files().to_vec();
+        let owners = plan.owners().to_vec();
+        let inspection = inspection.clone();
+        let expected = expected.clone();
+        write(
+            fixture.path(),
+            "src/templates/replacement.json",
+            b"mutated source",
+        );
+        write(
+            fixture.path(),
+            "overlays/templates/replacement.json",
+            b"mutated overlay",
+        );
+        write(
+            fixture.path(),
+            "overlays/patches.json",
+            br#"{"version":2,"patches":[]}"#,
+        );
+        assert_eq!(plan.files(), files);
+        assert_eq!(plan.owners(), owners);
+        assert_eq!(inspection_evaluation(&plan), &inspection);
+        assert_eq!(plan.expected_evaluation(), &expected);
+    }
+
+    #[test]
+    fn frozen_input_consistency_rejects_snapshot_mode_or_hash_map_disagreement() {
+        let registry = super::super::patch_registry::parse(valid_patch_registry())
+            .expect("parse synthetic patch registry");
+        let patch = registry.patches.into_iter().next().expect("one patch");
+        let path = patch.changes[0].path.clone();
+        let source_file = FrozenFile {
+            path: path.clone(),
+            bytes: b"current source".to_vec(),
+            mode: 0o100644,
+        };
+        let overlay_file = FrozenFile {
+            path: path.clone(),
+            bytes: b"current overlay".to_vec(),
+            mode: 0o100755,
+        };
+        let row = PatchAssessment {
+            patch_id: patch.id.clone(),
+            declared_state: patch.declared_state,
+            placement: patch.placement,
+            effective_state: Some(PatchEffectiveState::Ready),
+            applicable: true,
+            selected: true,
+            reviewed_vendor_hashes: BTreeMap::from([(
+                path.clone(),
+                patch.changes[0].old_vendor.sha256.clone(),
+            )]),
+            current_vendor_hashes: BTreeMap::from([(path.clone(), source_file.sha256())]),
+            reviewed_payload_hashes: BTreeMap::from([(
+                path.clone(),
+                patch.changes[0].current_patched.sha256.clone(),
+            )]),
+            current_payload_hashes: BTreeMap::from([(path.clone(), overlay_file.sha256())]),
+            findings: Vec::new(),
+        };
+        let source = BTreeMap::from([(path.clone(), source_file)]);
+        let overlay = BTreeMap::from([(path.clone(), overlay_file.clone())]);
+
+        assert_eq!(
+            validate_patch_evaluation_consistency(
+                std::slice::from_ref(&patch),
+                std::slice::from_ref(&row),
+                std::slice::from_ref(&overlay_file),
+                &source,
+                &overlay,
+            ),
+            Ok(())
+        );
+
+        let mut wrong_mode = overlay_file.clone();
+        wrong_mode.mode = 0o100644;
+        assert_eq!(
+            validate_patch_evaluation_consistency(
+                std::slice::from_ref(&patch),
+                std::slice::from_ref(&row),
+                std::slice::from_ref(&wrong_mode),
+                &source,
+                &overlay,
+            ),
+            Err(format!(
+                "frozen payload snapshot differs from overlay for {path}"
+            ))
+        );
+
+        let mut wrong_hashes = row;
+        wrong_hashes
+            .current_payload_hashes
+            .insert(path, "different".to_owned());
+        assert!(
+            validate_patch_evaluation_consistency(
+                std::slice::from_ref(&patch),
+                std::slice::from_ref(&wrong_hashes),
+                std::slice::from_ref(&overlay_file),
+                &source,
+                &overlay,
+            )
+            .expect_err("mismatched current hash map")
+            .starts_with("assessment current hashes differ for patch ")
+        );
+    }
+
+    #[test]
+    fn store_json_overrides_eligible_patch_without_clearing_patch_materialized() {
+        let fixture = fixture();
+        let spec = ReplacementSpec::ready("templates/product.json");
+        install_replacement(fixture.path(), &spec);
+        let (resolver, _) = RecordingObjectResolver::from_spec(&spec);
+
+        let plan = inspect_with_object_resolver(
+            fixture.path(),
+            "alpha-store",
+            CompositionPurpose::Build,
+            resolver,
+        )
+        .expect("store override plan");
+
+        let file = plan
+            .files()
+            .iter()
+            .find(|file| file.path == spec.path)
+            .expect("final store file");
+        assert_eq!(file.bytes, br#"{"layer":"store"}"#);
+        let owner = plan
+            .owners()
+            .iter()
+            .find(|owner| owner.runtime_path == spec.path)
+            .expect("final store owner");
+        assert_eq!(owner.layer, OwnerLayer::Stores);
+        assert_eq!(
+            owner.source_path,
+            "stores/alpha-store/templates/product.json"
+        );
+        assert!(owner.runtime_sync_writable);
+        assert_eq!(inspection_evaluation(&plan).purpose, "build");
+        assert_eq!(plan.expected_evaluation().purpose, "build");
+        assert!(plan.expected_evaluation().patches[0].materialized);
+    }
+
+    #[test]
+    fn no_intent_gate_distinguishes_applicable_review_from_nonapplicable_warning_and_invalid() {
+        let applicable = fixture();
+        let mut spec = ReplacementSpec::ready("templates/applicable.json");
+        spec.source_bytes = None;
+        install_replacement(applicable.path(), &spec);
+        write(
+            applicable.path(),
+            "overlays/manifest.json",
+            br#"{"version":2,"id":"neutral-overlay","includeMode":"selected","includes":["assets/additive.js"],"excludes":[],"stores":[],"allStores":true}"#,
+        );
+        let (resolver, _) = RecordingObjectResolver::from_spec(&spec);
+        let error = inspect_with_object_resolver(
+            applicable.path(),
+            "alpha-store",
+            CompositionPurpose::Check,
+            resolver,
+        )
+        .expect_err("applicable review-required blocks without intent");
+        assert_eq!(error.category(), "overlay-governance-blocked");
+        let blocked = error
+            .evidence()
+            .unwrap()
+            .overlay_governance
+            .evaluation
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            blocked.patches[0].effective_state.as_deref(),
+            Some("review-required")
+        );
+        assert!(blocked.patches[0].applicable);
+        assert!(!blocked.patches[0].selected);
+        assert!(!blocked.patches[0].materialized);
+        assert!(!blocked.deliverable);
+        assert_eq!(blocked.materialized_root_sha256, None);
+
+        let nonapplicable = fixture();
+        let mut spec = ReplacementSpec::ready("templates/nonapplicable.json");
+        spec.source_bytes = None;
+        spec.all_stores = false;
+        spec.stores = vec!["beta-store".to_owned()];
+        install_replacement(nonapplicable.path(), &spec);
+        let (resolver, _) = RecordingObjectResolver::from_spec(&spec);
+        let plan = inspect_with_object_resolver(
+            nonapplicable.path(),
+            "alpha-store",
+            CompositionPurpose::Check,
+            resolver,
+        )
+        .expect("nonapplicable warning does not block");
+        let row = &inspection_evaluation(&plan).patches[0];
+        assert_eq!(row.effective_state.as_deref(), Some("review-required"));
+        assert!(!row.applicable);
+        assert!(!row.materialized);
+        assert!(!plan.expected_evaluation().patches[0].materialized);
+        assert!(plan.files().iter().all(|file| file.path != spec.path));
+
+        let invalid = fixture();
+        let mut spec = ReplacementSpec::ready("templates/nonapplicable-invalid.json");
+        spec.overlay_bytes = None;
+        spec.all_stores = false;
+        spec.stores = vec!["beta-store".to_owned()];
+        install_replacement(invalid.path(), &spec);
+        let (resolver, _) = RecordingObjectResolver::from_spec(&spec);
+        let error = inspect_with_object_resolver(
+            invalid.path(),
+            "alpha-store",
+            CompositionPurpose::Check,
+            resolver,
+        )
+        .expect_err("nonapplicable invalid still blocks");
+        let row = &error
+            .evidence()
+            .unwrap()
+            .overlay_governance
+            .evaluation
+            .as_ref()
+            .unwrap()
+            .patches[0];
+        assert_eq!(row.effective_state.as_deref(), Some("invalid"));
+        assert!(!row.applicable);
+        assert!(!row.materialized);
+    }
+
+    #[test]
+    fn no_intent_gate_blocks_an_invalid_row_even_without_an_error_finding() {
+        let row = PatchAssessment {
+            patch_id: "synthetic-invalid".to_owned(),
+            declared_state: DeclaredState::Retired,
+            placement: Placement::OverlayReplacement,
+            effective_state: Some(PatchEffectiveState::Invalid),
+            applicable: false,
+            selected: false,
+            reviewed_vendor_hashes: BTreeMap::new(),
+            current_vendor_hashes: BTreeMap::new(),
+            reviewed_payload_hashes: BTreeMap::new(),
+            current_payload_hashes: BTreeMap::new(),
+            findings: Vec::new(),
+        };
+
+        assert!(no_intent_blocked(std::slice::from_ref(&row), &[]));
+    }
+
+    #[test]
+    fn registered_patch_materialization_requires_every_eligibility_dimension() {
+        let ready = PatchAssessment {
+            patch_id: "synthetic-ready".to_owned(),
+            declared_state: DeclaredState::Active,
+            placement: Placement::OverlayReplacement,
+            effective_state: Some(PatchEffectiveState::Ready),
+            applicable: true,
+            selected: true,
+            reviewed_vendor_hashes: BTreeMap::new(),
+            current_vendor_hashes: BTreeMap::new(),
+            reviewed_payload_hashes: BTreeMap::new(),
+            current_payload_hashes: BTreeMap::new(),
+            findings: Vec::new(),
+        };
+        assert!(eligible_registered_patch(&ready));
+
+        let mut cases = Vec::new();
+        let mut retired = ready.clone();
+        retired.declared_state = DeclaredState::Retired;
+        cases.push(("retired", retired));
+        let mut direct = ready.clone();
+        direct.placement = Placement::DirectSrc;
+        cases.push(("direct-src", direct));
+        let mut nonapplicable = ready.clone();
+        nonapplicable.applicable = false;
+        cases.push(("nonapplicable", nonapplicable));
+        let mut unselected = ready.clone();
+        unselected.selected = false;
+        cases.push(("unselected", unselected));
+        let mut review_required = ready;
+        review_required.effective_state = Some(PatchEffectiveState::ReviewRequired);
+        cases.push(("review-required", review_required));
+
+        for (case, row) in cases {
+            assert!(
+                !eligible_registered_patch(&row),
+                "{case} row must not materialize"
+            );
+        }
+    }
+
+    #[test]
+    fn retired_clean_never_materializes_and_retired_residue_blocks() {
+        let clean = fixture();
+        let mut spec = ReplacementSpec::ready("templates/retired.json");
+        spec.declared_state = "retired";
+        spec.overlay_bytes = None;
+        install_replacement(clean.path(), &spec);
+        let (resolver, _) = RecordingObjectResolver::from_spec(&spec);
+        let plan = inspect_with_object_resolver(
+            clean.path(),
+            "alpha-store",
+            CompositionPurpose::Check,
+            resolver,
+        )
+        .expect("clean retired patch is nonblocking");
+        let row = &inspection_evaluation(&plan).patches[0];
+        assert_eq!(row.effective_state, None);
+        assert!(!row.materialized);
+        assert!(!plan.expected_evaluation().patches[0].materialized);
+
+        let residue = fixture();
+        let mut spec = ReplacementSpec::ready("templates/retired.json");
+        spec.declared_state = "retired";
+        install_replacement(residue.path(), &spec);
+        let (resolver, _) = RecordingObjectResolver::from_spec(&spec);
+        let error = inspect_with_object_resolver(
+            residue.path(),
+            "alpha-store",
+            CompositionPurpose::Check,
+            resolver,
+        )
+        .expect_err("retired residue is invalid");
+        let row = &error
+            .evidence()
+            .unwrap()
+            .overlay_governance
+            .evaluation
+            .as_ref()
+            .unwrap()
+            .patches[0];
+        assert_eq!(row.effective_state.as_deref(), Some("invalid"));
+        assert!(!row.materialized);
+    }
+
+    #[test]
+    fn registered_paths_in_each_inventory_are_neither_unregistered_nor_generic() {
+        for inventory in ["selected", "excluded", "scope-excluded"] {
+            let fixture = fixture();
+            let mut spec = ReplacementSpec::ready("templates/registered.json");
+            match inventory {
+                "scope-excluded" => {
+                    spec.all_stores = false;
+                    spec.stores = vec!["beta-store".to_owned()];
+                }
+                "selected" | "excluded" => {}
+                _ => unreachable!(),
+            }
+            install_replacement(fixture.path(), &spec);
+            match inventory {
+                "excluded" => write(
+                    fixture.path(),
+                    "overlays/manifest.json",
+                    br#"{"version":2,"id":"neutral-overlay","includeMode":"all","includes":[],"excludes":["templates/registered.json"],"stores":[],"allStores":true}"#,
+                ),
+                "scope-excluded" => write(
+                    fixture.path(),
+                    "overlays/manifest.json",
+                    br#"{"version":2,"id":"neutral-overlay","includeMode":"all","includes":[],"excludes":[],"stores":["beta-store"],"allStores":false}"#,
+                ),
+                "selected" => {}
+                _ => unreachable!(),
+            }
+            let (resolver, _) = RecordingObjectResolver::from_spec(&spec);
+            let plan = inspect_with_object_resolver(
+                fixture.path(),
+                "alpha-store",
+                CompositionPurpose::Check,
+                resolver,
+            )
+            .expect("registered inventory path remains governed by registry");
+            let evaluation = inspection_evaluation(&plan);
+            assert!(evaluation.findings.iter().all(|finding| {
+                !matches!(
+                    finding.code.as_str(),
+                    "unregistered_overlay_replacement" | "managed_additive_missing"
+                )
+            }));
+            assert_eq!(
+                evaluation.selected_files.contains(&spec.path),
+                inventory == "selected"
+            );
+            assert_eq!(
+                evaluation.excluded_files.contains(&spec.path),
+                inventory == "excluded"
+            );
+            assert_eq!(
+                evaluation.scope_excluded_files.contains(&spec.path),
+                inventory == "scope-excluded"
+            );
+            assert_eq!(
+                plan.expected_evaluation().patches[0].materialized,
+                inventory == "selected"
+            );
+        }
+    }
+
+    #[test]
+    fn direct_source_registration_does_not_own_an_overlay_payload_path() {
+        let fixture = fixture();
+        let mut spec = ReplacementSpec::ready("snippets/direct.liquid");
+        spec.placement = "direct-src";
+        spec.vendor_bytes = b"vendor source\n".to_vec();
+        spec.reviewed_payload_bytes =
+            b"lp-patch:foundation-review:begin\npatched\nlp-patch:foundation-review:end\n".to_vec();
+        spec.source_bytes = Some(spec.reviewed_payload_bytes.clone());
+        spec.overlay_bytes = Some(b"unregistered overlay\n".to_vec());
+        install_replacement(fixture.path(), &spec);
+        let (resolver, _) = RecordingObjectResolver::from_spec(&spec);
+
+        let error = inspect_with_object_resolver(
+            fixture.path(),
+            "alpha-store",
+            CompositionPurpose::Check,
+            resolver,
+        )
+        .expect_err("direct-src must not register an overlay payload owner");
+        let evaluation = error
+            .evidence()
+            .unwrap()
+            .overlay_governance
+            .evaluation
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            evaluation.patches[0].placement.as_deref(),
+            Some("direct-src")
+        );
+        assert_eq!(
+            evaluation.patches[0].effective_state.as_deref(),
+            Some("ready")
+        );
+        assert!(evaluation.findings.iter().any(|finding| {
+            finding.code == "unregistered_overlay_replacement" && finding.path == spec.path
+        }));
+        assert!(!evaluation.patches[0].materialized);
+    }
+
+    #[test]
+    fn registered_invalid_json_blocks_even_when_unselected_and_hashes_match() {
+        let fixture = fixture();
+        let mut spec = ReplacementSpec::ready("templates/invalid.json");
+        spec.reviewed_payload_bytes = b"not-json".to_vec();
+        spec.overlay_bytes = Some(b"not-json".to_vec());
+        install_replacement(fixture.path(), &spec);
+        write(
+            fixture.path(),
+            "overlays/manifest.json",
+            br#"{"version":2,"id":"neutral-overlay","includeMode":"selected","includes":["assets/additive.js"],"excludes":[],"stores":[],"allStores":true}"#,
+        );
+        let (resolver, _) = RecordingObjectResolver::from_spec(&spec);
+
+        let error = inspect_with_object_resolver(
+            fixture.path(),
+            "alpha-store",
+            CompositionPurpose::Check,
+            resolver,
+        )
+        .expect_err("invalid registered JSON blocks");
+        let evaluation = error
+            .evidence()
+            .unwrap()
+            .overlay_governance
+            .evaluation
+            .as_ref()
+            .unwrap();
+        assert!(!evaluation.patches[0].selected);
+        assert_eq!(
+            evaluation.patches[0].effective_state.as_deref(),
+            Some("ready")
+        );
+        assert!(evaluation.findings.iter().any(|finding| {
+            finding.code == "overlay_json_invalid" && finding.path == spec.path
+        }));
+        assert!(!evaluation.deliverable);
+        assert_eq!(evaluation.materialized_root_sha256, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ordinary_evidence_and_locator_findings_complete_but_fatal_object_failure_precedes_tree_freeze()
+     {
+        use std::os::unix::fs::symlink;
+
+        let ordinary = fixture();
+        let mut spec = ReplacementSpec::ready("templates/ordinary.json");
+        spec.evidence_present = false;
+        install_replacement(ordinary.path(), &spec);
+        let (resolver, calls) = RecordingObjectResolver::from_spec(&spec);
+        let resolver = resolver
+            .fail("vendor:templates/ordinary.json", ObjectFailure::Locator)
+            .fail("payload:templates/ordinary.json", ObjectFailure::Locator);
+        let error = inspect_with_object_resolver(
+            ordinary.path(),
+            "alpha-store",
+            CompositionPurpose::Check,
+            resolver,
+        )
+        .expect_err("ordinary findings block after full evaluation");
+        assert_eq!(error.category(), "overlay-governance-blocked");
+        assert_eq!(
+            calls.borrow().as_slice(),
+            [
+                "vendor:templates/ordinary.json",
+                "payload:templates/ordinary.json"
+            ]
+        );
+        let evaluation = error
+            .evidence()
+            .unwrap()
+            .overlay_governance
+            .evaluation
+            .as_ref()
+            .unwrap();
+        for code in [
+            "review_evidence_missing",
+            "vendor_locator_invalid",
+            "payload_locator_invalid",
+        ] {
+            assert!(
+                evaluation
+                    .findings
+                    .iter()
+                    .any(|finding| finding.code == code),
+                "top-level findings must retain {code}"
+            );
+            assert!(
+                evaluation.patches[0]
+                    .findings
+                    .iter()
+                    .any(|finding| finding.code == code),
+                "patch row must retain {code}"
+            );
+        }
+
+        let fatal = fixture();
+        let spec = ReplacementSpec::ready("templates/fatal.json");
+        install_replacement(fatal.path(), &spec);
+        let outside = tempfile::tempdir().expect("create fatal tree target");
+        write(outside.path(), "unsafe.liquid", b"outside");
+        fs::create_dir_all(fatal.path().join("src/sections"))
+            .expect("create fatal source directory");
+        symlink(
+            outside.path().join("unsafe.liquid"),
+            fatal.path().join("src/sections/unsafe.liquid"),
+        )
+        .expect("create nested source symlink");
+        let (resolver, calls) = RecordingObjectResolver::from_spec(&spec);
+        let resolver = resolver.fail("vendor:templates/fatal.json", ObjectFailure::Unavailable);
+        let error = inspect_with_object_resolver(
+            fatal.path(),
+            "alpha-store",
+            CompositionPurpose::Check,
+            resolver,
+        )
+        .expect_err("fatal object failure wins before source freeze");
+        assert_eq!(error.category(), "patch-evaluator-unavailable");
+        assert_eq!(calls.borrow().as_slice(), ["vendor:templates/fatal.json"]);
+        let governance = &error.evidence().unwrap().overlay_governance;
+        assert_eq!(
+            governance.error_code.as_deref(),
+            Some("patch-evaluator-unavailable")
+        );
+        assert_eq!(governance.evaluation, None);
+    }
+
+    #[test]
+    fn explicit_check_and_build_purposes_are_preserved_in_both_views() {
+        for (purpose, expected) in [
+            (CompositionPurpose::Check, "check"),
+            (CompositionPurpose::Build, "build"),
+        ] {
+            let fixture = fixture();
+            let spec = ReplacementSpec::ready("templates/purpose.json");
+            install_replacement(fixture.path(), &spec);
+            let (resolver, _) = RecordingObjectResolver::from_spec(&spec);
+            let plan =
+                inspect_with_object_resolver(fixture.path(), "alpha-store", purpose, resolver)
+                    .expect("purpose-specific plan");
+
+            assert_eq!(inspection_evaluation(&plan).purpose, expected);
+            assert_eq!(plan.expected_evaluation().purpose, expected);
+        }
     }
 
     #[allow(dead_code)]

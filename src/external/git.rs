@@ -132,7 +132,7 @@ impl GitObjectResolver {
         )
     }
 
-    fn with_environment(
+    pub(crate) fn with_environment(
         root: &Path,
         environment: Vec<(OsString, OsString)>,
         cancellation: Box<dyn Fn() -> bool + Send + Sync>,
