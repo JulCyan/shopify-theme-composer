@@ -1713,6 +1713,9 @@ fn materialize_preserving_unix(
             )
         })
         .and_then(|()| {
+            let expected = desired
+                .get(path)
+                .ok_or_else(|| format!("managed path {path} is absent from expected inventory"))?;
             publish_preserving_file(
                 &target,
                 &parent,
@@ -1723,6 +1726,7 @@ fn materialize_preserving_unix(
                 &target.output_name,
                 path,
                 prior.get(path),
+                expected,
             )
         });
         if let Err(context) = result {
@@ -1755,7 +1759,12 @@ fn materialize_preserving_unix(
                 &target.output_name,
             )
         })
-        .and_then(|()| verify_runtime_file(&runtime, path, desired.get(path)))
+        .and_then(|()| {
+            let expected = desired
+                .get(path)
+                .ok_or_else(|| format!("managed path {path} is absent from expected inventory"))?;
+            verify_runtime_file_exact_mode(&runtime, path, expected)
+        })
         .and_then(|()| {
             call_transaction_hook(
                 TransactionHookPoint::AfterPreservingFilePublish,
@@ -1794,6 +1803,7 @@ fn materialize_preserving_unix(
         )
     })
     .and_then(|()| scan_runtime_matches(&runtime, &expected_files, &desired_hash))
+    .and_then(|()| verify_runtime_changed_file_modes(&runtime, &changed_paths, &desired))
     .and_then(|()| {
         verify_preserving_transaction(
             &parent,
@@ -2063,6 +2073,32 @@ fn verify_runtime_file(
 }
 
 #[cfg(unix)]
+fn verify_runtime_file_exact_mode(
+    runtime: &RuntimeObject,
+    path: &str,
+    expected: &FrozenFile,
+) -> Result<(), String> {
+    verify_runtime_file(runtime, path, Some(expected))?;
+    verify_exact_frozen_file_mode(&runtime.directory, expected)?;
+    verify_runtime_file(runtime, path, Some(expected))
+}
+
+#[cfg(unix)]
+fn verify_runtime_changed_file_modes(
+    runtime: &RuntimeObject,
+    changed_paths: &[String],
+    desired: &BTreeMap<String, FrozenFile>,
+) -> Result<(), String> {
+    for path in changed_paths {
+        let expected = desired
+            .get(path)
+            .ok_or_else(|| format!("changed path {path} is absent from expected inventory"))?;
+        verify_exact_frozen_file_mode(&runtime.directory, expected)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 fn ensure_runtime_directory(runtime: &RuntimeObject, relative: &Path) -> Result<Dir, String> {
     let mut directory = runtime
         .directory
@@ -2118,6 +2154,32 @@ fn ensure_runtime_directory(runtime: &RuntimeObject, relative: &Path) -> Result<
 }
 
 #[cfg(unix)]
+fn verify_preserving_stage_file(
+    parent: &ParentContext,
+    stage: &StageObject,
+    path: &str,
+    expected: &FrozenFile,
+) -> Result<(), String> {
+    if expected.path != path {
+        return Err(format!(
+            "expected preserving path {} does not match requested path {path}",
+            expected.path
+        ));
+    }
+    stage.verify_at(parent, &stage.name)?;
+    let scan = freeze_opened_tree(&stage.directory, TreeKind::Source)
+        .map_err(|error| format!("scan preserving stage before file rename: {error}"))?;
+    let current = scan.tree.files.iter().find(|file| file.path == path);
+    if current != Some(expected) {
+        return Err(format!(
+            "managed stage file {path} differs from expected inventory before rename"
+        ));
+    }
+    verify_exact_frozen_file_mode(&stage.directory, expected)?;
+    stage.verify_at(parent, &stage.name)
+}
+
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 fn publish_preserving_file(
     target: &OutputTarget,
@@ -2129,6 +2191,7 @@ fn publish_preserving_file(
     output_name: &OsStr,
     path: &str,
     prior: Option<&FrozenFile>,
+    expected: &FrozenFile,
 ) -> Result<(), String> {
     let relative = Path::new(path);
     let parent_path = relative
@@ -2141,6 +2204,7 @@ fn publish_preserving_file(
     )?;
     verify_preserving_transaction(parent, lock, stage, recovery, runtime, output_name)?;
     verify_runtime_file(runtime, path, prior)?;
+    verify_preserving_stage_file(parent, stage, path, expected)?;
     stage
         .directory
         .rename(relative, &runtime.directory, relative)
@@ -3181,22 +3245,28 @@ fn verify_exact_artifact_modes(
         }
     }
     for file in files {
-        let metadata = stage
-            .symlink_metadata(&file.path)
-            .map_err(|error| format!("{}: inspect artifact mode: {error}", file.path))?;
-        let expected = match file.mode {
-            0o100644 => 0o644,
-            0o100755 => 0o755,
-            mode => {
-                return Err(format!(
-                    "unsupported frozen file mode {mode:o} for {}",
-                    file.path
-                ));
-            }
-        };
-        if metadata.mode() & 0o7777 != expected {
-            return Err(format!("{}: filesystem mode differs from plan", file.path));
+        verify_exact_frozen_file_mode(stage, file)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn verify_exact_frozen_file_mode(root: &Dir, file: &FrozenFile) -> Result<(), String> {
+    let metadata = root
+        .symlink_metadata(&file.path)
+        .map_err(|error| format!("{}: inspect artifact mode: {error}", file.path))?;
+    let expected = match file.mode {
+        0o100644 => 0o644,
+        0o100755 => 0o755,
+        mode => {
+            return Err(format!(
+                "unsupported frozen file mode {mode:o} for {}",
+                file.path
+            ));
         }
+    };
+    if metadata.mode() & 0o7777 != expected {
+        return Err(format!("{}: filesystem mode differs from plan", file.path));
     }
     Ok(())
 }
@@ -5071,6 +5141,202 @@ stores:
     #[test]
     fn preserving_rejects_post_seal_managed_special_mode_drift() {
         assert_post_seal_managed_mode_mutation_fails(0o1644);
+    }
+
+    fn assert_preserving_pre_rename_mode_drift_fails(mutated_mode: u32) {
+        let fixture = Fixture::new();
+        let plan = fixture.dev_plan();
+        let output = fixture.runtime_output();
+        fixture.seed_runtime_from_plan(&plan);
+        let managed = output.join("layout/theme.liquid");
+        fs::write(&managed, b"prior-theme\n").expect("seed changed managed runtime");
+        fs::set_permissions(&managed, fs::Permissions::from_mode(0o644))
+            .expect("set prior managed physical mode");
+        let before = freeze_tree(&output, TreeKind::Source).expect("freeze prior runtime");
+        let prior_metadata = fs::metadata(&managed).expect("inspect prior managed file");
+        let expected_runtime_path = managed.clone();
+        let hook_calls = Arc::new(Mutex::new(0_usize));
+        let hook_calls_mut = hook_calls.clone();
+
+        let error = materialize_preserving_with_hook(&plan, &output, move |point, paths| {
+            if point == TransactionHookPoint::BeforePreservingFileRename
+                && paths.runtime_path.as_deref() == Some(expected_runtime_path.as_path())
+            {
+                let stage = paths.stage.as_ref().expect("rename hook has stage path");
+                let staged = stage.join("layout/theme.liquid");
+                fs::set_permissions(&staged, fs::Permissions::from_mode(mutated_mode))
+                    .expect("mutate managed stage physical mode before rename");
+                assert_eq!(
+                    fs::metadata(&staged)
+                        .expect("inspect mutated managed stage")
+                        .permissions()
+                        .mode()
+                        & 0o7777,
+                    mutated_mode
+                );
+                *hook_calls_mut.lock().expect("record pre-rename hook") += 1;
+            }
+            Ok(())
+        })
+        .expect_err("pre-rename stage mode drift must fail before namespace mutation");
+
+        assert_eq!(*hook_calls.lock().expect("read pre-rename hook"), 1);
+        assert!(matches!(error, MaterializationError::Failed { .. }));
+        assert_eq!(error.stage(), Some(MaterializationStage::Publish));
+        assert!(!error.committed());
+        assert!(error.committed_outcome().is_none());
+        assert!(error.recovery_paths().is_empty());
+        assert_eq!(
+            freeze_tree(&output, TreeKind::Source).expect("freeze unchanged runtime"),
+            before
+        );
+        let current = fs::metadata(&managed).expect("inspect unchanged managed file");
+        assert_eq!(current.ino(), prior_metadata.ino());
+        assert_eq!(current.permissions().mode() & 0o7777, 0o644);
+        assert!(transaction_paths(&fixture.root.join(".runtime/theme")).is_empty());
+    }
+
+    #[test]
+    fn preserving_pre_rename_rejects_managed_physical_mode_drift() {
+        assert_preserving_pre_rename_mode_drift_fails(0o600);
+    }
+
+    #[test]
+    fn preserving_pre_rename_rejects_managed_special_mode_drift() {
+        assert_preserving_pre_rename_mode_drift_fails(0o1644);
+    }
+
+    fn assert_preserving_post_rename_mode_drift_rolls_back(mutated_mode: u32) {
+        let fixture = Fixture::new();
+        let plan = fixture.dev_plan();
+        let output = fixture.runtime_output();
+        fixture.seed_runtime_from_plan(&plan);
+        let managed = output.join("layout/theme.liquid");
+        fs::write(&managed, b"prior-theme\n").expect("seed changed managed runtime");
+        fs::set_permissions(&managed, fs::Permissions::from_mode(0o644))
+            .expect("set prior managed physical mode");
+        let before = freeze_tree(&output, TreeKind::Source).expect("freeze prior runtime");
+        let expected_runtime_path = managed.clone();
+        let hook_calls = Arc::new(Mutex::new(0_usize));
+        let hook_calls_mut = hook_calls.clone();
+
+        let error = materialize_preserving_with_hook(&plan, &output, move |point, paths| {
+            if point == TransactionHookPoint::AfterPreservingFileRenameBeforeVerify
+                && paths.runtime_path.as_deref() == Some(expected_runtime_path.as_path())
+            {
+                fs::set_permissions(
+                    &expected_runtime_path,
+                    fs::Permissions::from_mode(mutated_mode),
+                )
+                .expect("mutate published managed physical mode before verification");
+                assert_eq!(
+                    fs::metadata(&expected_runtime_path)
+                        .expect("inspect mutated published managed file")
+                        .permissions()
+                        .mode()
+                        & 0o7777,
+                    mutated_mode
+                );
+                *hook_calls_mut.lock().expect("record post-rename hook") += 1;
+            }
+            Ok(())
+        })
+        .expect_err("post-rename mode drift must enter reverse rollback");
+
+        assert_eq!(*hook_calls.lock().expect("read post-rename hook"), 1);
+        assert!(matches!(error, MaterializationError::Failed { .. }));
+        assert_eq!(error.stage(), Some(MaterializationStage::Publish));
+        assert!(!error.committed());
+        assert!(error.committed_outcome().is_none());
+        assert!(error.recovery_paths().is_empty());
+        assert_eq!(
+            freeze_tree(&output, TreeKind::Source).expect("freeze rolled-back runtime"),
+            before
+        );
+        assert_eq!(
+            fs::metadata(&managed)
+                .expect("inspect restored managed file")
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o644
+        );
+        assert!(transaction_paths(&fixture.root.join(".runtime/theme")).is_empty());
+    }
+
+    #[test]
+    fn preserving_post_rename_rejects_managed_physical_mode_drift() {
+        assert_preserving_post_rename_mode_drift_rolls_back(0o600);
+    }
+
+    #[test]
+    fn preserving_post_rename_rejects_managed_special_mode_drift() {
+        assert_preserving_post_rename_mode_drift_rolls_back(0o1644);
+    }
+
+    #[test]
+    fn preserving_final_validation_rejects_changed_mode_drift_but_keeps_equal_special_bits() {
+        let fixture = Fixture::new();
+        let plan = fixture.dev_plan();
+        let output = fixture.runtime_output();
+        fixture.seed_runtime_from_plan(&plan);
+        let changed = output.join("layout/theme.liquid");
+        fs::write(&changed, b"prior-theme\n").expect("seed changed managed runtime");
+        fs::set_permissions(&changed, fs::Permissions::from_mode(0o644))
+            .expect("set prior changed mode");
+        let equal = output.join("assets/tool.js");
+        fs::set_permissions(&equal, fs::Permissions::from_mode(0o1755))
+            .expect("seed equal managed special mode");
+        let equal_before = fs::metadata(&equal).expect("inspect equal managed file");
+        assert_eq!(equal_before.permissions().mode() & 0o7777, 0o1755);
+        let before = freeze_tree(&output, TreeKind::Source).expect("freeze prior runtime");
+        let changed_hook = changed.clone();
+        let hook_calls = Arc::new(Mutex::new(0_usize));
+        let hook_calls_mut = hook_calls.clone();
+
+        let error = materialize_preserving_with_hook(&plan, &output, move |point, _| {
+            if point == TransactionHookPoint::BeforePreservingPublishedValidation {
+                fs::set_permissions(&changed_hook, fs::Permissions::from_mode(0o600))
+                    .expect("mutate changed managed mode before final validation");
+                assert_eq!(
+                    fs::metadata(&changed_hook)
+                        .expect("inspect final mode mutation")
+                        .permissions()
+                        .mode()
+                        & 0o7777,
+                    0o600
+                );
+                *hook_calls_mut.lock().expect("record final validation hook") += 1;
+            }
+            Ok(())
+        })
+        .expect_err("final changed-path mode drift must roll back before commit");
+
+        assert_eq!(*hook_calls.lock().expect("read final validation hook"), 1);
+        assert!(matches!(error, MaterializationError::Failed { .. }));
+        assert_eq!(
+            error.stage(),
+            Some(MaterializationStage::PublishedValidation)
+        );
+        assert!(!error.committed());
+        assert!(error.committed_outcome().is_none());
+        assert!(error.recovery_paths().is_empty());
+        assert_eq!(
+            freeze_tree(&output, TreeKind::Source).expect("freeze rolled-back runtime"),
+            before
+        );
+        let equal_after = fs::metadata(&equal).expect("inspect retained equal managed file");
+        assert_eq!(equal_after.ino(), equal_before.ino());
+        assert_eq!(equal_after.permissions().mode() & 0o7777, 0o1755);
+        assert_eq!(
+            fs::metadata(&changed)
+                .expect("inspect restored changed managed file")
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o644
+        );
+        assert!(transaction_paths(&fixture.root.join(".runtime/theme")).is_empty());
     }
 
     #[test]
