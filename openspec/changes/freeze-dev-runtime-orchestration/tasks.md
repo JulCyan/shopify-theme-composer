@@ -21,10 +21,10 @@
 
 ## 3. Preserving runtime 与 recovery floor
 
-- [ ] 3.1 先写RED managed/equal/different/unmanaged/former-managed/unsafe table、sorted owners、full merged hash、residual dirs与unchanged special bits。
-- [ ] 3.2 先写RED capability/identity/NOREPLACE/recovery tests：ancestor swap、new occupant、actual moved identity、proof-only inventory、pre-identity lock replacement、rollback-lock retention与committed cleanup warning。
-- [ ] 3.3 在dev adapter中复用current Rust transaction primitives；不得实现第二个transaction engine或stale deletion。
-- [ ] 3.4 Mutants必须证明external/replacement overwrite/delete为RED，rollback uncertainty不会cleanup/retry，cleanup warning仍安装success。
+- [x] 3.1 先写RED managed/equal/different/unmanaged/former-managed/unsafe table、sorted owners、full merged hash、residual dirs与unchanged special bits。
+- [x] 3.2 先写RED capability/identity/NOREPLACE/recovery tests：ancestor swap、new occupant、actual moved identity、proof-only inventory、pre-identity lock replacement、rollback-lock retention与committed cleanup warning。
+- [x] 3.3 在dev adapter中复用current Rust transaction primitives；不得实现第二个transaction engine或stale deletion。
+- [x] 3.4 Mutants必须证明external/replacement overwrite/delete为RED，rollback uncertainty不会cleanup/retry，cleanup warning仍安装success。
 
 ## 4. TOML、hydration 与两个独立 Prepare
 
