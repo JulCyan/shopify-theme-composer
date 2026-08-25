@@ -63,6 +63,58 @@ class CompositionCliBlackBoxTests(unittest.TestCase):
             },
         )
 
+    def test_dev_public_parser_and_early_guards_are_hermetic(self) -> None:
+        help_result = self.sandbox.run("dev", "--help")
+        self.assertEqual(help_result.returncode, 1)
+        self.assertEqual(help_result.stdout, "")
+        self.assertIn("flag: help requested", help_result.stderr)
+        self.assertIn("--overlay-review-intent", help_result.stderr)
+        self.assertNotIn("--slot", help_result.stderr)
+
+        cases = [
+            (("dev",), "--store is required"),
+            (
+                ("dev", "--store", "alpha-store", "--json"),
+                "--json requires --dry-run for dev command",
+            ),
+            (
+                (
+                    "dev",
+                    "--store",
+                    "alpha-store",
+                    "--overlay-review-intent",
+                    "review",
+                ),
+                "--overlay-review-intent requires --dry-run for dev command",
+            ),
+            (
+                (
+                    "dev",
+                    "--store",
+                    "alpha-store",
+                    "--dry-run",
+                    "--live-reload",
+                    "invalid",
+                ),
+                "--live-reload must be hot-reload, full-page, or off",
+            ),
+            (
+                ("dev", "positional", "--store", "alpha-store", "--unknown"),
+                "--store is required",
+            ),
+        ]
+        for arguments, expected in cases:
+            with self.subTest(arguments=arguments):
+                completed = self.sandbox.run(*arguments)
+                self.assertEqual(completed.returncode, 1)
+                self.assertEqual(completed.stdout, "")
+                self.assertIn(expected, completed.stderr)
+
+        self.assertEqual(self.sandbox.git_calls(), [])
+        self.assertEqual(self.sandbox.shopify_calls(), [])
+        self.assertFalse((self.sandbox.root / ".runtime").exists())
+        self.assertFalse((self.sandbox.root / "dist").exists())
+
     def test_valid_check_json_has_literal_common_schema_and_no_side_effects(self) -> None:
         completed = self.check_json()
 

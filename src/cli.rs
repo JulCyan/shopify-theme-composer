@@ -11,6 +11,9 @@ use crate::composition::materialize::{MaterializationError, MaterializationOutco
 use crate::composition::plan::{
     CompositionPurpose, inspect_composition_for_purpose, inspect_composition_with_review_intent,
 };
+use crate::dev::{
+    DevArguments, DevError, PlatformSupport, run_dev_boundary, truncate_dev_arguments,
+};
 use crate::evidence::{pre_report_evidence, to_pretty_json};
 
 #[derive(Parser)]
@@ -27,6 +30,8 @@ enum CompositionCommand {
     Check(CheckArguments),
     /// 构建本地 composition artifact。
     Build(BuildArguments),
+    /// Prepare the local Shopify development runtime.
+    Dev(DevArguments),
 }
 
 impl CompositionCommand {
@@ -34,6 +39,7 @@ impl CompositionCommand {
         match self {
             Self::Check(_) => CompositionPurpose::Check,
             Self::Build(_) => CompositionPurpose::Build,
+            Self::Dev(_) => CompositionPurpose::Dev,
         }
     }
 }
@@ -80,7 +86,7 @@ where
     O: Write,
     E: Write,
 {
-    let arguments = arguments.into_iter().collect::<Vec<_>>();
+    let arguments = truncate_dev_arguments(arguments.into_iter().collect::<Vec<_>>());
 
     match Cli::try_parse_from(&arguments) {
         Ok(Cli {
@@ -132,6 +138,28 @@ where
     match command {
         CompositionCommand::Check(arguments) => run_check(arguments, purpose, stdout, stderr),
         CompositionCommand::Build(arguments) => run_build(arguments, purpose, stdout, stderr),
+        CompositionCommand::Dev(arguments) => run_dev(arguments, stderr),
+    }
+}
+
+fn run_dev(arguments: DevArguments, stderr: &mut impl Write) -> i32 {
+    let result = run_dev_boundary(
+        arguments.into_options(),
+        PlatformSupport::current(),
+        |_options| {
+            // Task 4 replaces this fail-closed handoff with the audited Prepare flow.
+            Err::<(), _>(DevError::new(
+                "dev-runtime-deferred",
+                "dev runtime execution is not available in this implementation slice",
+            ))
+        },
+    );
+    match result {
+        Ok(()) => 0,
+        Err(error) => {
+            let _ = writeln!(stderr, "error: {error}");
+            1
+        }
     }
 }
 
@@ -346,7 +374,7 @@ fn missing_command(stdout: &mut impl Write, stderr: &mut impl Write) -> i32 {
 
 fn help_requested(arguments: &[OsString], stdout: &mut impl Write, stderr: &mut impl Write) -> i32 {
     match arguments.get(1).and_then(|argument| argument.to_str()) {
-        Some("check") | Some("build") => command_help_to_stderr(arguments, stderr),
+        Some("check") | Some("build") | Some("dev") => command_help_to_stderr(arguments, stderr),
         _ => top_level_help_to_stdout(stdout, stderr),
     }
 }
