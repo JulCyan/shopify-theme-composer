@@ -256,29 +256,47 @@ mod tests {
 
     struct TraceWriter {
         bytes: Vec<u8>,
+        wrote: bool,
         flushed: Rc<Cell<bool>>,
         events: Rc<RefCell<Vec<&'static str>>>,
+        write_event: &'static str,
+        flush_event: &'static str,
     }
 
     impl TraceWriter {
         fn new(flushed: Rc<Cell<bool>>, events: Rc<RefCell<Vec<&'static str>>>) -> Self {
+            Self::named(flushed, events, "declaration-write", "declaration-flush")
+        }
+
+        fn named(
+            flushed: Rc<Cell<bool>>,
+            events: Rc<RefCell<Vec<&'static str>>>,
+            write_event: &'static str,
+            flush_event: &'static str,
+        ) -> Self {
             Self {
                 bytes: Vec::new(),
+                wrote: false,
                 flushed,
                 events,
+                write_event,
+                flush_event,
             }
         }
     }
 
     impl Write for TraceWriter {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.events.borrow_mut().push("declaration-write");
+            if !self.wrote {
+                self.events.borrow_mut().push(self.write_event);
+                self.wrote = true;
+            }
             self.bytes.extend_from_slice(bytes);
             Ok(bytes.len())
         }
 
         fn flush(&mut self) -> io::Result<()> {
-            self.events.borrow_mut().push("declaration-flush");
+            self.events.borrow_mut().push(self.flush_event);
             self.flushed.set(true);
             Ok(())
         }
@@ -429,6 +447,110 @@ mod tests {
     }
 
     #[test]
+    fn preliminary_cleanup_warning_is_flushed_before_declaration_and_pull_then_discarded() {
+        let fixture = ProjectFixture::new();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let prepare_calls = Rc::new(RefCell::new(Vec::new()));
+        let warning_flushed = Rc::new(Cell::new(false));
+        let declaration_flushed = Rc::new(Cell::new(false));
+        let mut stdout = TraceWriter::new(declaration_flushed.clone(), events.clone());
+        let mut stderr = TraceWriter::named(
+            warning_flushed.clone(),
+            events.clone(),
+            "warning-write",
+            "warning-flush",
+        );
+        let recovery = fixture.root.join(".runtime/shopify/warning-cleanup-proof");
+        let warning_runtime = fixture.root.join(".runtime/warning-authority/alpha-store");
+
+        let plan = run_with(
+            fixture.options(false),
+            &mut stdout,
+            &mut stderr,
+            {
+                let prepare_calls = prepare_calls.clone();
+                let root = fixture.root.clone();
+                let recovery = recovery.clone();
+                let warning_runtime = warning_runtime.clone();
+                move |options: DevOptions| {
+                    prepare_calls.borrow_mut().push(options.dry_run);
+                    let inject_preliminary_warning = options.dry_run;
+                    let mut plan = prepare(options)?;
+                    if inject_preliminary_warning {
+                        let immutable = inspect_composition_for_purpose(
+                            &root,
+                            "alpha-store",
+                            CompositionPurpose::Dev,
+                        )
+                        .expect("inspect preliminary warning authority");
+                        let outcome = materialize_preserving(&immutable, &warning_runtime)
+                            .expect("construct committed preliminary warning outcome");
+                        plan.warning = Some(DevWarning::published_cleanup(
+                            outcome,
+                            "synthetic preliminary cleanup context".to_owned(),
+                            "inspect preliminary cleanup proof".to_owned(),
+                            vec![recovery.clone()],
+                        ));
+                    }
+                    Ok(plan)
+                }
+            },
+            {
+                let events = events.clone();
+                let runtime = fixture.runtime();
+                move |_| {
+                    assert!(
+                        warning_flushed.get(),
+                        "pull started before preliminary warning flush"
+                    );
+                    assert!(
+                        declaration_flushed.get(),
+                        "pull started before hydration declaration flush"
+                    );
+                    assert_eq!(
+                        *events.borrow(),
+                        [
+                            "warning-write",
+                            "warning-flush",
+                            "declaration-write",
+                            "declaration-flush",
+                        ]
+                    );
+                    events.borrow_mut().push("pull");
+                    write(&runtime, "assets/pulled.js", b"pulled\n");
+                    Ok(0)
+                }
+            },
+        )
+        .expect("preliminary cleanup warning must not stop hydration");
+
+        assert_eq!(*prepare_calls.borrow(), [true, false]);
+        assert_eq!(
+            *events.borrow(),
+            [
+                "warning-write",
+                "warning-flush",
+                "declaration-write",
+                "declaration-flush",
+                "pull",
+            ]
+        );
+        assert!(
+            plan.warning().is_none(),
+            "discarded preliminary warning leaked into final Plan"
+        );
+        let warning = String::from_utf8(stderr.bytes).unwrap();
+        for expected in [
+            "dev-runtime-published-cleanup",
+            "synthetic preliminary cleanup context",
+            "inspect preliminary cleanup proof",
+            recovery.to_str().unwrap(),
+        ] {
+            assert!(warning.contains(expected), "warning={warning:?}");
+        }
+    }
+
+    #[test]
     fn pull_start_and_nonzero_status_failures_retain_partial_state_and_skip_final_prepare() {
         for (label, expected) in [
             ("start", "synthetic start cause"),
@@ -531,11 +653,7 @@ mod tests {
                         }
                         "fifo" => {
                             fs::create_dir_all(runtime.parent().unwrap()).unwrap();
-                            let status = Command::new("mkfifo")
-                                .arg(&runtime)
-                                .status()
-                                .expect("launch local mkfifo");
-                            assert!(status.success(), "create FIFO fixture");
+                            create_fifo(&runtime);
                         }
                         _ => unreachable!("literal test case"),
                     }
@@ -545,6 +663,7 @@ mod tests {
             .expect_err("status-zero invalid runtime must fail before final Prepare");
 
             assert_eq!(*prepare_calls.borrow(), [true], "{kind}");
+            assert!(fixture.toml().is_file(), "{kind}: preliminary TOML missing");
             assert_eq!(error.category(), "dev-runtime-hydration-invalid", "{kind}");
             assert!(
                 error
@@ -576,6 +695,37 @@ mod tests {
                 _ => unreachable!("literal test case"),
             }
         }
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn create_fifo(path: &Path) {
+        use std::ffi::CString;
+        use std::os::raw::c_int;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        unsafe extern "C" {
+            fn mkfifo(path: *const i8, mode: u16) -> c_int;
+        }
+
+        let path = CString::new(path.as_os_str().as_bytes()).expect("FIFO path without NUL");
+        // SAFETY: `path` is a live NUL-terminated pathname and the mode value is valid.
+        let status = unsafe { mkfifo(path.as_ptr(), 0o600) };
+        assert_eq!(
+            status,
+            0,
+            "create FIFO fixture: {}",
+            io::Error::last_os_error()
+        );
+    }
+
+    #[cfg(not(target_vendor = "apple"))]
+    fn create_fifo(path: &Path) {
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            path,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .expect("create FIFO fixture");
     }
 
     #[test]

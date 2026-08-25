@@ -2,8 +2,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use shopify_theme_composer::dev::{DevOptions, prepare, render_dev_plan_json};
-
 const BINARY: &str = env!("CARGO_BIN_EXE_shopify-theme-composer");
 
 fn run(arguments: &[&str]) -> Output {
@@ -125,6 +123,16 @@ fn write_cli_fixture(root: &Path, relative: &str, bytes: &[u8]) {
     let path = root.join(relative);
     fs::create_dir_all(path.parent().expect("fixture parent")).expect("create fixture parent");
     fs::write(path, bytes).expect("write fixture file");
+}
+
+fn expected_dev_fixture(name: &str, root: &Path) -> String {
+    fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/dev_contract")
+            .join(name),
+    )
+    .expect("read tracked dev fixture")
+    .replace("<ROOT>", root.to_str().expect("UTF-8 fixture root"))
 }
 
 #[test]
@@ -305,25 +313,11 @@ fn public_missing_dry_run_json_is_only_the_buffered_prepare_plan() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let mut options = DevOptions::try_parse_from([
-        "dev",
-        "--root",
-        fixture.root.to_str().unwrap(),
-        "--store",
-        "alpha-store",
-        "--dry-run",
-        "--json",
-    ])
-    .unwrap();
-    options.dry_run = true;
-    options.json = true;
-    let expected = render_dev_plan_json(&prepare(options).unwrap()).unwrap();
-    assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+    let expected = expected_dev_fixture("plan_missing_runtime.json", &fixture.root);
+    assert_eq!(output.stdout, expected.as_bytes());
     assert!(expected.ends_with('\n'));
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&expected).unwrap()["runtime_hydration_required"],
-        true
-    );
+    assert!(fixture.root.join("shopify.theme.toml").is_file());
+    assert!(!fixture.runtime().exists());
     fixture.assert_zero_shopify();
 }
 
@@ -340,28 +334,18 @@ fn public_existing_dry_run_json_preserves_unmanaged_and_never_pulls() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let mut options = DevOptions::try_parse_from([
-        "dev",
-        "--root",
-        fixture.root.to_str().unwrap(),
-        "--store",
-        "alpha-store",
-        "--dry-run",
-        "--json",
-    ])
-    .unwrap();
-    options.dry_run = true;
-    options.json = true;
-    let expected = render_dev_plan_json(&prepare(options).unwrap()).unwrap();
-    assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+    let expected = expected_dev_fixture("plan_existing_runtime.json", &fixture.root);
+    assert_eq!(output.stdout, expected.as_bytes());
+    assert!(expected.ends_with('\n'));
     assert_eq!(
         fs::read(fixture.runtime().join("assets/unmanaged.js")).unwrap(),
         b"unmanaged\n"
     );
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&expected).unwrap()["runtime_hydration_required"],
-        false
+        fs::read(fixture.runtime().join("layout/theme.liquid")).unwrap(),
+        b"managed-theme\n"
     );
+    assert!(fixture.root.join("shopify.theme.toml").is_file());
     fixture.assert_zero_shopify();
 }
 

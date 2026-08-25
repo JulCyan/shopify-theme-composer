@@ -30,7 +30,7 @@ fn ready_evaluation(hash: &str) -> EvaluationEvidence {
             author: "Synthetic Author".to_owned(),
             version: "1.0.0".to_owned(),
             source_path: "src/config/settings_schema.json".to_owned(),
-            source_sha256: "fa429980d210a236a289562c09c66acc7bfe9de84a94ec36d561af233724681b"
+            source_sha256: "38484e4b5832f2fb73b805e5feb67c2b8c94889686cb2812fbee86ab764c5ebe"
                 .to_owned(),
         },
         review_intent: None,
@@ -438,8 +438,8 @@ fn normal_port_resolution_is_frozen_without_unique_probe() {
 fn three_plan_fixtures_are_byte_exact_and_nonlegacy() {
     let fixture = tempfile::tempdir().expect("create fixture root");
     let root = fixture.path();
-    let missing_hash = "fc8894706dfd40d714da67bcca25395c1504f657f77f7231e1ef89f6425f1c65";
-    let existing_hash = "f5afab72cfdf0ca7f5d5e5ed643e340b0e26f288a57102358f7fd010b584d485";
+    let missing_hash = "b2ed751b2d04e900ccffd250e0d78d76f767e7b180a872217669aa79a8d0af28";
+    let existing_hash = "801fa193252733ca3a79c155bec2e858c78a144e5948fb9fd1c3e8b31cc13d2f";
 
     let missing = DevPlan::from_input(plan_input(
         root,
@@ -542,7 +542,7 @@ fn three_plan_fixtures_are_byte_exact_and_nonlegacy() {
 #[test]
 fn plan_json_preserves_go_html_and_line_separator_escaping() {
     let root = Path::new("/synthetic/project&<edge>\u{2028}\u{2029}");
-    let hash = "fc8894706dfd40d714da67bcca25395c1504f657f77f7231e1ef89f6425f1c65";
+    let hash = "b2ed751b2d04e900ccffd250e0d78d76f767e7b180a872217669aa79a8d0af28";
     let plan = DevPlan::from_input(plan_input(
         root,
         hash,
@@ -566,7 +566,7 @@ fn plan_json_preserves_go_html_and_line_separator_escaping() {
 fn nonempty_theme_has_exact_field_order_and_command_position() {
     let fixture = tempfile::tempdir().expect("create fixture root");
     let root = fixture.path();
-    let hash = "fc8894706dfd40d714da67bcca25395c1504f657f77f7231e1ef89f6425f1c65";
+    let hash = "b2ed751b2d04e900ccffd250e0d78d76f767e7b180a872217669aa79a8d0af28";
     let mut input = plan_input(
         root,
         hash,
@@ -604,7 +604,7 @@ fn nonempty_theme_has_exact_field_order_and_command_position() {
 fn watch_timing_and_intent_cannot_rewrite_proven_composition() {
     let fixture = tempfile::tempdir().expect("create fixture root");
     let root = fixture.path();
-    let hash = "fc8894706dfd40d714da67bcca25395c1504f657f77f7231e1ef89f6425f1c65";
+    let hash = "b2ed751b2d04e900ccffd250e0d78d76f767e7b180a872217669aa79a8d0af28";
     let hydration = || {
         HydrationPlan::required(
             "example.myshopify.com",
@@ -647,7 +647,7 @@ fn watch_timing_and_intent_cannot_rewrite_proven_composition() {
 fn exact_human_order_and_buffered_failure_are_frozen() {
     let fixture = tempfile::tempdir().expect("create fixture root");
     let root = fixture.path();
-    let hash = "fc8894706dfd40d714da67bcca25395c1504f657f77f7231e1ef89f6425f1c65";
+    let hash = "b2ed751b2d04e900ccffd250e0d78d76f767e7b180a872217669aa79a8d0af28";
     let plan = DevPlan::from_input(plan_input(
         root,
         hash,
@@ -675,7 +675,7 @@ fn exact_human_order_and_buffered_failure_are_frozen() {
 fn overlay_evaluation_keeps_array_and_map_order_from_composition() {
     let fixture = tempfile::tempdir().expect("create fixture root");
     let root = fixture.path();
-    let hash = "fc8894706dfd40d714da67bcca25395c1504f657f77f7231e1ef89f6425f1c65";
+    let hash = "b2ed751b2d04e900ccffd250e0d78d76f767e7b180a872217669aa79a8d0af28";
     let mut evaluation = ready_evaluation(hash);
     evaluation.selected_files = vec!["templates/z.json".to_owned(), "templates/a.json".to_owned()];
     evaluation.patches = vec![PatchEvidence {

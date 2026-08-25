@@ -26,7 +26,7 @@
   "overlays": true,
   "overlay_status": "ready",
   "deliverable": true,
-  "materialized_root_sha256": "f5afab72cfdf0ca7f5d5e5ed643e340b0e26f288a57102358f7fd010b584d485",
+  "materialized_root_sha256": "801fa193252733ca3a79c155bec2e858c78a144e5948fb9fd1c3e8b31cc13d2f",
   "overlay_evaluation": {
     "schemaVersion": 2,
     "store": "alpha-store",
@@ -40,7 +40,7 @@
       "author": "Synthetic Author",
       "version": "1.0.0",
       "sourcePath": "src/config/settings_schema.json",
-      "sourceSha256": "fa429980d210a236a289562c09c66acc7bfe9de84a94ec36d561af233724681b"
+      "sourceSha256": "38484e4b5832f2fb73b805e5feb67c2b8c94889686cb2812fbee86ab764c5ebe"
     },
     "reviewIntent": null,
     "selectedFiles": [],
@@ -50,7 +50,7 @@
     "findings": [],
     "deliverable": true,
     "materializedRootHashAlgorithm": "theme-tree-sha256-v2",
-    "materializedRootSha256": "f5afab72cfdf0ca7f5d5e5ed643e340b0e26f288a57102358f7fd010b584d485"
+    "materializedRootSha256": "801fa193252733ca3a79c155bec2e858c78a144e5948fb9fd1c3e8b31cc13d2f"
   },
   "worktree_dev": false,
   "admin_json_protected": false,
