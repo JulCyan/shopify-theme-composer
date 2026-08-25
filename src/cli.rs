@@ -384,7 +384,10 @@ fn top_level_help_to_stdout(stdout: &mut impl Write, stderr: &mut impl Write) ->
 mod tests {
     use super::*;
     use crate::composition::materialize::MaterializationError;
-    use crate::composition::plan::{inspect_composition_with, tests::review_only_plan_fixture};
+    use crate::composition::plan::{
+        inspect_composition_with,
+        tests::{preliminary_valid_fixture, review_only_plan_fixture},
+    };
     use crate::external::git::RepositoryIdentity;
     use std::cell::RefCell;
     use std::fs;
@@ -515,7 +518,9 @@ mod tests {
 
     #[test]
     fn build_review_intent_reaches_composition_validation_unchanged() {
-        let fixture = tempfile::tempdir().expect("create CLI output fixture");
+        let fixture = preliminary_valid_fixture();
+        fs::write(fixture.path().join("overlays/manifest.json"), b"invalid")
+            .expect("write invalid manifest after valid preliminary inputs");
         let output = fixture.path().join(".runtime/review/alpha-store");
         let events = Rc::new(RefCell::new(Vec::new()));
         let mut stdout = TraceWriter::new("stdout", Rc::clone(&events));
@@ -524,7 +529,7 @@ mod tests {
             OsString::from("shopify-theme-composer"),
             OsString::from("build"),
             OsString::from("--root"),
-            OsString::from("/path-that-does-not-exist"),
+            fixture.path().as_os_str().to_owned(),
             OsString::from("--store"),
             OsString::from("alpha-store"),
             OsString::from("--out"),
@@ -540,6 +545,34 @@ mod tests {
         ));
         assert!(!stderr.text().contains("unexpected argument"));
         assert!(!output.exists());
+    }
+
+    #[test]
+    fn build_unknown_store_precedes_whitespace_review_intent() {
+        let fixture = preliminary_valid_fixture();
+        let output = fixture.path().join(".runtime/review/gamma-store");
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mut stdout = TraceWriter::new("stdout", Rc::clone(&events));
+        let mut stderr = TraceWriter::new("stderr", events);
+        let arguments = vec![
+            OsString::from("shopify-theme-composer"),
+            OsString::from("build"),
+            OsString::from("--root"),
+            fixture.path().as_os_str().to_owned(),
+            OsString::from("--store"),
+            OsString::from("gamma-store"),
+            OsString::from("--out"),
+            output.as_os_str().to_owned(),
+            OsString::from("--overlay-review-intent"),
+            OsString::from(" \t\n"),
+        ];
+
+        assert_eq!(run_from_with_io(arguments, &mut stdout, &mut stderr), 1);
+        assert!(stdout.text().is_empty());
+        assert!(stderr.text().contains("store-registry-invalid"));
+        assert!(!stderr.text().contains("overlay-review-intent-invalid"));
+        assert!(!fixture.path().join(".runtime").exists());
+        assert!(!fixture.path().join("dist").exists());
     }
 
     #[test]

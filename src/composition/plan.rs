@@ -305,7 +305,6 @@ where
     R: PatchObjectResolver,
     F: FnOnce(&Path) -> Result<(RepositoryIdentity, R), GitError>,
 {
-    let review_intent = normalize_review_intent(purpose, review_intent)?;
     let project = resolve_project_store(root, store)
         .map_err(|error| PlanError::new("store-registry-invalid", error.to_string()))?;
     let canonical_root = root
@@ -319,6 +318,7 @@ where
     validate_preliminary_root(&source_root, "source-layer-invalid")?;
     validate_preliminary_root(&store_root, "store-layer-invalid")?;
     let preliminary_store_json = preliminary_store_json(&store_root)?;
+    let review_intent = normalize_review_intent(purpose, review_intent)?;
     let partial = |error_code: &str| {
         common_evidence(
             &project,
@@ -1623,6 +1623,10 @@ pub(crate) mod tests {
         );
         write(root.path(), "overlays/assets/additive.js", b"overlay");
         root
+    }
+
+    pub(crate) fn preliminary_valid_fixture() -> tempfile::TempDir {
+        fixture()
     }
 
     fn valid_patch_registry() -> &'static [u8] {
@@ -3501,6 +3505,98 @@ esac
             assert_eq!(calls.get(), 0);
             assert!(!fixture.path().join(".runtime").exists());
             assert!(!fixture.path().join("dist").exists());
+        }
+    }
+
+    #[test]
+    fn project_store_and_preliminary_failures_precede_invalid_review_intent() {
+        for (store, purpose, intent) in [
+            ("gamma-store", CompositionPurpose::Build, " \t\n"),
+            ("../unsafe", CompositionPurpose::Build, " \t\n"),
+        ] {
+            let fixture = fixture();
+            let calls = Rc::new(Cell::new(0));
+            let observed = Rc::clone(&calls);
+
+            let error = inspect_composition_with_patch_resolver_and_intent(
+                fixture.path(),
+                store,
+                purpose,
+                Some(intent),
+                move |_| -> Result<(RepositoryIdentity, IdentityOnlyPatchResolver), GitError> {
+                    observed.set(observed.get() + 1);
+                    unreachable!("invalid store must prevent Git startup")
+                },
+            )
+            .expect_err("store validation must precede invalid review intent");
+
+            assert_eq!(error.category(), "store-registry-invalid", "store={store}");
+            assert_eq!(calls.get(), 0, "store={store}");
+            assert!(!fixture.path().join(".runtime").exists(), "store={store}");
+            assert!(!fixture.path().join("dist").exists(), "store={store}");
+        }
+
+        for (fault, purpose, intent, expected_category) in [
+            (
+                "theme",
+                CompositionPurpose::Build,
+                " \t\n",
+                "theme-identity-invalid",
+            ),
+            (
+                "source",
+                CompositionPurpose::Deploy,
+                "inspect non-local source fault",
+                "source-layer-invalid",
+            ),
+            (
+                "store",
+                CompositionPurpose::Build,
+                " \t\n",
+                "store-layer-invalid",
+            ),
+            (
+                "store-json",
+                CompositionPurpose::Deploy,
+                "inspect non-local store JSON fault",
+                "store-json-invalid",
+            ),
+        ] {
+            let fixture = fixture();
+            match fault {
+                "theme" => write(fixture.path(), "src/config/settings_schema.json", b"[]"),
+                "source" => write(fixture.path(), "src/unknown-root/file.txt", b"invalid"),
+                "store" => write(
+                    fixture.path(),
+                    "stores/alpha-store/unknown-root/file.txt",
+                    b"invalid",
+                ),
+                "store-json" => write(
+                    fixture.path(),
+                    "stores/alpha-store/templates/product.json",
+                    b"invalid",
+                ),
+                _ => unreachable!(),
+            }
+            let calls = Rc::new(Cell::new(0));
+            let observed = Rc::clone(&calls);
+
+            let error = inspect_composition_with_patch_resolver_and_intent(
+                fixture.path(),
+                "alpha-store",
+                purpose,
+                Some(intent),
+                move |_| -> Result<(RepositoryIdentity, IdentityOnlyPatchResolver), GitError> {
+                    observed.set(observed.get() + 1);
+                    unreachable!("preliminary failure must prevent Git startup")
+                },
+            )
+            .expect_err("preliminary validation must precede invalid review intent");
+
+            assert_eq!(error.category(), expected_category, "fault={fault}");
+            assert_eq!(calls.get(), 0, "fault={fault}");
+            assert!(!fixture.path().join(".runtime").exists(), "fault={fault}");
+            assert!(!fixture.path().join("dist").exists(), "fault={fault}");
         }
     }
 

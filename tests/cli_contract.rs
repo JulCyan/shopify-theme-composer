@@ -75,7 +75,13 @@ fn composition_commands_require_their_product_flags() {
     assert_eq!(check.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&check.stderr).contains("--store is required"));
 
-    let build = run(&["build", "--store", "alpha-store"]);
+    let build = run(&[
+        "build",
+        "--store",
+        "alpha-store",
+        "--overlay-review-intent",
+        "   ",
+    ]);
     assert_eq!(build.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&build.stderr).contains("--out is required"));
 }

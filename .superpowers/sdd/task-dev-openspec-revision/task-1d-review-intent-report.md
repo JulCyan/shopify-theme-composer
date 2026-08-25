@@ -241,3 +241,45 @@ git diff --check
 - `Cannot Claim`：任何真实 Shopify/auth/network/remote、Git push/merge/rebase、Preview、Publish 或 Live。
 - `Cannot Claim`：non-Unix runtime、kernel-linearizable CAS、crash/power-loss durability 与无法人工插入的 namespace races。
 - `Cannot Claim`：public-release readiness、LICENSE/third-party rights、最终脱敏审查或 repository public 状态。
+
+## Fix round 1/5 — 恢复审查意图错误顺序
+
+独立 review 结论为 `0 Critical / 1 Important`。I1 指出原实现把 review intent normalization 放在 plan 入口第一条语句，因而会用 `overlay-review-intent-invalid` 遮蔽已经冻结为更早发生的 project/store 与 preliminary 失败。修复保持 Task 1C2 顺序：project/store resolution、canonical roots、theme/source/store/store-JSON preliminary checks 完成后才 normalize intent；intent 仍早于 manifest selection、Git resolver/evidence、tree freeze 与 plan/output work。
+
+### Crossed-failure RED → GREEN
+
+- RED（production 未改）：plan crossed test 为 `0/1`，unknown store + whitespace intent 实际返回 `overlay-review-intent-invalid`，而不是 `store-registry-invalid`；public CLI crossed test 同样为 `0/1`。
+- 首次测试编译暴露 closure error type inference 不足，只补充测试闭包返回类型后取得上述真实 semantic RED；未借此修改 production。
+- GREEN：unknown/unsafe store 及 theme/source/store/store-JSON preliminary fault 分别保持其既有 category；valid preliminary + invalid manifest 时 whitespace/non-local intent 仍以 `overlay-review-intent-invalid` 优先。
+- 每个 crossed failure 都断言 resolver call count 为 `0`，且不创建 `.runtime` 或 `dist`。
+- CLI public path 覆盖 unknown store priority 与 valid-preliminary/invalid-manifest priority；required `--out` 仍在 composition 前获胜。
+
+### Positional mutation
+
+两个 mutant 均用 `apply_patch` 注入并在观察真实失败后恢复，`2/2` killed，`0` survived：
+
+1. too early：把 normalization 移回第一条语句；crossed plan killer `0/1`，unknown store 再次被 intent error 遮蔽。
+2. too late：把 normalization 移到 manifest selection 后；intent-before-manifest killer `0/1`，invalid manifest 抢先于 intent error。
+
+原 Task 1D 十二项 semantic mutation 的 exact focused restoration killers 也全部复跑：`7/7` tests PASS，覆盖 `12/12` 原 mutation contracts。未改变 intent eligibility、two views、current-frozen payload、review-only materialization 或 normal ready path。
+
+### Fix verification
+
+- Task 1D focused：plan `46/46`、evidence/review-evidence `21/21`、CLI unit `10/10`、materialize unit `52/52`、CLI contract `7/7`、materialization contract `10/10`；合计 `146/146`。
+- `cargo fmt --check`：PASS。
+- strict Clippy：PASS，0 warnings/errors。
+- full Rust：`259 passed; 0 failed`：lib 226、CLI contract 7、materialization contract 10、project contract 16。
+- Python black-box：`12 passed; 0 failed`。
+- Python differential runner：path normalization `2 passed`；optional frozen Go oracle 未设置，executable differential `2 skipped`。
+- cached OpenSpec actual version `1.7.0` strict validation：PASS，active OpenSpec tracked diff 为 0；未修改 checkbox。
+- `git diff --check`：PASS。
+- scoped count-only leak scan：6 buckets 全部 `0`；未打印任何匹配内容。
+
+本轮只修改 plan normalization 的位置与交叉顺序测试；没有修改 eligibility、materialization production、Task 1E、dev、OpenSpec checkbox 或 remote behavior。目标 commit message 为 `fix(composition): 恢复审查意图错误顺序`。
+
+### Fix Cannot Claim
+
+- `Cannot Claim`：Go/Rust executable differential；`SHOPIFY_THEME_COMPOSER_GO_ORACLE` 未设置，两个 oracle tests 实际 skip。
+- `Cannot Claim`：Task 1E、dev、deploy、readback、backfill、Connector、OpenSpec sync/archive 或 Task 1 整体完成。
+- `Cannot Claim`：任何真实 Shopify/auth/network/remote、Git push/merge/rebase、Preview、Publish 或 Live。
+- `Cannot Claim`：public-release readiness、LICENSE/third-party rights、最终脱敏审查或 repository public 状态。
