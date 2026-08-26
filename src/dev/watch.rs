@@ -834,15 +834,17 @@ fn append_metadata_root(root: &Path, current: &Path, stream: &mut Vec<u8>) -> Re
         .map_err(|_| format!("watch input escaped root: {}", current.display()))?;
     let modified = metadata
         .modified()
-        .map_err(|error| format!("read watch input mtime {}: {error}", current.display()))?
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_err(|_| {
-            format!(
-                "watch input mtime precedes Unix epoch: {}",
-                current.display()
-            )
-        })?
-        .as_nanos();
+        .map_err(|error| format!("read watch input mtime {}: {error}", current.display()))?;
+    let modified = match modified.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(duration) => i128::try_from(duration.as_nanos()),
+        Err(error) => i128::try_from(error.duration().as_nanos()).map(|nanos| -nanos),
+    }
+    .map_err(|_| {
+        format!(
+            "watch input mtime is outside the signed nanosecond range: {}",
+            current.display()
+        )
+    })?;
     let relative = relative
         .to_str()
         .ok_or_else(|| format!("watch input path is not UTF-8: {}", current.display()))?
@@ -2436,6 +2438,30 @@ mod tests {
     }
 
     #[test]
+    fn metadata_signature_preserves_signed_pre_epoch_nanoseconds() {
+        let fixture = tempfile::tempdir().expect("create negative mtime fixture");
+        let source = fixture.path().join("source");
+        let source_file = write(&source, "before.txt", b"x");
+        let before_epoch = SystemTime::UNIX_EPOCH
+            .checked_sub(Duration::from_nanos(5))
+            .expect("construct pre-epoch timestamp");
+        if let Err(error) = File::options()
+            .write(true)
+            .open(&source_file)
+            .expect("open negative mtime fixture")
+            .set_times(FileTimes::new().set_modified(before_epoch))
+        {
+            eprintln!("filesystem does not support pre-epoch mtime: {error}");
+            return;
+        }
+
+        let observed = metadata_signature_stream(std::slice::from_ref(&source))
+            .expect("metadata signature preserves signed mtime");
+        let expected = format!("{}/before.txt|1|-5\n", source.display());
+        assert_eq!(observed, expected.as_bytes());
+    }
+
+    #[test]
     fn watch_duration_defaults_are_exact_and_positive_values_are_preserved() {
         assert_eq!(
             normalize_watch_durations(0, -1),
@@ -3725,6 +3751,132 @@ IMPORTANT: The contents of this file are auto-generated.
     }
 
     #[test]
+    fn blocked_path_missing_from_snapshot_clears_without_decision_or_recheck_and_rebuilds() {
+        let runtime_path = "templates/missing.json";
+        let mut engine = WatchEngine::new(
+            BTreeMap::new(),
+            Vec::new(),
+            b"stable".to_vec(),
+            Duration::ZERO,
+        );
+        engine.install_decision(&RuntimeDecision {
+            status: DecisionStatus::Blocked,
+            runtime_path: runtime_path.to_owned(),
+            source_path: None,
+            source_sha256: None,
+            change_kind: ChangeKind::Modify,
+            reason: "owner_not_found".to_owned(),
+            owner: None,
+        });
+        engine.pending = true;
+        engine.blocked_recheck_pending = true;
+
+        let mut operations = RecordingWatchOperations::default();
+        operations
+            .captures
+            .extend([Ok(BTreeMap::new()), Ok(BTreeMap::new())]);
+        operations.signatures.push_back(Ok(b"stable".to_vec()));
+        operations.rechecks.push_back(Ok(RuntimeDecision {
+            status: DecisionStatus::Blocked,
+            runtime_path: runtime_path.to_owned(),
+            source_path: None,
+            source_sha256: None,
+            change_kind: ChangeKind::Modify,
+            reason: "owner_not_found".to_owned(),
+            owner: None,
+        }));
+        operations.rebuilds.push_back(Ok(WatchBuildSuccess {
+            owners: Vec::new(),
+            warning: None,
+        }));
+
+        let TickDisposition::Continue(events) = engine.tick(Duration::ZERO, &mut operations) else {
+            panic!("missing blocked path must remain recoverable");
+        };
+
+        assert_eq!(
+            operations.trace,
+            ["capture", "signature", "rebuild", "capture"],
+            "a blocked path absent from the successful snapshot bypasses decision and recheck"
+        );
+        assert!(engine.blocked_paths().is_empty());
+        assert!(!engine.pending());
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, WatchEventType::Rebuild);
+    }
+
+    #[test]
+    fn consecutive_recheck_batches_begin_new_owner_authority_generations() {
+        let runtime_path = "templates/product.json";
+        let changed = snapshot(runtime_path, br#"{"value":1}"#);
+        let mut operations = RecordingWatchOperations::default();
+        operations
+            .captures
+            .extend(std::iter::repeat_n(Ok(changed.clone()), 5));
+        operations.decisions.push_back(RuntimeDecision {
+            status: DecisionStatus::Blocked,
+            runtime_path: runtime_path.to_owned(),
+            source_path: None,
+            source_sha256: None,
+            change_kind: ChangeKind::Create,
+            reason: "owner_not_found".to_owned(),
+            owner: None,
+        });
+        operations.signatures.extend([
+            Ok(b"batch-one".to_vec()),
+            Ok(b"batch-one".to_vec()),
+            Ok(b"batch-two".to_vec()),
+            Ok(b"batch-two".to_vec()),
+        ]);
+        operations.rechecks.extend([
+            Ok(RuntimeDecision {
+                status: DecisionStatus::Blocked,
+                runtime_path: runtime_path.to_owned(),
+                source_path: None,
+                source_sha256: None,
+                change_kind: ChangeKind::Modify,
+                reason: "owner_not_found".to_owned(),
+                owner: None,
+            }),
+            Ok(RuntimeDecision {
+                status: DecisionStatus::Noop,
+                runtime_path: runtime_path.to_owned(),
+                source_path: None,
+                source_sha256: None,
+                change_kind: ChangeKind::Modify,
+                reason: "bytes_equal".to_owned(),
+                owner: None,
+            }),
+        ]);
+        operations.rebuilds.push_back(Ok(WatchBuildSuccess {
+            owners: Vec::new(),
+            warning: None,
+        }));
+        let mut engine = WatchEngine::new(
+            BTreeMap::new(),
+            Vec::new(),
+            b"initial".to_vec(),
+            Duration::from_millis(10),
+        );
+
+        engine.tick(Duration::ZERO, &mut operations);
+        engine.tick(Duration::from_millis(10), &mut operations);
+        assert_eq!(engine.blocked_paths(), [runtime_path]);
+        engine.tick(Duration::from_millis(20), &mut operations);
+        let final_tick = engine.tick(Duration::from_millis(30), &mut operations);
+
+        assert_eq!(
+            operations.observed_recheck_generations,
+            [1, 2],
+            "each signature-triggered recheck batch starts fresh owner authority"
+        );
+        assert!(engine.blocked_paths().is_empty());
+        assert!(!engine.pending());
+        assert!(matches!(final_tick, TickDisposition::Continue(_)));
+        assert!(operations.trace.iter().any(|event| event == "rebuild"));
+    }
+
+    #[test]
     fn recheck_owner_refresh_error_is_once_per_batch_recoverable_and_keeps_blocks() {
         let changed = BTreeMap::from([
             (
@@ -4189,6 +4341,8 @@ IMPORTANT: The contents of this file are auto-generated.
     #[derive(Default)]
     struct RecordingWatchOperations {
         trace: Vec<String>,
+        recheck_generation: usize,
+        observed_recheck_generations: Vec<usize>,
         captures:
             std::collections::VecDeque<Result<BTreeMap<String, RuntimeJsonFile>, WatchFailure>>,
         decisions: std::collections::VecDeque<RuntimeDecision>,
@@ -4212,11 +4366,17 @@ IMPORTANT: The contents of this file are auto-generated.
             self.decisions.pop_front().expect("configured decision")
         }
 
+        fn begin_recheck(&mut self) {
+            self.recheck_generation += 1;
+        }
+
         fn recheck(
             &mut self,
             runtime_path: &str,
             _owner: Option<&MaterializedOwner>,
         ) -> Result<RuntimeDecision, WatchFailure> {
+            self.observed_recheck_generations
+                .push(self.recheck_generation);
             self.trace.push(format!("recheck:{runtime_path}"));
             self.rechecks.pop_front().expect("configured recheck")
         }
