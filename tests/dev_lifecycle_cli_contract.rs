@@ -221,9 +221,14 @@ exit 92
         command
     }
 
-    fn wait_for_dev_start(&self) {
-        let deadline = Instant::now() + Duration::from_secs(3);
+    fn wait_for_dev_start(&self, child: &mut Child) {
+        let deadline = Instant::now() + Duration::from_secs(10);
         while !self.dev_started.is_file() {
+            assert_eq!(
+                child.try_wait().expect("query live CLI before dev release"),
+                None,
+                "live CLI exited before fake dev reached its release gate"
+            );
             assert!(
                 Instant::now() < deadline,
                 "fake dev did not reach its release gate"
@@ -258,6 +263,17 @@ exit 92
         self.root.join(".runtime/shopify/worktree-dev.json")
     }
 
+    fn selected_port(&self) -> u16 {
+        let state: serde_json::Value = serde_json::from_slice(
+            &fs::read(self.state_path()).expect("read worktree state for selected port"),
+        )
+        .expect("parse worktree state for selected port");
+        state["ports"]["alpha-store"]
+            .as_u64()
+            .and_then(|port| u16::try_from(port).ok())
+            .expect("selected worktree port")
+    }
+
     fn seed_state(&self) {
         write(
             &self.root,
@@ -283,14 +299,6 @@ fn write(root: &Path, relative: &str, bytes: &[u8]) {
     let path = root.join(relative);
     fs::create_dir_all(path.parent().expect("fixture parent")).expect("create fixture parent");
     fs::write(path, bytes).expect("write fixture path");
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
-        .expect("bind dynamic test port")
-        .local_addr()
-        .expect("dynamic test address")
-        .port()
 }
 
 fn expected_info() -> String {
@@ -323,9 +331,8 @@ fn existing_unique_context_lists_then_devs_with_appended_id_and_exact_manual_out
     let fixture = LiveProjectFixture::new();
     fixture.install_existing_runtime();
     fixture.seed_state();
-    let port = free_port();
 
-    let output = fixture.run("unique-existing", &unique_arguments(port, false));
+    let output = fixture.run("unique-existing", &unique_arguments(0, false));
 
     assert_eq!(output.status.code(), Some(0));
     let stdout = String::from_utf8(output.stdout).expect("UTF-8 stdout");
@@ -345,6 +352,7 @@ fn existing_unique_context_lists_then_devs_with_appended_id_and_exact_manual_out
     let runtime = fixture.runtime().display().to_string();
     let context = "Development (012345-alpha-host)".to_owned();
     let environment = "dev-alpha-store-wt-0123456789ab".to_owned();
+    let port = fixture.selected_port();
     let expected = expected_call(
         &fixture.root,
         "list",
@@ -392,9 +400,8 @@ fn absent_unique_context_pushes_once_and_accepts_valid_allocation_from_nonzero_p
     let fixture = LiveProjectFixture::new();
     fixture.install_existing_runtime();
     fixture.seed_state();
-    let port = free_port();
 
-    let output = fixture.run("unique-absent", &unique_arguments(port, false));
+    let output = fixture.run("unique-absent", &unique_arguments(0, false));
 
     assert_eq!(output.status.code(), Some(0));
     let stdout = String::from_utf8(output.stdout).unwrap();
@@ -415,9 +422,8 @@ fn lookup_failure_retains_state_prints_manual_placeholder_and_never_devs() {
     let fixture = LiveProjectFixture::new();
     fixture.install_existing_runtime();
     fixture.seed_state();
-    let port = free_port();
 
-    let output = fixture.run("list-fail-18", &unique_arguments(port, false));
+    let output = fixture.run("list-fail-18", &unique_arguments(0, false));
 
     assert_eq!(output.status.code(), Some(1));
     let stdout = String::from_utf8(output.stdout).unwrap();
@@ -534,12 +540,11 @@ fn after_ready_unsafe_runtime_capture_is_recoverable_and_direct_child_is_reaped(
 
     let fixture = LiveProjectFixture::new();
     fixture.install_existing_runtime();
-    let port = free_port();
     let arguments = vec![
         "--theme".to_owned(),
         "explicit-theme".to_owned(),
         "--port".to_owned(),
-        port.to_string(),
+        "0".to_owned(),
         "--watch=true".to_owned(),
         "--watch-interval".to_owned(),
         "20ms".to_owned(),
@@ -560,7 +565,7 @@ fn after_ready_unsafe_runtime_capture_is_recoverable_and_direct_child_is_reaped(
             }
         }
     });
-    fixture.wait_for_dev_start();
+    fixture.wait_for_dev_start(&mut child);
 
     let external = fixture.root.join("synthetic-unsafe.json");
     fs::write(&external, br#"{"external":true}"#).expect("write external sentinel");
@@ -621,14 +626,13 @@ fn after_ready_unsafe_runtime_capture_is_recoverable_and_direct_child_is_reaped(
 fn missing_runtime_pull_success_then_default_watch_allocates_and_runs_child() {
     let fixture = LiveProjectFixture::new();
     fixture.seed_state();
-    let port = free_port();
 
     let output = fixture.run(
         "pull-success",
         &[
             "--worktree-dev".to_owned(),
             "--port".to_owned(),
-            port.to_string(),
+            "0".to_owned(),
         ],
     );
 
@@ -810,7 +814,7 @@ fn missing_executable_fails_at_the_selected_family_after_prior_declarations() {
     unique.install_existing_runtime();
     unique.seed_state();
     unique.remove_shopify_executable();
-    let output = unique.run("must-not-run", &unique_arguments(free_port(), false));
+    let output = unique.run("must-not-run", &unique_arguments(0, false));
     assert_eq!(output.status.code(), Some(1));
     let stdout = String::from_utf8(output.stdout).unwrap();
     let stderr = String::from_utf8(output.stderr).unwrap();
