@@ -21,7 +21,11 @@ mod orchestrate;
 #[cfg(unix)]
 mod prepare;
 #[cfg(unix)]
+mod supervisor;
+#[cfg(unix)]
 mod theme_toml;
+#[cfg(unix)]
+mod watch;
 #[cfg(unix)]
 mod worktree_port;
 #[cfg(unix)]

@@ -82,9 +82,9 @@ struct BuildArguments {
 
 /// Runs the process-facing CLI and returns its required exit status.
 pub fn run() -> i32 {
-    let stdout = io::stdout();
-    let stderr = io::stderr();
-    run_from_with_io(std::env::args_os(), &mut stdout.lock(), &mut stderr.lock())
+    let mut stdout = io::stdout();
+    let mut stderr = io::stderr();
+    run_from_with_io(std::env::args_os(), &mut stdout, &mut stderr)
 }
 
 fn run_from_with_io<I, O, E>(arguments: I, stdout: &mut O, stderr: &mut E) -> i32
@@ -154,6 +154,8 @@ fn run_dev(arguments: DevArguments, stdout: &mut impl Write, stderr: &mut impl W
     let dry_run = options.dry_run;
     let json = options.json;
     let watch = options.watch;
+    let watch_interval = options.watch_interval;
+    let watch_debounce = options.watch_debounce;
     let result = run_dev_boundary(options, PlatformSupport::current(), |options| {
         #[cfg(unix)]
         {
@@ -196,7 +198,7 @@ fn run_dev(arguments: DevArguments, stdout: &mut impl Write, stderr: &mut impl W
         Ok(plan) => {
             #[cfg(unix)]
             {
-                match run_dev_lifecycle(plan, watch, stdout) {
+                match run_dev_lifecycle(plan, watch, watch_interval, watch_debounce, stdout) {
                     Ok(()) => 0,
                     Err(error) => {
                         let _ = writeln!(stderr, "error: {error}");

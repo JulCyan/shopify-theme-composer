@@ -887,7 +887,7 @@ fn os_bytes(value: &std::ffi::OsStr) -> &[u8] {
 }
 
 #[cfg(unix)]
-pub(super) fn ensure_same_metadata(
+pub(crate) fn ensure_same_metadata(
     before: &Metadata,
     after: &Metadata,
 ) -> Result<(), &'static str> {

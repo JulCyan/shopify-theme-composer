@@ -619,14 +619,14 @@ struct OutputTarget {
 
 #[cfg(unix)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum IdentityKind {
+pub(crate) enum IdentityKind {
     Directory,
     File,
 }
 
 #[cfg(unix)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Identity {
+pub(crate) struct Identity {
     device: u64,
     inode: u64,
     mode: u32,
@@ -635,7 +635,7 @@ struct Identity {
 
 #[cfg(unix)]
 impl Identity {
-    fn capture(metadata: &Metadata, expected: IdentityKind) -> Result<Self, String> {
+    pub(crate) fn capture(metadata: &Metadata, expected: IdentityKind) -> Result<Self, String> {
         if metadata.is_symlink() {
             return Err("symlink is forbidden".to_owned());
         }
@@ -660,7 +660,7 @@ impl Identity {
         })
     }
 
-    fn verify(self, metadata: &Metadata, expected: IdentityKind) -> Result<(), String> {
+    pub(crate) fn verify(self, metadata: &Metadata, expected: IdentityKind) -> Result<(), String> {
         let current = Self::capture(metadata, expected)?;
         if current != self {
             return Err("filesystem identity or mode changed".to_owned());
@@ -668,7 +668,11 @@ impl Identity {
         Ok(())
     }
 
-    fn verify_object(self, metadata: &Metadata, expected: IdentityKind) -> Result<(), String> {
+    pub(crate) fn verify_object(
+        self,
+        metadata: &Metadata,
+        expected: IdentityKind,
+    ) -> Result<(), String> {
         let current = Self::capture(metadata, expected)?;
         if current.device != self.device || current.inode != self.inode || current.kind != self.kind
         {
@@ -2308,7 +2312,11 @@ fn ensure_capability_directory(
 }
 
 #[cfg(unix)]
-fn open_capability_directory(root: &Dir, relative: &Path, context: &str) -> Result<Dir, String> {
+pub(crate) fn open_capability_directory(
+    root: &Dir,
+    relative: &Path,
+    context: &str,
+) -> Result<Dir, String> {
     let mut directory = root
         .try_clone()
         .map_err(|error| format!("clone {context} capability: {error}"))?;
@@ -4723,7 +4731,7 @@ fn rename_noreplace(parent: &ParentContext, old: &OsStr, new: &OsStr) -> io::Res
 }
 
 #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
-fn rename_noreplace_between(
+pub(crate) fn rename_noreplace_between(
     old_directory: &Dir,
     old: &Path,
     new_directory: &Dir,
@@ -4754,7 +4762,7 @@ fn rename_noreplace(_parent: &ParentContext, _old: &OsStr, _new: &OsStr) -> io::
     unix,
     not(any(target_vendor = "apple", target_os = "linux", target_os = "android"))
 ))]
-fn rename_noreplace_between(
+pub(crate) fn rename_noreplace_between(
     _old_directory: &Dir,
     _old: &Path,
     _new_directory: &Dir,

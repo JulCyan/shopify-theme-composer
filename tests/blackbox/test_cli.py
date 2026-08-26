@@ -937,12 +937,12 @@ class DevLifecycleCliBlackBoxTests(unittest.TestCase):
             ).is_file()
         )
 
-    def test_missing_runtime_pull_success_then_default_watch_fails_before_lifecycle_remote(
+    def test_missing_runtime_pull_success_then_default_watch_allocates_and_runs_child(
         self,
     ) -> None:
         self.sandbox.environment["COMPOSER_FAKE_SHOPIFY_SCENARIO"] = "pull-success"
         self.sandbox.seed_v2_worktree_state()
-        self.expected_shopify_calls = 1
+        self.expected_shopify_calls = 3
 
         completed = self.sandbox.run(
             "dev",
@@ -956,8 +956,10 @@ class DevLifecycleCliBlackBoxTests(unittest.TestCase):
         )
 
         calls = self.sandbox.shopify_calls()
-        self.assertEqual([call["argv"][1] for call in calls], ["pull"])
-        self.assertEqual(completed.returncode, 1)
+        self.assertEqual(
+            [call["argv"][1] for call in calls], ["pull", "list", "dev"]
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
         hydration = completed.stdout.index("runtime hydration:")
         pull = completed.stdout.index("fake-pull-stdout\n")
         plan = completed.stdout.index("dev plan for alpha-store:")
@@ -965,11 +967,13 @@ class DevLifecycleCliBlackBoxTests(unittest.TestCase):
         self.assertLess(hydration, pull)
         self.assertLess(pull, plan)
         self.assertLess(plan, target)
-        self.assertNotIn("resolving isolated Development theme:", completed.stdout)
+        resolving = completed.stdout.index("resolving isolated Development theme:")
+        self.assertLess(target, resolving)
         self.assertIn("fake-pull-stderr\n", completed.stderr)
-        self.assertIn("dev-watch-deferred", completed.stderr)
-        for family in ("list", "push", "dev", "delete"):
-            self.assertNotIn(family, [call["argv"][1] for call in calls])
+        self.assertIn("fake-list-stderr\n", completed.stderr)
+        self.assertIn("fake-dev-stderr\n", completed.stderr)
+        self.assertNotIn("fake-push-stderr\n", completed.stderr)
+        self.assertNotIn("delete", [call["argv"][1] for call in calls])
         runtime = self.sandbox.root / ".runtime" / "shopify" / "alpha-store"
         self.assertTrue((runtime / "assets" / "pulled.txt").is_file())
         self.assertTrue((runtime / "layout" / "theme.liquid").is_file())

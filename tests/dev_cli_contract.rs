@@ -77,7 +77,7 @@ stores:
         write_cli_fixture(
             &fake_bin,
             "shopify",
-            b"#!/bin/sh\nprintf 'unexpected shopify call' >> \"$FAKE_SHOPIFY_LOG\"\nexit 97\n",
+            b"#!/bin/sh\nif [ \"$FAKE_SHOPIFY_SCENARIO\" = \"dev-success\" ] && [ \"$2\" = \"dev\" ]; then\n  printf 'CALL\\tdev\\n' >> \"$FAKE_SHOPIFY_LOG\"\n  printf 'fake-dev-stdout\\n'\n  printf 'fake-dev-stderr\\n' >&2\n  exit 0\nfi\nprintf 'unexpected shopify call' >> \"$FAKE_SHOPIFY_LOG\"\nexit 97\n",
         );
         #[cfg(unix)]
         {
@@ -94,6 +94,10 @@ stores:
     }
 
     fn run(&self, extra: &[&str]) -> Output {
+        self.run_with_scenario(extra, None)
+    }
+
+    fn run_with_scenario(&self, extra: &[&str], scenario: Option<&str>) -> Output {
         let mut command = Command::new(BINARY);
         command.args(["dev", "--root"]);
         command.arg(&self.root);
@@ -104,6 +108,9 @@ stores:
             format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", self.fake_bin.display()),
         );
         command.env("FAKE_SHOPIFY_LOG", &self.shopify_log);
+        if let Some(scenario) = scenario {
+            command.env("FAKE_SHOPIFY_SCENARIO", scenario);
+        }
         command.output().expect("CLI binary should run")
     }
 
@@ -426,24 +433,25 @@ fn public_missing_live_preserves_positive_pull_exit_after_flushed_declaration() 
 }
 
 #[test]
-fn public_existing_watch_flushes_exact_plan_and_target_before_failing_closed() {
+fn public_existing_watch_flushes_exact_plan_and_target_before_starting_and_reaping_child() {
     let fixture = CliProjectFixture::new();
     write_cli_fixture(&fixture.runtime(), "assets/unmanaged.js", b"unmanaged\n");
 
-    let output = fixture.run(&[]);
+    let output = fixture.run_with_scenario(&[], Some("dev-success"));
 
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(0));
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
         format!(
             "dev plan for alpha-store: runtime={} environment=dev-alpha-store overlays=true remote_write=true\n\
-dev target: store=alpha-store role=development environment=dev-alpha-store context= worktree= theme= port=9292 remote_write=true publish=false nodelete=true theme_editor_sync=true runtime_json_sync=true\n",
+dev target: store=alpha-store role=development environment=dev-alpha-store context= worktree= theme= port=9292 remote_write=true publish=false nodelete=true theme_editor_sync=true runtime_json_sync=true\n\
+fake-dev-stdout\n",
             fixture.runtime().display()
         ),
         "stderr={stderr}"
     );
-    assert!(stderr.contains("dev-watch-deferred"), "{stderr}");
+    assert_eq!(stderr, "fake-dev-stderr\n");
     assert_eq!(
         fs::read(fixture.runtime().join("assets/unmanaged.js")).unwrap(),
         b"unmanaged\n"
@@ -452,5 +460,8 @@ dev target: store=alpha-store role=development environment=dev-alpha-store conte
         fs::read(fixture.runtime().join("layout/theme.liquid")).unwrap(),
         b"managed-theme\n"
     );
-    fixture.assert_zero_shopify();
+    assert_eq!(
+        fs::read_to_string(&fixture.shopify_log).unwrap(),
+        "CALL\tdev\n"
+    );
 }

@@ -1,18 +1,49 @@
 #![cfg(unix)]
 
 use std::fs;
+use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, ChildStdin, Command, Output, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 const BINARY: &str = env!("CARGO_BIN_EXE_shopify-theme-composer");
+
+struct DevReleaseGuard {
+    stdin: Option<ChildStdin>,
+}
+
+impl DevReleaseGuard {
+    fn new(stdin: ChildStdin) -> Self {
+        Self { stdin: Some(stdin) }
+    }
+
+    fn release(&mut self) {
+        let mut stdin = self.stdin.take().expect("fake dev release is single-use");
+        stdin.write_all(b"release\n").expect("release fake dev");
+        stdin.flush().expect("flush fake dev release");
+    }
+}
+
+impl Drop for DevReleaseGuard {
+    fn drop(&mut self) {
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = stdin.write_all(b"release after test failure\n");
+            let _ = stdin.flush();
+        }
+    }
+}
 
 struct LiveProjectFixture {
     _temp: tempfile::TempDir,
     root: PathBuf,
     bin: PathBuf,
     log: PathBuf,
+    dev_started: PathBuf,
+    list_started: PathBuf,
 }
 
 impl LiveProjectFixture {
@@ -99,6 +130,10 @@ case "$family" in
     ;;
   list)
     printf 'fake-list-stderr\n' >&2
+    if [ "$FAKE_SHOPIFY_SCENARIO" = "initial-unsafe-wait" ]; then
+      : > "$FAKE_LIST_STARTED"
+      IFS= read -r _
+    fi
     if [ "$FAKE_SHOPIFY_SCENARIO" = "list-fail-18" ]; then
       printf 'list-captured-hidden'
       exit 18
@@ -119,6 +154,10 @@ case "$family" in
   dev)
     printf 'fake-dev-stdout\n'
     printf 'fake-dev-stderr\n' >&2
+    if [ "$FAKE_SHOPIFY_SCENARIO" = "watch-wait" ]; then
+      : > "$FAKE_DEV_STARTED"
+      IFS= read -r _
+    fi
     if [ "$FAKE_SHOPIFY_SCENARIO" = "dev-exit-23" ]; then exit 23; fi
     exit 0
     ;;
@@ -134,15 +173,35 @@ exit 92
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
             .expect("make fake executable runnable");
 
+        let dev_started = temp.path().join("fake-dev-started");
+        let list_started = temp.path().join("fake-list-started");
         Self {
             root,
             bin,
             log: temp.path().join("shopify.log"),
+            dev_started,
+            list_started,
             _temp: temp,
         }
     }
 
     fn run(&self, scenario: &str, extra: &[String]) -> Output {
+        self.command(scenario, extra)
+            .output()
+            .expect("run live CLI")
+    }
+
+    fn spawn(&self, scenario: &str, extra: &[String]) -> Child {
+        let mut command = self.command(scenario, extra);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn live CLI")
+    }
+
+    fn command(&self, scenario: &str, extra: &[String]) -> Command {
         let mut command = Command::new(BINARY);
         command
             .args(["dev", "--root"])
@@ -155,9 +214,40 @@ exit 92
             )
             .env("FAKE_SHOPIFY_LOG", &self.log)
             .env("FAKE_SHOPIFY_SCENARIO", scenario)
+            .env("FAKE_DEV_STARTED", &self.dev_started)
+            .env("FAKE_LIST_STARTED", &self.list_started)
             .env("SHOPIFY_CLI_AGENT_INFO", "poison-info")
             .env("SHOPIFY_CLI_AGENT_IDS", "poison-ids");
-        command.output().expect("run live CLI")
+        command
+    }
+
+    fn wait_for_dev_start(&self) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !self.dev_started.is_file() {
+            assert!(
+                Instant::now() < deadline,
+                "fake dev did not reach its release gate"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn wait_for_list_start(&self, child: &mut Child) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !self.list_started.is_file() {
+            assert_eq!(
+                child
+                    .try_wait()
+                    .expect("query live CLI before list release"),
+                None,
+                "live CLI exited before fake list reached its release gate"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "fake list did not reach its release gate"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn runtime(&self) -> PathBuf {
@@ -355,7 +445,7 @@ fn lookup_failure_retains_state_prints_manual_placeholder_and_never_devs() {
 }
 
 #[test]
-fn watch_true_fails_after_local_declaration_with_zero_remote_and_ignores_legacy_sentinel() {
+fn watch_true_allocates_after_local_declaration_starts_child_and_ignores_legacy_sentinel() {
     let fixture = LiveProjectFixture::new();
     fixture.install_existing_runtime();
     let legacy = fixture.root.join(".shopify/dev-context.json");
@@ -364,22 +454,22 @@ fn watch_true_fails_after_local_declaration_with_zero_remote_and_ignores_legacy_
         ".shopify/dev-context.json",
         b"corrupt legacy sentinel\n",
     );
-    let port = free_port();
+    let output = fixture.run("unique-absent", &unique_arguments(0, true));
 
-    let output = fixture.run("must-not-run", &unique_arguments(port, true));
-
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
     let stdout = String::from_utf8(output.stdout).unwrap();
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stdout.contains("runtime_json_sync=true\n"));
-    assert!(stderr.contains("dev-watch-deferred"));
-    assert!(!fixture.log.exists());
-    assert_eq!(fs::read(&legacy).unwrap(), b"corrupt legacy sentinel\n");
-    assert!(fixture.state_path().is_file());
-    assert!(fixture.root.join("shopify.theme.toml").is_file());
-
-    let retry = fixture.run("unique-existing", &unique_arguments(port, false));
-    assert_eq!(retry.status.code(), Some(0));
+    assert!(stdout.contains("development theme resolved: id=424242"));
+    assert!(stderr.contains("fake-list-stderr\n"));
+    assert!(stderr.contains("fake-push-stderr\n"));
+    assert!(stderr.contains("fake-dev-stderr\n"));
     assert_eq!(
         fixture
             .log()
@@ -389,10 +479,146 @@ fn watch_true_fails_after_local_declaration_with_zero_remote_and_ignores_legacy_
         ["list", "push", "dev"]
     );
     assert_eq!(fs::read(&legacy).unwrap(), b"corrupt legacy sentinel\n");
+    assert!(fixture.state_path().is_file());
+    assert!(fixture.root.join("shopify.theme.toml").is_file());
 }
 
 #[test]
-fn missing_runtime_pull_success_then_default_watch_fails_before_lifecycle_remote() {
+fn initial_unsafe_runtime_after_allocation_fails_readiness_with_zero_dev_child() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = LiveProjectFixture::new();
+    fixture.install_existing_runtime();
+    fixture.seed_state();
+    let mut child = fixture.spawn("initial-unsafe-wait", &unique_arguments(0, true));
+    let mut release = DevReleaseGuard::new(child.stdin.take().expect("piped CLI stdin"));
+    fixture.wait_for_list_start(&mut child);
+
+    let external = fixture.root.join("synthetic-initial-unsafe.json");
+    fs::write(&external, br#"{"external":true}"#).expect("write external sentinel");
+    let unsafe_runtime = fixture.runtime().join("templates/unsafe.json");
+    symlink(&external, &unsafe_runtime).expect("install pre-readiness runtime symlink");
+    release.release();
+    let output = child.wait_with_output().expect("wait and reap CLI process");
+
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8(output.stdout).expect("UTF-8 stdout");
+    let stderr = String::from_utf8(output.stderr).expect("UTF-8 stderr");
+    assert!(stdout.contains("runtime_json_sync=true\n"), "{stdout}");
+    assert!(
+        stdout.contains("development theme resolved: id=004242"),
+        "{stdout}"
+    );
+    assert!(
+        stderr.contains("dev-watch-runtime-capture-unsafe")
+            && stderr.contains("templates/unsafe.json"),
+        "{stderr}"
+    );
+    assert_eq!(
+        fixture
+            .log()
+            .lines()
+            .filter_map(|line| line.strip_prefix("CALL\t"))
+            .collect::<Vec<_>>(),
+        ["list"],
+        "readiness failure must stop before the direct dev child"
+    );
+    assert!(fixture.state_path().is_file());
+    assert!(fixture.root.join("shopify.theme.toml").is_file());
+    assert_eq!(fs::read(&external).unwrap(), br#"{"external":true}"#);
+}
+
+#[test]
+fn after_ready_unsafe_runtime_capture_is_recoverable_and_direct_child_is_reaped() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = LiveProjectFixture::new();
+    fixture.install_existing_runtime();
+    let port = free_port();
+    let arguments = vec![
+        "--theme".to_owned(),
+        "explicit-theme".to_owned(),
+        "--port".to_owned(),
+        port.to_string(),
+        "--watch=true".to_owned(),
+        "--watch-interval".to_owned(),
+        "20ms".to_owned(),
+        "--watch-debounce".to_owned(),
+        "20ms".to_owned(),
+    ];
+    let mut child = fixture.spawn("watch-wait", &arguments);
+    let mut release = DevReleaseGuard::new(child.stdin.take().expect("piped CLI stdin"));
+    let stderr = child.stderr.take().expect("piped CLI stderr");
+    let (stderr_lines, observed_lines) = mpsc::channel();
+    let stderr_reader = thread::spawn(move || {
+        for line in BufReader::new(stderr).lines() {
+            if stderr_lines
+                .send(line.expect("read fake CLI stderr"))
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    fixture.wait_for_dev_start();
+
+    let external = fixture.root.join("synthetic-unsafe.json");
+    fs::write(&external, br#"{"external":true}"#).expect("write external sentinel");
+    let unsafe_runtime = fixture.runtime().join("templates/unsafe.json");
+    symlink(&external, &unsafe_runtime).expect("install after-ready runtime symlink");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut stderr = Vec::new();
+    let mut observed_error = false;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let Ok(line) = observed_lines.recv_timeout(remaining) else {
+            break;
+        };
+        observed_error =
+            line.contains("watch: rebuild failed:") && line.contains("templates/unsafe.json");
+        stderr.push(line);
+        if observed_error {
+            break;
+        }
+    }
+    assert_eq!(
+        child.try_wait().expect("query running CLI"),
+        None,
+        "recoverable watcher capture error must not terminate the direct child"
+    );
+
+    release.release();
+    let output = child.wait_with_output().expect("wait and reap CLI process");
+    stderr_reader.join().expect("join CLI stderr reader");
+    stderr.extend(observed_lines.try_iter());
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).expect("UTF-8 stdout");
+    assert!(
+        observed_error && stderr.iter().any(|line| line == "fake-dev-stderr"),
+        "stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert_eq!(
+        fixture
+            .log()
+            .lines()
+            .filter_map(|line| line.strip_prefix("CALL\t"))
+            .collect::<Vec<_>>(),
+        ["dev"]
+    );
+    assert_eq!(fs::read(&external).unwrap(), br#"{"external":true}"#);
+    assert!(
+        !fixture
+            .root
+            .join("stores/alpha-store/templates/unsafe.json")
+            .exists()
+    );
+}
+
+#[test]
+fn missing_runtime_pull_success_then_default_watch_allocates_and_runs_child() {
     let fixture = LiveProjectFixture::new();
     fixture.seed_state();
     let port = free_port();
@@ -406,7 +632,7 @@ fn missing_runtime_pull_success_then_default_watch_fails_before_lifecycle_remote
         ],
     );
 
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(0));
     let stdout = String::from_utf8(output.stdout).expect("UTF-8 stdout");
     let stderr = String::from_utf8(output.stderr).expect("UTF-8 stderr");
     let hydration = stdout
@@ -422,22 +648,22 @@ fn missing_runtime_pull_success_then_default_watch_fails_before_lifecycle_remote
         .find("dev target: store=alpha-store")
         .expect("final target declaration");
     assert!(hydration < pull && pull < plan && plan < target, "{stdout}");
-    assert!(!stdout.contains("resolving isolated Development theme:"));
+    let resolving = stdout
+        .find("resolving isolated Development theme:")
+        .expect("allocation declaration");
+    assert!(target < resolving, "{stdout}");
     assert!(stderr.contains("fake-pull-stderr\n"));
-    assert!(stderr.contains("dev-watch-deferred"));
-    assert!(!stderr.contains("fake-list-stderr"));
+    assert!(stderr.contains("fake-list-stderr\n"));
     assert!(!stderr.contains("fake-push-stderr"));
-    assert!(!stderr.contains("fake-dev-stderr"));
+    assert!(stderr.contains("fake-dev-stderr\n"));
 
     let log = fixture.log();
     let families = log
         .lines()
         .filter_map(|line| line.strip_prefix("CALL\t"))
         .collect::<Vec<_>>();
-    assert_eq!(families, ["pull"]);
-    for forbidden in ["list", "push", "dev", "delete"] {
-        assert!(!families.contains(&forbidden));
-    }
+    assert_eq!(families, ["pull", "list", "dev"]);
+    assert!(!families.contains(&"delete"));
     assert!(fixture.runtime().join("assets/pulled.txt").is_file());
     assert!(fixture.runtime().join("layout/theme.liquid").is_file());
     assert!(fixture.root.join("shopify.theme.toml").is_file());

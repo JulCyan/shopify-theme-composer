@@ -7,15 +7,22 @@ use crate::external::shopify::{
     resolve_existing_development_theme, run_list, run_push, spawn_dev,
 };
 
-use super::{DevError, DevPlan, render_dev_live_declaration};
+use super::supervisor::{self, ChildResult};
+use super::watch::{PreparedWatch, WatchSettings, prepare_watch};
+use super::{DevError, DevPlan, GoDuration, render_dev_live_declaration};
 
 trait LifecycleOperations {
     fn list(&mut self, command: &ListCommand) -> io::Result<Output>;
     fn push(&mut self, command: &PushCommand) -> io::Result<Output>;
     fn run_dev(&mut self, command: &DevCommand) -> io::Result<ExitStatus>;
+    fn prepare_watch(&mut self, plan: &DevPlan, settings: WatchSettings) -> Result<(), DevError>;
+    fn run_watched_dev(&mut self, command: &DevCommand) -> Result<ChildResult, DevError>;
 }
 
-struct ProductionLifecycleOperations;
+#[derive(Default)]
+struct ProductionLifecycleOperations {
+    prepared_watch: Option<PreparedWatch>,
+}
 
 impl LifecycleOperations for ProductionLifecycleOperations {
     fn list(&mut self, command: &ListCommand) -> io::Result<Output> {
@@ -29,15 +36,68 @@ impl LifecycleOperations for ProductionLifecycleOperations {
     fn run_dev(&mut self, command: &DevCommand) -> io::Result<ExitStatus> {
         spawn_dev(command)?.wait()
     }
+
+    fn prepare_watch(&mut self, plan: &DevPlan, settings: WatchSettings) -> Result<(), DevError> {
+        self.prepared_watch = Some(prepare_watch(plan, settings)?);
+        Ok(())
+    }
+
+    fn run_watched_dev(&mut self, command: &DevCommand) -> Result<ChildResult, DevError> {
+        let prepared = self.prepared_watch.take().ok_or_else(|| {
+            DevError::new(
+                "dev-watch-readiness-missing",
+                "watch supervisor started without a proven initial runtime capture",
+            )
+        })?;
+        supervisor::run(command, prepared)
+    }
 }
 
-pub(crate) fn run(plan: DevPlan, watch: bool, stdout: &mut impl Write) -> Result<(), DevError> {
-    run_with_operations(plan, watch, stdout, &mut ProductionLifecycleOperations)
+pub(crate) fn run(
+    plan: DevPlan,
+    watch: bool,
+    watch_interval: GoDuration,
+    watch_debounce: GoDuration,
+    stdout: &mut impl Write,
+) -> Result<(), DevError> {
+    run_with_watch_operations(
+        plan,
+        watch,
+        WatchSettings {
+            interval: watch_interval,
+            debounce: watch_debounce,
+        },
+        stdout,
+        &mut ProductionLifecycleOperations::default(),
+    )
 }
 
+#[cfg(test)]
 fn run_with_operations<O>(
     plan: DevPlan,
     watch: bool,
+    stdout: &mut impl Write,
+    operations: &mut O,
+) -> Result<(), DevError>
+where
+    O: LifecycleOperations,
+{
+    run_with_watch_operations(
+        plan,
+        watch,
+        WatchSettings {
+            interval: GoDuration::from_nanos(500_000_000),
+            debounce: GoDuration::from_nanos(300_000_000),
+        },
+        stdout,
+        operations,
+    )
+}
+
+fn run_with_watch_operations<O>(
+    plan: DevPlan,
+    watch: bool,
+    watch_settings: WatchSettings,
     stdout: &mut impl Write,
     operations: &mut O,
 ) -> Result<(), DevError>
@@ -49,13 +109,6 @@ where
         render_dev_live_declaration(&plan, watch).as_bytes(),
         "live dev declaration",
     )?;
-    if watch {
-        return Err(DevError::new(
-            "dev-watch-deferred",
-            "live watch orchestration remains deferred; retry with --watch=false until the watcher slice is implemented",
-        ));
-    }
-
     let project_root = project_root(&plan)?;
     let command = if plan.development_theme_command.is_empty() {
         DevCommand::new(
@@ -148,24 +201,35 @@ cleanup is manual; stopping dev does not delete the theme: {}\n",
         )
     };
 
-    let status = operations.run_dev(&command).map_err(|error| {
-        DevError::new(
-            "dev-shopify-start-failed",
-            format!("start or wait for Shopify theme dev: {error}"),
+    let child = if watch {
+        operations.prepare_watch(&plan, watch_settings)?;
+        operations.run_watched_dev(&command)?
+    } else {
+        let status = operations.run_dev(&command).map_err(|error| {
+            DevError::new(
+                "dev-shopify-start-failed",
+                format!("start or wait for Shopify theme dev: {error}"),
+            )
+        })?;
+        ChildResult::from_status(status)
+    };
+    finish_child(child)
+}
+
+fn finish_child(child: ChildResult) -> Result<(), DevError> {
+    match child {
+        ChildResult::Exited(0) => Ok(()),
+        ChildResult::Exited(code) => Err(DevError::new(
+            "dev-shopify-exited",
+            format!("Shopify theme dev exited with status {code}"),
         )
-    })?;
-    if status.success() {
-        return Ok(());
+        .with_exit_code(code)),
+        ChildResult::Signaled => Err(DevError::new(
+            "dev-shopify-exited",
+            "Shopify theme dev terminated without an exit code",
+        )),
+        ChildResult::Internal(context) => Err(DevError::new("dev-shopify-start-failed", context)),
     }
-    let exit_code = status.code().unwrap_or(1);
-    Err(DevError::new(
-        "dev-shopify-exited",
-        status.code().map_or_else(
-            || "Shopify theme dev terminated without an exit code".to_owned(),
-            |code| format!("Shopify theme dev exited with status {code}"),
-        ),
-    )
-    .with_exit_code(exit_code))
 }
 
 fn project_root(plan: &DevPlan) -> Result<&Path, DevError> {
@@ -230,7 +294,11 @@ mod tests {
     use std::rc::Rc;
 
     use crate::composition::plan::tests::review_only_plan_fixture;
-    use crate::dev::{DevOptions, DevPlan, DevPlanInput, HydrationPlan, ProvenComposition};
+    use crate::dev::supervisor::ChildResult;
+    use crate::dev::watch::WatchSettings;
+    use crate::dev::{
+        DevError, DevOptions, DevPlan, DevPlanInput, HydrationPlan, ProvenComposition,
+    };
     use crate::external::shopify::{DevCommand, ListCommand, PushCommand};
 
     use super::{LifecycleOperations, run_with_operations};
@@ -342,6 +410,25 @@ mod tests {
         fn run_dev(&mut self, _command: &DevCommand) -> io::Result<ExitStatus> {
             self.events.borrow_mut().push("dev");
             self.dev.pop_front().expect("configured dev result")
+        }
+
+        fn prepare_watch(
+            &mut self,
+            _plan: &DevPlan,
+            _settings: WatchSettings,
+        ) -> Result<(), DevError> {
+            self.events.borrow_mut().push("watch-ready");
+            Ok(())
+        }
+
+        fn run_watched_dev(&mut self, _command: &DevCommand) -> Result<ChildResult, DevError> {
+            self.events.borrow_mut().push("signal-register");
+            self.events.borrow_mut().push("dev");
+            self.dev
+                .pop_front()
+                .expect("configured watched dev result")
+                .map(ChildResult::from_status)
+                .map_err(|error| DevError::new("dev-shopify-start-failed", error.to_string()))
         }
     }
 
@@ -485,16 +572,34 @@ cleanup is manual; stopping dev does not delete the theme: shopify theme delete 
     }
 
     #[test]
-    fn watch_fails_closed_after_target_flush_and_before_all_remote_families() {
+    fn watch_allocates_then_proves_readiness_registers_signals_and_starts_dev() {
         let events = Rc::new(RefCell::new(Vec::new()));
         let mut operations = RecordingOperations::new(events.clone());
+        operations.list.push_back(Ok(output(
+            0,
+            br#"[{"id":"004242","name":"Development (012345-alpha-host)","role":"development"}]"#,
+        )));
+        operations.dev.push_back(Ok(status(0)));
         let mut stdout = TraceWriter::new(events.clone());
 
-        let error = run_with_operations(plan(true, None), true, &mut stdout, &mut operations)
-            .expect_err("watch remains fail-closed until Task 7");
+        run_with_operations(plan(true, None), true, &mut stdout, &mut operations)
+            .expect("watch lifecycle starts after readiness");
 
-        assert_eq!(error.category(), "dev-watch-deferred");
-        assert_eq!(*events.borrow(), ["stdout-write", "stdout-flush"]);
+        assert_eq!(
+            *events.borrow(),
+            [
+                "stdout-write",
+                "stdout-flush",
+                "stdout-write",
+                "stdout-flush",
+                "list",
+                "stdout-write",
+                "stdout-flush",
+                "watch-ready",
+                "signal-register",
+                "dev",
+            ]
+        );
         assert!(
             String::from_utf8(stdout.bytes)
                 .unwrap()
