@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::fs::{self, File, Metadata};
-use std::io::Read;
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
 #[cfg(unix)]
@@ -17,7 +17,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
 use crate::composition::materialize::{MaterializationError, MaterializationOutcome, materialize};
-use crate::composition::plan::{CompositionPurpose, inspect_composition_for_purpose};
+use crate::composition::plan::{
+    CompositionPlan, CompositionPurpose, inspect_composition_for_purpose,
+};
 use crate::composition::tree::{
     HASH_ALGORITHM, TreeKind, freeze_tree, is_canonical_overlay_payload_path,
 };
@@ -29,7 +31,9 @@ use super::encoding::{RuntimeTrace, encode_with_runtime};
 use super::options::{
     DeployOptionError, ParsedFlagToken, bool_value, parse_flag_token, scalar_value, string_value,
 };
-use super::orchestrate::{DeployError, display_error, finish_runtime, join_optional};
+use super::orchestrate::{
+    DeployError, display_error, finish_runtime, join_optional, join_optional_error,
+};
 use super::runtime::{
     ArtifactOptions, ArtifactRole, ContentType, EvidenceEligibility, Run, Sensitivity,
     replace_lone_surrogate_escapes,
@@ -41,6 +45,99 @@ const CAPABILITY: &str = "deploy-plan";
 const REPORT_NAME: &str = "deploy-plan.json";
 const REPORT_LIMIT: u64 = 16 * 1024 * 1024;
 const EVALUATION_LIMIT: u64 = 8 * 1024 * 1024;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct FileIdentity {
+    device: u64,
+    inode: u64,
+    mode: u32,
+    size: u64,
+    mtime_seconds: i64,
+    mtime_nanoseconds: i64,
+    regular: bool,
+    symlink: bool,
+}
+
+impl FileIdentity {
+    #[cfg(unix)]
+    fn from_metadata(metadata: &fs::Metadata) -> Self {
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            mode: metadata.mode(),
+            size: metadata.size(),
+            mtime_seconds: metadata.mtime(),
+            mtime_nanoseconds: metadata.mtime_nsec(),
+            regular: metadata.is_file(),
+            symlink: metadata.file_type().is_symlink(),
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn from_metadata(metadata: &fs::Metadata) -> Self {
+        use std::time::UNIX_EPOCH;
+
+        let modified = metadata
+            .modified()
+            .ok()
+            .and_then(|value| value.duration_since(UNIX_EPOCH).ok());
+        Self {
+            device: 0,
+            inode: 0,
+            mode: u32::from(metadata.permissions().readonly()),
+            size: metadata.len(),
+            mtime_seconds: modified
+                .and_then(|value| i64::try_from(value.as_secs()).ok())
+                .unwrap_or_default(),
+            mtime_nanoseconds: modified
+                .map(|value| i64::from(value.subsec_nanos()))
+                .unwrap_or_default(),
+            regular: metadata.is_file(),
+            symlink: metadata.file_type().is_symlink(),
+        }
+    }
+
+    fn same_file_and_metadata(&self, other: &Self) -> bool {
+        self.device == other.device
+            && self.inode == other.inode
+            && self.mode == other.mode
+            && self.size == other.size
+            && self.mtime_seconds == other.mtime_seconds
+            && self.mtime_nanoseconds == other.mtime_nanoseconds
+    }
+}
+
+trait EvidenceReader: Read {
+    fn metadata_identity(&self) -> io::Result<FileIdentity>;
+}
+
+impl EvidenceReader for File {
+    fn metadata_identity(&self) -> io::Result<FileIdentity> {
+        self.metadata()
+            .map(|value| FileIdentity::from_metadata(&value))
+    }
+}
+
+trait EvidenceFilesystem {
+    type Reader: EvidenceReader;
+
+    fn lstat_identity(&self, target: &Path) -> io::Result<FileIdentity>;
+    fn open_reader(&self, target: &Path) -> io::Result<Self::Reader>;
+}
+
+struct RealEvidenceFilesystem;
+
+impl EvidenceFilesystem for RealEvidenceFilesystem {
+    type Reader = File;
+
+    fn lstat_identity(&self, target: &Path) -> io::Result<FileIdentity> {
+        fs::symlink_metadata(target).map(|value| FileIdentity::from_metadata(&value))
+    }
+
+    fn open_reader(&self, target: &Path) -> io::Result<Self::Reader> {
+        File::open(target)
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DeployPlanArguments {
@@ -459,6 +556,17 @@ pub fn parse_deploy_plan_arguments(
 pub fn run_deploy_plan_arguments(
     arguments: Vec<OsString>,
 ) -> Result<DeployArtifactOutput, DeployError> {
+    run_deploy_plan_arguments_with_materializer(arguments, |plan, target| materialize(plan, target))
+}
+
+fn run_deploy_plan_arguments_with_materializer<Materializer>(
+    arguments: Vec<OsString>,
+    materialize_theme: Materializer,
+) -> Result<DeployArtifactOutput, DeployError>
+where
+    Materializer:
+        FnOnce(&CompositionPlan, &Path) -> Result<MaterializationOutcome, MaterializationError>,
+{
     let arguments = parse_deploy_plan_arguments(arguments).map_err(display_error)?;
     let begun = begin_runtime(BeginRunOptions {
         root: arguments.root.clone(),
@@ -471,14 +579,15 @@ pub fn run_deploy_plan_arguments(
     let mut runtime = begun.run;
     let cannot_claim = with_runtime_path_limitation(begun.provenance.cannot_claim);
 
-    let (report, mut operation_error) = create_artifact(
+    let (report, mut operation_error) = create_artifact_with_materializer(
         &arguments.root,
         &arguments.store,
         &arguments.out,
         &mut runtime,
+        materialize_theme,
     );
     if let Some(stability_error) = validate_source_stable(&arguments.root, &runtime) {
-        operation_error = Some(join_optional(operation_error, stability_error));
+        operation_error = Some(join_optional_error(operation_error, stability_error));
     }
     let (trace, result_error) = finish_runtime(
         &mut runtime,
@@ -1471,12 +1580,7 @@ fn read_evaluation(
     let artifact = require_runtime_artifact(runtime, &relative, "evaluation")?;
     let target = root.join(&governance.evaluation_ref);
     reject_symlinks_below(root, &target)?;
-    let metadata =
-        fs::symlink_metadata(&target).map_err(|_| DeployError::new("inspect deploy evaluation"))?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(DeployError::new("deploy evaluation must be a regular file"));
-    }
-    let body = bounded_read(&target, EVALUATION_LIMIT)?;
+    let body = weak_read_with(&RealEvidenceFilesystem, &target, EVALUATION_LIMIT)?;
     if hex_digest(&body) != artifact.sha256()
         || i64::try_from(body.len()).ok() != Some(artifact.size_bytes())
         || artifact.sha256() != governance.evaluation_sha256
@@ -1938,42 +2042,13 @@ fn strong_read_registered(
 ) -> Result<Vec<u8>, DeployError> {
     #[cfg(unix)]
     {
-        let before = fs::symlink_metadata(target)
-            .map_err(|_| DeployError::new("inspect deploy evidence"))?;
-        if before.file_type().is_symlink() || !before.is_file() {
-            return Err(DeployError::new("deploy evidence must be a regular file"));
-        }
-        let mut file = File::open(target).map_err(|_| DeployError::new("open deploy evidence"))?;
-        let opened = file
-            .metadata()
-            .map_err(|_| DeployError::new("inspect opened deploy evidence"))?;
-        if !same_metadata(&before, &opened) {
-            return Err(DeployError::new("deploy evidence changed during open"));
-        }
-        let mut body = Vec::new();
-        file.by_ref()
-            .take(limit + 1)
-            .read_to_end(&mut body)
-            .map_err(|_| DeployError::new("read deploy evidence"))?;
-        if u64::try_from(body.len()).unwrap_or(u64::MAX) > limit {
-            return Err(DeployError::new("deploy report size is invalid"));
-        }
-        let after = fs::symlink_metadata(target)
-            .map_err(|_| DeployError::new("reinspect deploy evidence"))?;
-        let opened_after = file
-            .metadata()
-            .map_err(|_| DeployError::new("reinspect opened deploy evidence"))?;
-        if !same_metadata(&opened, &after) || !same_metadata(&opened, &opened_after) {
-            return Err(DeployError::new("deploy evidence changed during read"));
-        }
-        if hex_digest(&body) != artifact.sha256()
-            || i64::try_from(body.len()).ok() != Some(artifact.size_bytes())
-        {
-            return Err(DeployError::new(
-                "deploy report bytes do not match runtime manifest",
-            ));
-        }
-        Ok(body)
+        strong_read_registered_with(
+            &RealEvidenceFilesystem,
+            target,
+            limit,
+            artifact.sha256(),
+            artifact.size_bytes(),
+        )
     }
     #[cfg(not(unix))]
     {
@@ -1984,8 +2059,74 @@ fn strong_read_registered(
     }
 }
 
-fn bounded_read(target: &Path, limit: u64) -> Result<Vec<u8>, DeployError> {
-    let mut file = File::open(target).map_err(|_| DeployError::new("open runtime artifact"))?;
+fn strong_read_registered_with<FileSystem>(
+    filesystem: &FileSystem,
+    target: &Path,
+    limit: u64,
+    expected_sha256: &str,
+    expected_size: i64,
+) -> Result<Vec<u8>, DeployError>
+where
+    FileSystem: EvidenceFilesystem,
+{
+    let before = filesystem
+        .lstat_identity(target)
+        .map_err(|_| DeployError::new("inspect deploy evidence"))?;
+    if before.symlink || !before.regular {
+        return Err(DeployError::new("deploy evidence must be a regular file"));
+    }
+    let mut file = filesystem
+        .open_reader(target)
+        .map_err(|_| DeployError::new("open deploy evidence"))?;
+    let opened = file
+        .metadata_identity()
+        .map_err(|_| DeployError::new("inspect opened deploy evidence"))?;
+    if !before.same_file_and_metadata(&opened) {
+        return Err(DeployError::new("deploy evidence changed during open"));
+    }
+    let mut body = Vec::new();
+    file.by_ref()
+        .take(limit + 1)
+        .read_to_end(&mut body)
+        .map_err(|_| DeployError::new("read deploy evidence"))?;
+    if u64::try_from(body.len()).unwrap_or(u64::MAX) > limit {
+        return Err(DeployError::new("deploy report size is invalid"));
+    }
+    if hex_digest(&body) != expected_sha256 || i64::try_from(body.len()).ok() != Some(expected_size)
+    {
+        return Err(DeployError::new(
+            "deploy report bytes do not match runtime manifest",
+        ));
+    }
+    let after = filesystem
+        .lstat_identity(target)
+        .map_err(|_| DeployError::new("reinspect deploy evidence"))?;
+    let opened_after = file
+        .metadata_identity()
+        .map_err(|_| DeployError::new("reinspect opened deploy evidence"))?;
+    if !opened.same_file_and_metadata(&after) || !opened.same_file_and_metadata(&opened_after) {
+        return Err(DeployError::new("deploy evidence changed during read"));
+    }
+    Ok(body)
+}
+
+fn weak_read_with<FileSystem>(
+    filesystem: &FileSystem,
+    target: &Path,
+    limit: u64,
+) -> Result<Vec<u8>, DeployError>
+where
+    FileSystem: EvidenceFilesystem,
+{
+    let identity = filesystem
+        .lstat_identity(target)
+        .map_err(|_| DeployError::new("deploy evaluation must be a regular file"))?;
+    if identity.symlink || !identity.regular {
+        return Err(DeployError::new("deploy evaluation must be a regular file"));
+    }
+    let mut file = filesystem
+        .open_reader(target)
+        .map_err(|_| DeployError::new("open runtime artifact"))?;
     let mut body = Vec::new();
     file.by_ref()
         .take(limit + 1)
@@ -1995,16 +2136,6 @@ fn bounded_read(target: &Path, limit: u64) -> Result<Vec<u8>, DeployError> {
         return Err(DeployError::new("runtime artifact size is invalid"));
     }
     Ok(body)
-}
-
-#[cfg(unix)]
-fn same_metadata(left: &Metadata, right: &Metadata) -> bool {
-    left.dev() == right.dev()
-        && left.ino() == right.ino()
-        && left.mode() == right.mode()
-        && left.size() == right.size()
-        && left.mtime() == right.mtime()
-        && left.mtime_nsec() == right.mtime_nsec()
 }
 
 fn normal_segments(path: &Path) -> Result<Vec<&str>, DeployError> {
@@ -2047,12 +2178,17 @@ fn full_sha256(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn create_artifact(
+fn create_artifact_with_materializer<Materializer>(
     root: &Path,
     store: &str,
     out: &Path,
     runtime: &mut Run,
-) -> (DeployArtifactReport, Option<DeployError>) {
+    materialize_theme: Materializer,
+) -> (DeployArtifactReport, Option<DeployError>)
+where
+    Materializer:
+        FnOnce(&CompositionPlan, &Path) -> Result<MaterializationOutcome, MaterializationError>,
+{
     let plan = match inspect_composition_for_purpose(root, store, CompositionPurpose::Deploy) {
         Ok(plan) => plan,
         Err(error) => return (empty_report(), Some(display_error(error))),
@@ -2062,7 +2198,8 @@ fn create_artifact(
     } else {
         plan.repository().project_root.join(out)
     };
-    let (outcome, cleanup_warning, operation_error) = match materialize(&plan, &artifact_root) {
+    let (outcome, cleanup_warning, operation_error) = match materialize_theme(&plan, &artifact_root)
+    {
         Ok(outcome) => (outcome, None, None),
         Err(error) => {
             let context = error.to_string();
@@ -2445,6 +2582,372 @@ fn go_lossy_utf8(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::io::{self, Cursor};
+    use std::process::Command;
+    use std::rc::Rc;
+
+    struct ScriptedFilesystem {
+        events: Rc<RefCell<Vec<&'static str>>>,
+        lstats: RefCell<VecDeque<io::Result<FileIdentity>>>,
+        reader: RefCell<Option<ScriptedReader>>,
+    }
+
+    struct ScriptedReader {
+        events: Rc<RefCell<Vec<&'static str>>>,
+        body: Cursor<Vec<u8>>,
+        stats: RefCell<VecDeque<io::Result<FileIdentity>>>,
+        read_recorded: bool,
+    }
+
+    impl Read for ScriptedReader {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if !self.read_recorded {
+                self.events.borrow_mut().push("read");
+                self.read_recorded = true;
+            }
+            self.body.read(buffer)
+        }
+    }
+
+    impl EvidenceReader for ScriptedReader {
+        fn metadata_identity(&self) -> io::Result<FileIdentity> {
+            self.events.borrow_mut().push("stat");
+            self.stats
+                .borrow_mut()
+                .pop_front()
+                .expect("scripted reader stat")
+        }
+    }
+
+    impl EvidenceFilesystem for ScriptedFilesystem {
+        type Reader = ScriptedReader;
+
+        fn lstat_identity(&self, _target: &Path) -> io::Result<FileIdentity> {
+            self.events.borrow_mut().push("lstat");
+            self.lstats
+                .borrow_mut()
+                .pop_front()
+                .expect("scripted lstat")
+        }
+
+        fn open_reader(&self, _target: &Path) -> io::Result<Self::Reader> {
+            self.events.borrow_mut().push("open");
+            self.reader
+                .borrow_mut()
+                .take()
+                .ok_or_else(|| io::Error::other("scripted reader already opened"))
+        }
+    }
+
+    fn scripted_filesystem(
+        body: &[u8],
+        lstats: Vec<FileIdentity>,
+        stats: Vec<FileIdentity>,
+    ) -> ScriptedFilesystem {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        ScriptedFilesystem {
+            events: Rc::clone(&events),
+            lstats: RefCell::new(lstats.into_iter().map(Ok).collect()),
+            reader: RefCell::new(Some(ScriptedReader {
+                events,
+                body: Cursor::new(body.to_vec()),
+                stats: RefCell::new(stats.into_iter().map(Ok).collect()),
+                read_recorded: false,
+            })),
+        }
+    }
+
+    fn file_identity(inode: u64, mode: u32, size: u64, mtime_nsec: i64) -> FileIdentity {
+        FileIdentity {
+            device: 7,
+            inode,
+            mode,
+            size,
+            mtime_seconds: 11,
+            mtime_nanoseconds: mtime_nsec,
+            regular: true,
+            symlink: false,
+        }
+    }
+
+    #[test]
+    fn strong_reader_checks_registered_bytes_before_post_read_identity() {
+        let body = b"synthetic report";
+        let stable = file_identity(9, 0o100644, body.len() as u64, 13);
+        let replaced = file_identity(10, 0o100600, body.len() as u64, 17);
+        let filesystem = scripted_filesystem(
+            body,
+            vec![stable.clone(), replaced],
+            vec![stable.clone(), stable],
+        );
+
+        let error = strong_read_registered_with(
+            &filesystem,
+            Path::new("report.json"),
+            1024,
+            &"0".repeat(64),
+            body.len() as i64,
+        )
+        .expect_err("registered hash mismatch must win before post-read probes");
+
+        assert!(
+            error
+                .to_string()
+                .contains("bytes do not match runtime manifest")
+        );
+        assert_eq!(
+            *filesystem.events.borrow(),
+            ["lstat", "open", "stat", "read"]
+        );
+    }
+
+    #[test]
+    fn strong_reader_rejects_each_replacement_window_and_metadata_only_drift() {
+        let body = b"synthetic report";
+        let sha = hex_digest(body);
+        let stable = file_identity(9, 0o100644, body.len() as u64, 13);
+        let replaced = file_identity(10, 0o100644, body.len() as u64, 13);
+        let mode_drift = file_identity(9, 0o100600, body.len() as u64, 13);
+
+        let cases = [
+            (
+                "open replacement",
+                vec![stable.clone()],
+                vec![replaced.clone()],
+                vec!["lstat", "open", "stat"],
+            ),
+            (
+                "path replacement after read",
+                vec![stable.clone(), replaced.clone()],
+                vec![stable.clone(), stable.clone()],
+                vec!["lstat", "open", "stat", "read", "lstat", "stat"],
+            ),
+            (
+                "opened inode replacement after read",
+                vec![stable.clone(), stable.clone()],
+                vec![stable.clone(), replaced.clone()],
+                vec!["lstat", "open", "stat", "read", "lstat", "stat"],
+            ),
+            (
+                "mode-only drift",
+                vec![stable.clone(), mode_drift],
+                vec![stable.clone(), stable.clone()],
+                vec!["lstat", "open", "stat", "read", "lstat", "stat"],
+            ),
+        ];
+
+        for (name, lstats, stats, expected_events) in cases {
+            let filesystem = scripted_filesystem(body, lstats, stats);
+            let error = strong_read_registered_with(
+                &filesystem,
+                Path::new("report.json"),
+                1024,
+                &sha,
+                body.len() as i64,
+            )
+            .expect_err(name);
+            assert!(
+                error.to_string().contains("changed during"),
+                "{name}: {error}"
+            );
+            assert_eq!(*filesystem.events.borrow(), expected_events, "{name}");
+        }
+    }
+
+    #[test]
+    fn weak_evaluation_reader_stops_after_lstat_open_and_bounded_read() {
+        let body = b"synthetic evaluation";
+        let stable = file_identity(9, 0o100644, body.len() as u64, 13);
+        let filesystem = scripted_filesystem(body, vec![stable], Vec::new());
+
+        let actual = weak_read_with(&filesystem, Path::new("evaluation.json"), 1024)
+            .expect("weak evaluation read");
+
+        assert_eq!(actual, body);
+        assert_eq!(*filesystem.events.borrow(), ["lstat", "open", "read"]);
+    }
+
+    #[test]
+    fn strong_and_weak_readers_stop_at_their_bounded_read_limit() {
+        let body = b"12345";
+        let stable = file_identity(9, 0o100644, body.len() as u64, 13);
+        let strong = scripted_filesystem(
+            body,
+            vec![stable.clone(), stable.clone()],
+            vec![stable.clone(), stable.clone()],
+        );
+        let strong_error = strong_read_registered_with(
+            &strong,
+            Path::new("report.json"),
+            4,
+            &hex_digest(body),
+            body.len() as i64,
+        )
+        .expect_err("strong reader must reject limit plus one");
+        assert!(strong_error.to_string().contains("report size"));
+        assert_eq!(*strong.events.borrow(), ["lstat", "open", "stat", "read"]);
+
+        let weak = scripted_filesystem(body, vec![stable], Vec::new());
+        let weak_error = weak_read_with(&weak, Path::new("evaluation.json"), 4)
+            .expect_err("weak reader must reject limit plus one");
+        assert!(weak_error.to_string().contains("artifact size"));
+        assert_eq!(*weak.events.borrow(), ["lstat", "open", "read"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn published_cleanup_keeps_artifact_and_evidence_but_finishes_failed() {
+        let (_fixture, root) = initialized_deploy_fixture();
+
+        let output = run_deploy_plan_arguments_with_materializer(
+            vec![
+                OsString::from("--root"),
+                root.as_os_str().to_owned(),
+                OsString::from("--store"),
+                OsString::from("alpha-store"),
+                OsString::from("--out"),
+                OsString::from("dist/alpha-store"),
+                OsString::from("--run-id"),
+                OsString::from("cleanup-warning"),
+                OsString::from("--json"),
+            ],
+            |plan, target| {
+                let outcome = materialize(plan, target)?;
+                Err(MaterializationError::PublishedCleanup {
+                    outcome: Box::new(outcome),
+                    context: "synthetic retained cleanup object".to_owned(),
+                    guidance: "inspect the synthetic recovery path".to_owned(),
+                    recovery_paths: vec![root.join("dist/.synthetic-retained")],
+                })
+            },
+        )
+        .expect("run cleanup-injected deploy plan");
+
+        assert!(output.report.artifact_published);
+        assert!(
+            output
+                .report
+                .cleanup_warning
+                .as_deref()
+                .is_some_and(|warning| { warning.contains("materialize cleanup after commit") })
+        );
+        assert!(output.result_error.as_ref().is_some_and(|error| {
+            error
+                .to_string()
+                .contains("materialize cleanup after commit")
+        }));
+        assert_eq!(
+            output.result_error.as_ref().map(DeployError::exit_code),
+            Some(1)
+        );
+        let merged: serde_json::Value =
+            serde_json::from_str(&output.machine_json).expect("cleanup merged JSON");
+        assert_eq!(merged["artifact_published"], true);
+        assert!(
+            merged["cleanup_warning"]
+                .as_str()
+                .is_some_and(|warning| warning.contains("materialize cleanup after commit"))
+        );
+        assert!(root.join("dist/alpha-store/layout/theme.liquid").is_file());
+        let runtime = Run::load(&root, CAPABILITY, "alpha-store", "cleanup-warning")
+            .expect("load cleanup runtime");
+        assert_eq!(runtime.status(), "failed");
+        assert_eq!(runtime.artifacts().len(), 2);
+        let error = read_evidence(
+            &root,
+            "alpha-store",
+            Path::new(".runtime/deploy-plan/alpha-store/cleanup-warning/reports/deploy-plan.json"),
+        )
+        .expect_err("failed cleanup runtime cannot be consumed as succeeded evidence");
+        assert!(error.to_string().contains("status"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn theme_root_scan_failure_precedes_evaluation_write_but_still_finalizes_report() {
+        let (_fixture, root) = initialized_deploy_fixture();
+        let output = run_deploy_plan_arguments_with_materializer(
+            vec![
+                OsString::from("--root"),
+                root.as_os_str().to_owned(),
+                OsString::from("--store"),
+                OsString::from("alpha-store"),
+                OsString::from("--out"),
+                OsString::from("dist/alpha-store"),
+                OsString::from("--run-id"),
+                OsString::from("theme-root-failure"),
+                OsString::from("--json"),
+            ],
+            |plan, target| {
+                let outcome = materialize(plan, target)?;
+                let retained = target.with_extension("synthetic-retained");
+                fs::rename(target, &retained).expect("retain committed artifact directory");
+                fs::write(target, b"synthetic non-directory").expect("replace artifact with file");
+                Ok(outcome)
+            },
+        )
+        .expect("run theme-root failure deploy plan");
+
+        assert!(output.report.artifact_published);
+        assert_eq!(output.report.overlay_governance.schema_version, 0);
+        assert!(output.result_error.is_some());
+        let runtime = Run::load(&root, CAPABILITY, "alpha-store", "theme-root-failure")
+            .expect("load theme-root failure runtime");
+        assert_eq!(runtime.status(), "failed");
+        assert_eq!(runtime.artifacts().len(), 1);
+        assert_eq!(runtime.artifacts()[0].path(), "reports/deploy-plan.json");
+        assert!(
+            !runtime
+                .path()
+                .join("evaluations")
+                .try_exists()
+                .expect("inspect absent evaluation directory")
+        );
+    }
+
+    #[cfg(unix)]
+    fn initialized_deploy_fixture() -> (tempfile::TempDir, PathBuf) {
+        let fixture = tempfile::tempdir().expect("deploy fixture");
+        let root = fixture.path().join("project");
+        copy_fixture_tree(
+            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/minimal-project"),
+            &root,
+        );
+        fs::write(root.join(".gitignore"), b".runtime/\ndist/\n")
+            .expect("write deploy fixture ignore rules");
+        run_local_git(&root, &["init", "--quiet"]);
+        run_local_git(&root, &["config", "user.name", "Example Author"]);
+        run_local_git(&root, &["config", "user.email", "dev@example.com"]);
+        run_local_git(&root, &["add", "."]);
+        run_local_git(&root, &["commit", "--quiet", "-m", "test fixture"]);
+        (fixture, root)
+    }
+
+    #[cfg(unix)]
+    fn run_local_git(root: &Path, arguments: &[&str]) {
+        let status = Command::new("git")
+            .args(arguments)
+            .current_dir(root)
+            .status()
+            .expect("run local fixture Git");
+        assert!(status.success(), "local fixture Git failed: {arguments:?}");
+    }
+
+    #[cfg(unix)]
+    fn copy_fixture_tree(source: &Path, destination: &Path) {
+        fs::create_dir_all(destination).expect("create cleanup fixture destination");
+        for entry in fs::read_dir(source).expect("read cleanup fixture") {
+            let entry = entry.expect("read cleanup fixture entry");
+            let target = destination.join(entry.file_name());
+            if entry.file_type().expect("cleanup fixture type").is_dir() {
+                copy_fixture_tree(&entry.path(), &target);
+            } else {
+                fs::copy(entry.path(), target).expect("copy cleanup fixture file");
+            }
+        }
+    }
 
     #[cfg(unix)]
     #[test]

@@ -27,33 +27,43 @@ const CAPABILITY: &str = "deploy";
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DeployError {
     context: String,
-    exit_code: i32,
+    discovered_exit_code: Option<i32>,
 }
 
 impl DeployError {
     pub(crate) fn new(context: impl Into<String>) -> Self {
         Self {
             context: context.into(),
-            exit_code: 1,
+            discovered_exit_code: None,
         }
     }
 
     pub(crate) fn with_exit_code(context: impl Into<String>, exit_code: Option<i32>) -> Self {
         Self {
             context: context.into(),
-            exit_code: exit_code.filter(|code| *code > 0).unwrap_or(1),
+            discovered_exit_code: exit_code.filter(|code| *code > 0),
         }
     }
 
     pub(crate) fn join(self, next: impl fmt::Display) -> Self {
         Self {
             context: format!("{}\n{}", self.context, next),
-            exit_code: self.exit_code,
+            discovered_exit_code: self.discovered_exit_code,
+        }
+    }
+
+    fn join_error(self, next: Self) -> Self {
+        Self {
+            context: format!("{}\n{}", self.context, next.context),
+            discovered_exit_code: self.discovered_exit_code.or(next.discovered_exit_code),
         }
     }
 
     pub const fn exit_code(&self) -> i32 {
-        self.exit_code
+        match self.discovered_exit_code {
+            Some(code) => code,
+            None => 1,
+        }
     }
 }
 
@@ -448,5 +458,33 @@ pub(crate) fn join_optional(existing: Option<DeployError>, next: impl fmt::Displ
     match existing {
         Some(error) => error.join(next),
         None => DeployError::new(next),
+    }
+}
+
+pub(crate) fn join_optional_error(existing: Option<DeployError>, next: DeployError) -> DeployError {
+    match existing {
+        Some(error) => error.join_error(next),
+        None => next,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_join_uses_first_discoverable_positive_exit_code() {
+        let generic = DeployError::new("generic creator failure");
+        let coded_23 = DeployError::with_exit_code("first child failure", Some(23));
+        let coded_17 = DeployError::with_exit_code("second child failure", Some(17));
+
+        let joined = join_optional_error(Some(generic), coded_23);
+        assert_eq!(joined.exit_code(), 23);
+        let joined = join_optional_error(Some(joined), coded_17);
+        assert_eq!(joined.exit_code(), 23);
+        assert_eq!(
+            join_optional(Some(joined), "finalizer failure").exit_code(),
+            23
+        );
     }
 }

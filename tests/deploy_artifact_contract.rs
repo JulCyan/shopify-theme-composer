@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -51,14 +51,35 @@ if IFS= read -r ignored; then stdin_state=data; else stdin_state=eof; fi
 call=$(wc -l < "$tool_dir/git-log" | tr -d ' ')
 case "$*" in
   *" rev-parse HEAD")
-    if [ "${FAKE_POST_DRIFT:-}" = "1" ] && [ "$call" = "8" ]; then
+    if [ "${FAKE_POST_REV_ERROR:-}" = "1" ] && [ "$call" = "8" ]; then
+      exit 23
+    elif [ "${FAKE_POST_NONCANONICAL:-}" = "1" ] && [ "$call" = "8" ]; then
+      printf '%s\n' 'not-a-canonical-revision'
+    elif [ "${FAKE_POST_DRIFT:-}" = "1" ] && [ "$call" = "8" ]; then
       printf '%s\n' 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
     else
       printf '%s\n' 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
     fi
     ;;
-  *" status --porcelain") : ;;
-  *" symbolic-ref --quiet HEAD") printf '%s\n' 'refs/heads/dev' ;;
+  *" status --porcelain")
+    if [ "${FAKE_POST_STATUS_ERROR:-}" = "1" ] && [ "$call" = "9" ]; then
+      exit 23
+    elif [ "${FAKE_INITIAL_DIRTY:-}" = "1" ] && [ "$call" = "2" ]; then
+      printf '%s\n' ' M synthetic.txt'
+    elif [ "${FAKE_POST_DIRTY:-}" = "1" ] && [ "$call" = "9" ]; then
+      printf '   \n'
+    elif [ "${FAKE_POST_BRANCH_START_ERROR:-}" = "1" ] && [ "$call" = "9" ]; then
+      mv "$0" "$0.disabled"
+    fi
+    ;;
+  *" symbolic-ref --quiet HEAD")
+    if [ "${FAKE_INITIAL_DETACHED:-}" = "1" ] && [ "$call" = "3" ]; then
+      exit 23
+    elif [ "${FAKE_POST_BRANCH_ERROR:-}" = "1" ] && [ "$call" = "10" ]; then
+      exit 23
+    fi
+    printf '%s\n' 'refs/heads/dev'
+    ;;
   *" rev-parse --show-toplevel") printf '%s\n' "$COMPOSER_PROJECT_ROOT" ;;
   *" rev-parse --absolute-git-dir") printf '%s\n' "$COMPOSER_GIT_DIR" ;;
   *" rev-parse --path-format=absolute --git-common-dir") printf '%s\n' "$COMPOSER_COMMON_DIR" ;;
@@ -355,6 +376,269 @@ fn evidence_reader_rejects_report_bytes_artifact_tree_failed_run_and_implicit_la
 }
 
 #[test]
+fn evidence_reader_rejects_final_symlink_and_outside_path_before_consumption() {
+    let symlinked = Sandbox::new();
+    assert!(symlinked.run("final-symlink", true).status.success());
+    let report = symlinked
+        .runtime_root("final-symlink")
+        .join("reports/deploy-plan.json");
+    let retained = report.with_extension("synthetic-retained");
+    fs::rename(&report, &retained).expect("retain report before symlink replacement");
+    symlink(&retained, &report).expect("replace final report with symlink");
+    let error = read_evidence(&symlinked.root, "alpha-store", &report)
+        .expect_err("final report symlink must fail before runtime consumption");
+    assert!(error.to_string().contains("must not be a symlink"));
+
+    let outside = tempfile::tempdir().expect("outside evidence root");
+    let outside_report = outside.path().join("deploy-plan.json");
+    fs::write(&outside_report, b"{}\n").expect("write outside evidence");
+    let error = read_evidence(&symlinked.root, "alpha-store", &outside_report)
+        .expect_err("outside evidence must fail before runtime consumption");
+    assert!(error.to_string().contains("outside the project root"));
+}
+
+#[test]
+fn evidence_reader_enforces_authority_fields_but_accepts_evidence_only_co_mutation() {
+    type Mutator = fn(&mut serde_json::Value);
+
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run("authority-matrix", true).status.success());
+    let runtime = sandbox.runtime_root("authority-matrix");
+    let report_path = runtime.join("reports/deploy-plan.json");
+    let manifest_path = runtime.join("run-manifest.json");
+    let baseline_report = fs::read(&report_path).expect("read authority baseline report");
+    let baseline_manifest = fs::read(&manifest_path).expect("read authority baseline manifest");
+    let evidence =
+        Path::new(".runtime/deploy-plan/alpha-store/authority-matrix/reports/deploy-plan.json");
+
+    let authoritative: &[(&str, Mutator)] = &[
+        ("store", |value| {
+            value["store"] = serde_json::json!("beta-store")
+        }),
+        ("output root", |value| {
+            value["output_root"] = serde_json::json!("dist/missing-store")
+        }),
+        ("remote write", |value| {
+            value["remote_write"] = serde_json::json!(true)
+        }),
+        ("published", |value| {
+            value["artifact_published"] = serde_json::json!(false)
+        }),
+        ("overlay enabled", |value| {
+            value["overlays_enabled"] = serde_json::json!(false)
+        }),
+        ("manifest projection", |value| {
+            value["overlays_manifest_id"] = serde_json::json!("neutral-drift")
+        }),
+        ("file count projection", |value| {
+            value["overlay_file_count"] = serde_json::json!(-1)
+        }),
+        ("file projection", |value| {
+            value["overlay_files"] = serde_json::json!(["sections/drift.liquid"])
+        }),
+        ("embedded evaluation", |value| {
+            value["overlay_evaluation"]["store"] = serde_json::json!("beta-store")
+        }),
+        ("governance", |value| {
+            value["overlay_governance"]["store"] = serde_json::json!("beta-store")
+        }),
+        ("artifact algorithm", |value| {
+            value["artifact_root_algorithm"] = serde_json::json!("other-algorithm")
+        }),
+        ("artifact hash", |value| {
+            value["artifact_root_sha256"] = serde_json::json!("0".repeat(64))
+        }),
+        ("control leaks", |value| {
+            value["control_file_leaks"] = serde_json::json!(["config/unsafe.json"])
+        }),
+    ];
+    for (name, mutate) in authoritative {
+        fs::write(&report_path, &baseline_report).expect("restore authority report");
+        fs::write(&manifest_path, &baseline_manifest).expect("restore authority manifest");
+        rewrite_report_value_and_manifest(&sandbox, "authority-matrix", *mutate);
+        assert!(
+            read_evidence(&sandbox.root, "alpha-store", evidence).is_err(),
+            "authoritative co-mutation was accepted: {name}"
+        );
+    }
+
+    let evidence_only: &[(&str, Mutator)] = &[
+        ("shopify store", |value| {
+            value["shopify_store"] = serde_json::json!("alternate.example.invalid")
+        }),
+        ("store status", |value| {
+            value["store_status"] = serde_json::json!("synthetic-status")
+        }),
+        ("source root", |value| {
+            value["source_root"] = serde_json::json!("synthetic/source")
+        }),
+        ("store root", |value| {
+            value["store_root"] = serde_json::json!("synthetic/store")
+        }),
+        ("overlay JSON count", |value| {
+            value["overlay_jsons"] = serde_json::json!(-7)
+        }),
+        ("registry store count", |value| {
+            value["registry_stores"] = serde_json::json!(-8)
+        }),
+        ("allowed roots", |value| {
+            value["allowed_root_dirs"] = serde_json::json!(["synthetic-root"])
+        }),
+        ("theme roots", |value| {
+            value["theme_root_dirs"] = serde_json::json!(["synthetic-theme-root"])
+        }),
+        ("overlays root", |value| {
+            value["overlays_root"] = serde_json::json!("synthetic/overlays")
+        }),
+        ("cleanup warning", |value| {
+            value["cleanup_warning"] = serde_json::json!("synthetic cleanup context")
+        }),
+        ("runtime root", |value| {
+            value["runtime_root"] = serde_json::json!("synthetic/runtime")
+        }),
+        ("report path", |value| {
+            value["report_path"] = serde_json::json!("synthetic/report.json")
+        }),
+    ];
+    for (name, mutate) in evidence_only {
+        fs::write(&report_path, &baseline_report).expect("restore evidence-only report");
+        fs::write(&manifest_path, &baseline_manifest).expect("restore evidence-only manifest");
+        rewrite_report_value_and_manifest(&sandbox, "authority-matrix", *mutate);
+        read_evidence(&sandbox.root, "alpha-store", evidence).unwrap_or_else(|error| {
+            panic!("evidence-only co-mutation was rejected: {name}: {error}")
+        });
+    }
+
+    fs::write(report_path, baseline_report).expect("restore final authority report");
+    fs::write(manifest_path, baseline_manifest).expect("restore final authority manifest");
+}
+
+#[test]
+fn evidence_reader_keeps_lenient_manifest_shape_but_uses_first_matching_metadata() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run("manifest-leniency", true).status.success());
+    let runtime = sandbox.runtime_root("manifest-leniency");
+    let manifest_path = runtime.join("run-manifest.json");
+    let baseline = fs::read(&manifest_path).expect("read manifest leniency baseline");
+    let evidence =
+        Path::new(".runtime/deploy-plan/alpha-store/manifest-leniency/reports/deploy-plan.json");
+
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&baseline).expect("decode manifest leniency baseline");
+    manifest["future_manifest_metadata"] = serde_json::json!({"synthetic": true});
+    let artifacts = manifest["artifacts"]
+        .as_array_mut()
+        .expect("manifest artifacts");
+    artifacts.reverse();
+    for artifact in artifacts.iter_mut() {
+        artifact["future_artifact_metadata"] = serde_json::json!("synthetic");
+    }
+    let mut invalid_duplicate = artifacts
+        .iter()
+        .find(|artifact| artifact["path"] == "reports/deploy-plan.json")
+        .expect("registered report")
+        .clone();
+    invalid_duplicate["role"] = serde_json::json!("invalid-role");
+    artifacts.push(invalid_duplicate.clone());
+    write_json_value(&manifest_path, &manifest);
+
+    read_evidence(&sandbox.root, "alpha-store", evidence)
+        .expect("formatting, unknown metadata, order and a later duplicate remain lenient");
+
+    let artifacts = manifest["artifacts"]
+        .as_array_mut()
+        .expect("manifest artifacts");
+    artifacts.insert(0, invalid_duplicate);
+    write_json_value(&manifest_path, &manifest);
+    let error = read_evidence(&sandbox.root, "alpha-store", evidence)
+        .expect_err("first matching report metadata must remain authoritative");
+    assert!(error.to_string().contains("metadata"));
+
+    fs::write(manifest_path, baseline).expect("restore manifest leniency baseline");
+}
+
+#[test]
+fn evidence_reader_requires_registered_evaluation_identity_and_metadata() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run("evaluation-metadata", true).status.success());
+    let runtime = sandbox.runtime_root("evaluation-metadata");
+    let manifest_path = runtime.join("run-manifest.json");
+    let baseline = fs::read(&manifest_path).expect("read evaluation metadata baseline");
+    let evidence =
+        Path::new(".runtime/deploy-plan/alpha-store/evaluation-metadata/reports/deploy-plan.json");
+
+    let metadata_cases = [
+        ("role", "invalid-role"),
+        ("evidence_eligibility", "invalid-eligibility"),
+        ("sensitivity", "invalid-sensitivity"),
+        ("content_type", "text/plain"),
+    ];
+    for (field, replacement) in metadata_cases {
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&baseline).expect("decode evaluation metadata baseline");
+        let evaluation = manifest["artifacts"]
+            .as_array_mut()
+            .expect("manifest artifacts")
+            .iter_mut()
+            .find(|artifact| {
+                artifact["path"]
+                    .as_str()
+                    .is_some_and(|path| path.starts_with("evaluations/"))
+            })
+            .expect("registered evaluation");
+        evaluation[field] = serde_json::json!(replacement);
+        write_json_value(&manifest_path, &manifest);
+        let error = read_evidence(&sandbox.root, "alpha-store", evidence)
+            .expect_err("invalid evaluation metadata must be rejected");
+        assert!(error.to_string().contains("metadata"), "{field}: {error}");
+    }
+
+    for field in ["sha256", "size_bytes"] {
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&baseline).expect("decode evaluation identity baseline");
+        let evaluation = manifest["artifacts"]
+            .as_array_mut()
+            .expect("manifest artifacts")
+            .iter_mut()
+            .find(|artifact| {
+                artifact["path"]
+                    .as_str()
+                    .is_some_and(|path| path.starts_with("evaluations/"))
+            })
+            .expect("registered evaluation");
+        evaluation[field] = if field == "sha256" {
+            serde_json::json!("0".repeat(64))
+        } else {
+            serde_json::json!(-1)
+        };
+        write_json_value(&manifest_path, &manifest);
+        let error = read_evidence(&sandbox.root, "alpha-store", evidence)
+            .expect_err("evaluation identity drift must be rejected");
+        assert!(
+            error.to_string().contains("identity mismatch"),
+            "{field}: {error}"
+        );
+    }
+
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&baseline).expect("decode missing evaluation baseline");
+    manifest["artifacts"]
+        .as_array_mut()
+        .expect("manifest artifacts")
+        .retain(|artifact| {
+            !artifact["path"]
+                .as_str()
+                .is_some_and(|path| path.starts_with("evaluations/"))
+        });
+    write_json_value(&manifest_path, &manifest);
+    let error = read_evidence(&sandbox.root, "alpha-store", evidence)
+        .expect_err("unregistered evaluation must be rejected");
+    assert!(error.to_string().contains("not registered"));
+
+    fs::write(manifest_path, baseline).expect("restore evaluation metadata baseline");
+}
+
+#[test]
 fn evidence_reader_rejects_unknown_report_field_even_when_manifest_is_co_mutated() {
     let sandbox = Sandbox::new();
     let output = sandbox.run("unknown-report-field", true);
@@ -590,6 +874,152 @@ fn post_build_source_drift_keeps_committed_artifact_but_fails_runtime_and_exit()
 }
 
 #[test]
+fn post_build_source_revalidation_preserves_three_child_error_and_drift_classes() {
+    let cases = [
+        (
+            "FAKE_POST_REV_ERROR",
+            23,
+            8,
+            "reinspect source after deploy-plan build",
+        ),
+        (
+            "FAKE_POST_STATUS_ERROR",
+            23,
+            9,
+            "reinspect source after deploy-plan build",
+        ),
+        (
+            "FAKE_POST_BRANCH_ERROR",
+            1,
+            10,
+            "source changed during deploy-plan build",
+        ),
+        (
+            "FAKE_POST_BRANCH_START_ERROR",
+            1,
+            9,
+            "source changed during deploy-plan build",
+        ),
+        (
+            "FAKE_POST_DIRTY",
+            1,
+            10,
+            "source changed during deploy-plan build",
+        ),
+        (
+            "FAKE_POST_NONCANONICAL",
+            1,
+            10,
+            "source changed during deploy-plan build",
+        ),
+    ];
+
+    for (environment, exit_code, expected_calls, expected_error) in cases {
+        let sandbox = Sandbox::new();
+        let output = sandbox
+            .command("post-source-matrix", true)
+            .env(environment, "1")
+            .output()
+            .expect("run post-source matrix case");
+        assert_eq!(output.status.code(), Some(exit_code), "{environment}");
+        assert_eq!(sandbox.git_calls().len(), expected_calls, "{environment}");
+        assert_eq!(sandbox.shopify_calls(), 0, "{environment}");
+        let stdout: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("post-source report JSON");
+        assert_eq!(stdout["artifact_published"], true, "{environment}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected_error),
+            "{environment}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let manifest: serde_json::Value = serde_json::from_slice(
+            &fs::read(
+                sandbox
+                    .runtime_root("post-source-matrix")
+                    .join("run-manifest.json"),
+            )
+            .expect("read post-source manifest"),
+        )
+        .expect("decode post-source manifest");
+        assert_eq!(manifest["status"], "failed", "{environment}");
+    }
+}
+
+#[test]
+fn initially_dirty_or_detached_source_skips_post_build_revalidation() {
+    let cases = [
+        ("FAKE_INITIAL_DIRTY", "source_worktree_dirty"),
+        ("FAKE_INITIAL_DETACHED", "source_detached"),
+    ];
+    for (environment, manifest_field) in cases {
+        let sandbox = Sandbox::new();
+        let output = sandbox
+            .command("initial-source-skip", true)
+            .env(environment, "1")
+            .output()
+            .expect("run initial-source skip case");
+        assert!(
+            output.status.success(),
+            "{environment}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(sandbox.git_calls().len(), 7, "{environment}");
+        assert_eq!(sandbox.shopify_calls(), 0, "{environment}");
+        let manifest: serde_json::Value = serde_json::from_slice(
+            &fs::read(
+                sandbox
+                    .runtime_root("initial-source-skip")
+                    .join("run-manifest.json"),
+            )
+            .expect("read initial-source manifest"),
+        )
+        .expect("decode initial-source manifest");
+        assert_eq!(manifest["status"], "succeeded", "{environment}");
+        assert_eq!(manifest[manifest_field], true, "{environment}");
+    }
+}
+
+#[test]
+fn creator_failure_still_runs_post_build_source_and_preserves_its_child_exit() {
+    let sandbox = Sandbox::new();
+    let outside = sandbox
+        .root
+        .parent()
+        .expect("project parent")
+        .join("creator-failure-outside");
+    let output = sandbox
+        .command_with_out(
+            "creator-and-source-failure",
+            true,
+            outside.to_str().expect("UTF-8 outside path"),
+        )
+        .env("FAKE_POST_REV_ERROR", "1")
+        .output()
+        .expect("run creator plus source failure");
+
+    assert_eq!(output.status.code(), Some(23));
+    assert_eq!(sandbox.git_calls().len(), 8);
+    assert_eq!(sandbox.shopify_calls(), 0);
+    assert!(!outside.exists());
+    let stdout: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("double-failure report JSON");
+    assert_eq!(stdout["artifact_published"], false);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("materialize"));
+    assert!(stderr.contains("reinspect source after deploy-plan build"));
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &fs::read(
+            sandbox
+                .runtime_root("creator-and-source-failure")
+                .join("run-manifest.json"),
+        )
+        .expect("read double-failure manifest"),
+    )
+    .expect("decode double-failure manifest");
+    assert_eq!(manifest["status"], "failed");
+}
+
+#[test]
 fn precommit_materialization_failure_writes_failed_zero_report_without_outside_artifact() {
     let sandbox = Sandbox::new();
     let outside = sandbox
@@ -617,7 +1047,31 @@ fn precommit_materialization_failure_writes_failed_zero_report_without_outside_a
     assert_eq!(merged["run_id"], "outside-failure");
     assert_eq!(merged["overlay_jsons"], 0);
     let runtime = sandbox.runtime_root("outside-failure");
-    assert!(runtime.join("reports/deploy-plan.json").is_file());
+    let report_text = fs::read_to_string(runtime.join("reports/deploy-plan.json"))
+        .expect("read failed deploy-plan report");
+    assert_eq!(
+        top_level_keys(&report_text),
+        [
+            "store",
+            "source_root",
+            "store_root",
+            "output_root",
+            "overlay_jsons",
+            "registry_stores",
+            "allowed_root_dirs",
+            "theme_root_dirs",
+            "overlays_enabled",
+            "overlay_file_count",
+            "overlay_files",
+            "overlay_evaluation",
+            "overlay_governance",
+            "artifact_root_algorithm",
+            "artifact_root_sha256",
+            "control_file_leaks",
+            "artifact_published",
+            "remote_write",
+        ]
+    );
     let manifest =
         fs::read_to_string(runtime.join("run-manifest.json")).expect("read failed manifest");
     let manifest: serde_json::Value = serde_json::from_str(&manifest).expect("manifest JSON");
@@ -676,6 +1130,22 @@ fn rewrite_report_and_manifest(
     });
 }
 
+fn rewrite_report_value_and_manifest(
+    sandbox: &Sandbox,
+    run_id: &str,
+    mutate: fn(&mut serde_json::Value),
+) {
+    rewrite_report_bytes_and_manifest(sandbox, run_id, |body| {
+        let mut report: serde_json::Value =
+            serde_json::from_slice(&body).expect("decode controlled report value");
+        mutate(&mut report);
+        let mut encoded =
+            serde_json::to_vec_pretty(&report).expect("encode controlled report value");
+        encoded.push(b'\n');
+        encoded
+    });
+}
+
 fn rewrite_report_bytes_and_manifest(
     sandbox: &Sandbox,
     run_id: &str,
@@ -703,6 +1173,12 @@ fn rewrite_report_bytes_and_manifest(
     let mut bytes = serde_json::to_vec_pretty(&manifest).expect("encode controlled manifest");
     bytes.push(b'\n');
     fs::write(manifest_path, bytes).expect("write controlled manifest mutation");
+}
+
+fn write_json_value(path: &Path, value: &serde_json::Value) {
+    let mut bytes = serde_json::to_vec_pretty(value).expect("encode controlled JSON value");
+    bytes.push(b'\n');
+    fs::write(path, bytes).expect("write controlled JSON value");
 }
 
 fn top_level_keys(json: &str) -> Vec<&str> {
