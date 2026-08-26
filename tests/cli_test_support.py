@@ -142,7 +142,13 @@ with Path(os.environ["COMPOSER_FAKE_GIT_LOG"]).open("a", encoding="utf-8") as lo
     log.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(), "git_env": git_environment}, sort_keys=True) + "\\n")
 
 arguments = sys.argv[1:]
-if arguments[-1:] == ["--show-toplevel"]:
+if arguments[-2:] == ["rev-parse", "HEAD"]:
+    output = ("a" * 40 + "\\n").encode()
+elif arguments[-2:] == ["status", "--porcelain"]:
+    output = b""
+elif arguments[-3:] == ["symbolic-ref", "--quiet", "HEAD"]:
+    output = b"refs/heads/dev\\n"
+elif arguments[-1:] == ["--show-toplevel"]:
     output = (os.environ["COMPOSER_FAKE_GIT_ROOT"] + "\\n").encode()
 elif arguments[-1:] == ["--absolute-git-dir"]:
     output = (os.environ["COMPOSER_FAKE_GIT_DIR"] + "\\n").encode()

@@ -16,7 +16,7 @@ pub struct DeployOptionError {
 }
 
 impl DeployOptionError {
-    fn new(context: impl Into<String>) -> Self {
+    pub(crate) fn new(context: impl Into<String>) -> Self {
         Self {
             context: context.into(),
         }
@@ -149,7 +149,7 @@ pub struct SourceScope {
     pub deploy_branch: String,
 }
 
-enum ParsedFlagToken {
+pub(crate) enum ParsedFlagToken {
     Stop,
     Flag {
         name: String,
@@ -502,7 +502,7 @@ fn is_strict_branch_segment(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
-fn scalar_value(
+pub(crate) fn scalar_value(
     arguments: &[OsString],
     index: &mut usize,
     inline_value: Option<OsString>,
@@ -519,13 +519,13 @@ fn scalar_value(
     Ok(value)
 }
 
-fn string_value(value: OsString, name: &str) -> Result<String, DeployOptionError> {
+pub(crate) fn string_value(value: OsString, name: &str) -> Result<String, DeployOptionError> {
     value
         .into_string()
         .map_err(|_| DeployOptionError::new(format!("-{name} value is not valid UTF-8")))
 }
 
-fn bool_value(value: Option<OsString>, name: &str) -> Result<bool, DeployOptionError> {
+pub(crate) fn bool_value(value: Option<OsString>, name: &str) -> Result<bool, DeployOptionError> {
     match value {
         None => Ok(true),
         Some(value) => {
@@ -542,7 +542,7 @@ fn bool_value(value: Option<OsString>, name: &str) -> Result<bool, DeployOptionE
 }
 
 #[cfg(unix)]
-fn parse_flag_token(argument: &OsStr) -> Result<ParsedFlagToken, DeployOptionError> {
+pub(crate) fn parse_flag_token(argument: &OsStr) -> Result<ParsedFlagToken, DeployOptionError> {
     let bytes = argument.as_bytes();
     if bytes == b"-" || !bytes.starts_with(b"-") {
         return Ok(ParsedFlagToken::Stop);
@@ -568,7 +568,7 @@ fn parse_flag_token(argument: &OsStr) -> Result<ParsedFlagToken, DeployOptionErr
 }
 
 #[cfg(not(unix))]
-fn parse_flag_token(argument: &OsStr) -> Result<ParsedFlagToken, DeployOptionError> {
+pub(crate) fn parse_flag_token(argument: &OsStr) -> Result<ParsedFlagToken, DeployOptionError> {
     let argument = argument
         .to_str()
         .ok_or_else(|| DeployOptionError::new("flag is not valid UTF-8"))?;

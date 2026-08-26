@@ -1,10 +1,10 @@
 //! Stable machine evidence wire contract。
 
 use crate::project::RolloutStatus;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThemeIdentity {
     pub name: String,
@@ -14,11 +14,11 @@ pub struct ThemeIdentity {
     pub source_sha256: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 pub struct Finding {
     pub severity: String,
     pub code: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub path: String,
     pub message: String,
 }
@@ -64,7 +64,7 @@ fn finding_rank(code: &str) -> usize {
         .unwrap_or(FINDING_RANK.len())
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PatchEvidence {
     pub patch_id: String,
@@ -82,7 +82,7 @@ pub struct PatchEvidence {
     pub findings: Vec<Finding>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EvaluationEvidence {
     pub schema_version: u8,
@@ -249,6 +249,17 @@ mod tests {
 }
 "#
         );
+    }
+
+    #[test]
+    fn finding_decoder_defaults_omitted_optional_path_to_empty() {
+        let finding: Finding = serde_json::from_str(
+            r#"{"severity":"warning","code":"neutral_warning","message":"synthetic context"}"#,
+        )
+        .expect("decode finding whose optional path is omitted");
+
+        assert_eq!(finding.path, "");
+        assert_eq!(finding.severity, "warning");
     }
 
     #[test]

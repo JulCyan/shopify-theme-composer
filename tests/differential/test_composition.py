@@ -27,7 +27,7 @@ from cli_test_support import (
 
 AUDIT_BASELINE = "6fae358a6dcecb51dbc77ae775e2bf3fa665b850"
 AUDITED_ORACLE_SHA256 = (
-    "2322f45cbede128934224e687437a5470f04a8b5d4fc6749d579018e949ebf94"
+    "6e0536a8a4f4d3d3b2baf0ab1dd94ee25b09dc33e1e34d5a19888458d5a4770b"
 )
 
 
@@ -282,6 +282,108 @@ class CompositionDifferentialTests(unittest.TestCase):
         self.assertTrue(reference.stdout.endswith("\n"))
         assert_exact_git_contract(self, self.rust)
         assert_exact_git_contract(self, self.reference)
+        self.assertEqual(self.rust.shopify_calls(), [])
+        self.assertEqual(self.reference.shopify_calls(), [])
+
+    def test_deploy_plan_artifact_report_and_runtime_authority_match(self) -> None:
+        run_id = "differential-artifact"
+        rust = self.rust.run(
+            "deploy-plan",
+            "--root",
+            str(self.rust.root),
+            "--store",
+            "alpha-store",
+            "--out",
+            "dist/alpha-store",
+            "--run-id",
+            run_id,
+            "--json",
+            binary=composer_binary(),
+        )
+        reference = self.reference.run(
+            "deploy-plan",
+            "--root",
+            str(self.reference.root),
+            "--store",
+            "alpha-store",
+            "--out",
+            "dist/alpha-store",
+            "--run-id",
+            run_id,
+            "--json",
+            binary=self.oracle,
+        )
+
+        self.assertEqual(rust.returncode, 0, rust.stderr)
+        self.assertEqual(reference.returncode, 0, reference.stderr)
+        self.assertEqual(rust.stderr, reference.stderr)
+        rust_stdout = json.loads(rust.stdout)
+        reference_stdout = json.loads(reference.stdout)
+        self.assertNotIn("evidence_finalize", rust_stdout)
+        self.assertEqual(
+            set(reference_stdout) - set(rust_stdout),
+            {"evidence_finalize"},
+            "the OpenSpec-native finalization defer is the only stdout field divergence",
+        )
+        reference_stdout.pop("evidence_finalize")
+        self.assertEqual(
+            normalize_deploy_report_paths(rust_stdout, self.rust.root),
+            normalize_deploy_report_paths(reference_stdout, self.reference.root),
+        )
+
+        rust_runtime = (
+            self.rust.root
+            / ".runtime"
+            / "deploy-plan"
+            / "alpha-store"
+            / run_id
+        )
+        reference_runtime = (
+            self.reference.root
+            / ".runtime"
+            / "deploy-plan"
+            / "alpha-store"
+            / run_id
+        )
+        rust_report_bytes = (rust_runtime / "reports" / "deploy-plan.json").read_bytes()
+        reference_report_bytes = (
+            reference_runtime / "reports" / "deploy-plan.json"
+        ).read_bytes()
+        self.assertEqual(
+            top_level_json_keys(rust_report_bytes),
+            top_level_json_keys(reference_report_bytes),
+        )
+        self.assertEqual(
+            normalize_deploy_report_paths(
+                json.loads(rust_report_bytes), self.rust.root
+            ),
+            normalize_deploy_report_paths(
+                json.loads(reference_report_bytes), self.reference.root
+            ),
+        )
+
+        rust_manifest = json.loads((rust_runtime / "run-manifest.json").read_bytes())
+        reference_manifest = json.loads(
+            (reference_runtime / "run-manifest.json").read_bytes()
+        )
+        for manifest in (rust_manifest, reference_manifest):
+            self.assertEqual(manifest["status"], "succeeded")
+            self.assertFalse(manifest["remote_write"])
+            self.assertEqual(manifest["source_commit"], "a" * 40)
+            self.assertEqual(len(manifest["artifacts"]), 2)
+        rust_evaluation = rust_manifest["artifacts"][0]
+        reference_evaluation = reference_manifest["artifacts"][0]
+        self.assertEqual(rust_evaluation, reference_evaluation)
+        self.assertEqual(
+            (rust_runtime / rust_evaluation["path"]).read_bytes(),
+            (reference_runtime / reference_evaluation["path"]).read_bytes(),
+        )
+        self.assertEqual(
+            artifact_inventory(self.rust.root / "dist" / "alpha-store"),
+            artifact_inventory(self.reference.root / "dist" / "alpha-store"),
+        )
+        self.assertEqual(len(self.rust.git_calls()), 10)
+        self.assertEqual(len(self.reference.git_calls()), 10)
         self.assertEqual(self.rust.shopify_calls(), [])
         self.assertEqual(self.reference.shopify_calls(), [])
 
@@ -744,6 +846,36 @@ def normalize_project_paths(report: dict, project_root: Path) -> dict:
     normalized["source_root"] = "<PROJECT>/src"
     normalized["store_root"] = "<PROJECT>/stores/alpha-store"
     return normalized
+
+
+def normalize_deploy_report_paths(report: dict, project_root: Path) -> dict:
+    normalized = copy.deepcopy(report)
+    expected = {
+        "source_root": str(project_root / "src"),
+        "store_root": str(project_root / "stores" / "alpha-store"),
+        "overlays_root": str(project_root / "overlays"),
+    }
+    replacements = {
+        "source_root": "<PROJECT>/src",
+        "store_root": "<PROJECT>/stores/alpha-store",
+        "overlays_root": "<PROJECT>/overlays",
+    }
+    for field, expected_value in expected.items():
+        if normalized[field] != expected_value:
+            raise AssertionError(
+                f"{field} raw path mismatch: expected {expected_value!r}, "
+                f"got {normalized[field]!r}"
+            )
+        normalized[field] = replacements[field]
+    return normalized
+
+
+def top_level_json_keys(body: bytes) -> list[str]:
+    return [
+        line.split('"', 2)[1]
+        for line in body.decode("utf-8").splitlines()
+        if line.startswith('  "')
+    ]
 
 
 def normalize_dev_plan_paths(plan: dict, project_root: Path) -> dict:

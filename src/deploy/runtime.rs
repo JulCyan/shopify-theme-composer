@@ -298,6 +298,22 @@ impl ArtifactRecord {
     pub fn size_bytes(&self) -> i64 {
         self.size_bytes
     }
+
+    pub fn role(&self) -> &str {
+        &self.role
+    }
+
+    pub fn evidence_eligibility(&self) -> &str {
+        &self.evidence_eligibility
+    }
+
+    pub fn sensitivity(&self) -> &str {
+        &self.sensitivity
+    }
+
+    pub fn content_type(&self) -> &str {
+        &self.content_type
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -720,6 +736,14 @@ impl Run {
         &self.manifest.run_id
     }
 
+    pub fn capability(&self) -> &str {
+        &self.manifest.capability
+    }
+
+    pub fn store_id(&self) -> &str {
+        &self.manifest.store
+    }
+
     pub fn relative_path(&self) -> &str {
         &self.relative_path
     }
@@ -1118,7 +1142,7 @@ fn go_escape_json_html(value: &str) -> String {
     escaped
 }
 
-fn replace_lone_surrogate_escapes(value: &str) -> String {
+pub(crate) fn replace_lone_surrogate_escapes(value: &str) -> String {
     let bytes = value.as_bytes();
     let mut output = Vec::with_capacity(bytes.len());
     let mut index = 0usize;

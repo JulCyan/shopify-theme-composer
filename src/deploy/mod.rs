@@ -1,5 +1,6 @@
 //! Deploy product capabilities.
 
+pub mod artifact;
 pub mod encoding;
 pub mod options;
 pub mod orchestrate;

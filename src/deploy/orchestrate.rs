@@ -22,7 +22,6 @@ use super::source_gate::{SourceBranchGateInspection, inspect_source_branch_gate_
 use super::target::{RequestOptions, new_requested_target};
 
 const REPORT_NAME: &str = "deploy.json";
-const REPORT_PATH: &str = "reports/deploy.json";
 const CAPABILITY: &str = "deploy";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -32,21 +31,21 @@ pub struct DeployError {
 }
 
 impl DeployError {
-    fn new(context: impl Into<String>) -> Self {
+    pub(crate) fn new(context: impl Into<String>) -> Self {
         Self {
             context: context.into(),
             exit_code: 1,
         }
     }
 
-    fn with_exit_code(context: impl Into<String>, exit_code: Option<i32>) -> Self {
+    pub(crate) fn with_exit_code(context: impl Into<String>, exit_code: Option<i32>) -> Self {
         Self {
             context: context.into(),
             exit_code: exit_code.filter(|code| *code > 0).unwrap_or(1),
         }
     }
 
-    fn join(self, next: impl fmt::Display) -> Self {
+    pub(crate) fn join(self, next: impl fmt::Display) -> Self {
         Self {
             context: format!("{}\n{}", self.context, next),
             exit_code: self.exit_code,
@@ -265,7 +264,9 @@ pub fn run_deploy_arguments(arguments: Vec<OsString>) -> Result<DeployOutput, De
 
     let (trace, finalization_error) = finish_runtime(
         &mut runtime,
+        CAPABILITY,
         &selected.store.id,
+        REPORT_NAME,
         &plan,
         None,
         runtime_claims,
@@ -339,7 +340,9 @@ fn finish_early_failure(
     );
     let (_, finalization_error) = finish_runtime(
         runtime,
+        CAPABILITY,
         failure.store,
+        REPORT_NAME,
         &report,
         Some(operation_error),
         cannot_claim.to_vec(),
@@ -347,20 +350,22 @@ fn finish_early_failure(
     finalization_error.unwrap_or_else(|| operation_error.clone())
 }
 
-fn finish_runtime(
+pub(crate) fn finish_runtime(
     runtime: &mut Run,
+    capability: &str,
     store: &str,
+    report_name: &str,
     report: &impl Serialize,
     operation_error: Option<&DeployError>,
     cannot_claim: Vec<String>,
 ) -> (RuntimeTrace, Option<DeployError>) {
     let trace = RuntimeTrace {
-        capability: CAPABILITY.to_owned(),
+        capability: capability.to_owned(),
         store: store.to_owned(),
         run_id: runtime.run_id().to_owned(),
         run_root: runtime.relative_path().to_owned(),
         manifest_path: format!("{}/run-manifest.json", runtime.relative_path()),
-        report_path: format!("{}/reports/{REPORT_NAME}", runtime.relative_path()),
+        report_path: format!("{}/reports/{report_name}", runtime.relative_path()),
     };
     let mut result = operation_error.cloned();
 
@@ -378,12 +383,13 @@ fn finish_runtime(
         return (trace, result);
     }
 
+    let report_path = format!("reports/{report_name}");
     let write_result = encode_struct(report)
         .map_err(display_error)
         .and_then(|body| {
             runtime
                 .write_artifact(
-                    REPORT_PATH,
+                    &report_path,
                     ArtifactOptions {
                         role: ArtifactRole::Report,
                         evidence_eligibility: EvidenceEligibility::FeatureEvidence,
@@ -433,11 +439,11 @@ fn finish_runtime(
     (trace, result)
 }
 
-fn display_error(error: impl fmt::Display) -> DeployError {
+pub(crate) fn display_error(error: impl fmt::Display) -> DeployError {
     DeployError::new(error.to_string())
 }
 
-fn join_optional(existing: Option<DeployError>, next: impl fmt::Display) -> DeployError {
+pub(crate) fn join_optional(existing: Option<DeployError>, next: impl fmt::Display) -> DeployError {
     let next = next.to_string();
     match existing {
         Some(error) => error.join(next),
