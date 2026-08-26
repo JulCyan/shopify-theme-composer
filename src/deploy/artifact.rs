@@ -687,7 +687,7 @@ pub fn read_evidence(
             "deploy evidence store does not match the requested store",
         ));
     }
-    validate_report(&root, &runtime, &report)?;
+    validate_report_with_runtime(&root, &runtime, &report)?;
     Ok(report)
 }
 
@@ -1480,10 +1480,27 @@ const GOVERNANCE_PATCH_WIRE_FIELDS: &[WireField] = &[
     },
 ];
 
-fn validate_report(
+fn validate_report_with_runtime(
     root: &Path,
     runtime: &Run,
     report: &DeployArtifactReport,
+) -> Result<(), DeployError> {
+    let evaluation = read_evaluation(root, runtime, &report.store, &report.overlay_governance)?;
+    validate_report_with_evaluation(root, report, evaluation)
+}
+
+/// Revalidates the deploy report against its referenced evaluation and current
+/// materialized artifact without treating a cached runtime object as authority.
+pub fn validate_report(root: &Path, report: &DeployArtifactReport) -> Result<(), DeployError> {
+    let evaluation =
+        read_evaluation_without_runtime(root, &report.store, &report.overlay_governance)?;
+    validate_report_with_evaluation(root, report, evaluation)
+}
+
+fn validate_report_with_evaluation(
+    root: &Path,
+    report: &DeployArtifactReport,
+    evaluation: (EvaluationEvidence, Vec<u8>),
 ) -> Result<(), DeployError> {
     if report.store.is_empty() || report.output_root.is_empty() {
         return Err(DeployError::new(
@@ -1501,7 +1518,7 @@ fn validate_report(
             "deploy report governance identity does not match report",
         ));
     }
-    let (evaluation, evaluation_bytes) = read_evaluation(root, runtime, &report.store, governance)?;
+    let (evaluation, evaluation_bytes) = evaluation;
     if evaluation != report.overlay_evaluation {
         return Err(DeployError::new(
             "embedded overlay evaluation does not equal referenced authority",
@@ -1551,6 +1568,40 @@ fn validate_report(
         ));
     }
     Ok(())
+}
+
+fn read_evaluation_without_runtime(
+    root: &Path,
+    store: &str,
+    governance: &DeployOverlayGovernance,
+) -> Result<(EvaluationEvidence, Vec<u8>), DeployError> {
+    let segments = governance.evaluation_ref.split('/').collect::<Vec<_>>();
+    if segments.len() != 6
+        || segments[0] != ".runtime"
+        || segments[1] != CAPABILITY
+        || segments[2] != store
+        || !safe_ascii_segment(segments[3])
+        || segments[4] != "evaluations"
+        || !segments[5].ends_with(".json")
+    {
+        return Err(DeployError::new("invalid production evaluation ref"));
+    }
+    let sha = segments[5].trim_end_matches(".json");
+    if sha != governance.evaluation_sha256 || !full_sha256(sha) {
+        return Err(DeployError::new(
+            "evaluation ref/store/hash path parity failed",
+        ));
+    }
+    let target = root.join(&governance.evaluation_ref);
+    reject_symlinks_below(root, &target)?;
+    let body = weak_read_with(&RealEvidenceFilesystem, &target, EVALUATION_LIMIT)?;
+    if hex_digest(&body) != governance.evaluation_sha256 {
+        return Err(DeployError::new("evaluation ref actual SHA-256 mismatch"));
+    }
+    let evaluation = serde_json::from_slice::<EvaluationEvidence>(&body)
+        .map_err(|_| DeployError::new("parse evaluation ref"))?;
+    validate_deliverable_evaluation_identity(&evaluation)?;
+    Ok((evaluation, body))
 }
 
 fn read_evaluation(

@@ -2,6 +2,7 @@
 
 pub mod artifact;
 pub mod encoding;
+pub mod lineage;
 pub mod options;
 pub mod orchestrate;
 pub mod plan;

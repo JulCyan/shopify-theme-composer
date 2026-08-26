@@ -31,14 +31,14 @@ pub struct DeployError {
 }
 
 impl DeployError {
-    pub(crate) fn new(context: impl Into<String>) -> Self {
+    pub fn new(context: impl Into<String>) -> Self {
         Self {
             context: context.into(),
             discovered_exit_code: None,
         }
     }
 
-    pub(crate) fn with_exit_code(context: impl Into<String>, exit_code: Option<i32>) -> Self {
+    pub fn with_exit_code(context: impl Into<String>, exit_code: Option<i32>) -> Self {
         Self {
             context: context.into(),
             discovered_exit_code: exit_code.filter(|code| *code > 0),

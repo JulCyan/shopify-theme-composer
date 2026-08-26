@@ -12,6 +12,7 @@ use crate::composition::plan::{
     CompositionPurpose, inspect_composition_for_purpose, inspect_composition_with_review_intent,
 };
 use crate::deploy::artifact::{render_deploy_plan_human, run_deploy_plan_arguments};
+use crate::deploy::lineage::{render_deploy_lineage_human, run_deploy_lineage_arguments};
 use crate::deploy::orchestrate::{render_dry_human, run_deploy_arguments};
 #[cfg(not(unix))]
 use crate::dev::DevError;
@@ -125,6 +126,13 @@ where
     {
         let deploy_plan_arguments = arguments.iter().skip(2).cloned().collect::<Vec<_>>();
         return run_deploy_plan(deploy_plan_arguments, stdout, stderr);
+    }
+    if arguments
+        .get(1)
+        .is_some_and(|argument| argument == "deploy-lineage-merge")
+    {
+        let lineage_arguments = arguments.iter().skip(2).cloned().collect::<Vec<_>>();
+        return run_deploy_lineage(lineage_arguments, stdout, stderr);
     }
     let arguments = truncate_dev_arguments(arguments);
 
@@ -252,6 +260,38 @@ fn run_deploy_plan(
                 .and_then(|()| stdout.flush())
             {
                 let _ = writeln!(stderr, "error: deploy-plan-output-failed: {error}");
+                return 1;
+            }
+            if let Some(error) = output.result_error {
+                let _ = writeln!(stderr, "error: {error}");
+                return error.exit_code();
+            }
+            0
+        }
+        Err(error) => {
+            let _ = writeln!(stderr, "error: {error}");
+            error.exit_code()
+        }
+    }
+}
+
+fn run_deploy_lineage(
+    arguments: Vec<OsString>,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> i32 {
+    match run_deploy_lineage_arguments(arguments) {
+        Ok(output) => {
+            let rendered = if output.json_requested {
+                output.machine_json.clone()
+            } else {
+                render_deploy_lineage_human(&output)
+            };
+            if let Err(error) = stdout
+                .write_all(rendered.as_bytes())
+                .and_then(|()| stdout.flush())
+            {
+                let _ = writeln!(stderr, "error: deploy-lineage-output-failed: {error}");
                 return 1;
             }
             if let Some(error) = output.result_error {
