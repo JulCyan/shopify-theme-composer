@@ -72,7 +72,7 @@
 
 ## 10. Final gap review 与 archive
 
-- [ ] 10.1 Fresh运行fmt、strict Clippy、full Rust/Python、differential/metadata及dependency-license gate，记录pass/fail/skip。
-- [ ] 10.2 Fresh运行OpenSpec 1.10 strict、diff-check、count-only leak scan；逐项核对8个MODIFIED composition requirements、11个dev requirements、six fixtures、two-Prepare、fatality/nonfatal continuation。
-- [ ] 10.3 明确标记real Shopify/auth/network/PTY/descendants/crash durability/Git remote/deploy/readback/backfill/Connector/Publish/Live为`Cannot Claim`并取得reviewer approval。
+- [x] 10.1 Fresh运行fmt、strict Clippy、full Rust/Python、differential/metadata及dependency-license gate，记录pass/fail/skip。
+- [x] 10.2 Fresh运行OpenSpec 1.10 strict、diff-check、count-only leak scan；逐项核对8个MODIFIED composition requirements、11个dev requirements、six fixtures、two-Prepare、fatality/nonfatal continuation。
+- [x] 10.3 明确标记real Shopify/auth/network/PTY/descendants/crash durability/Git remote/deploy/readback/backfill/Connector/Publish/Live为`Cannot Claim`并取得reviewer approval。
 - [ ] 10.4 仅在1–10全部完成后native archive并validate all；archive不授权push、merge、Publish或其它remote action。
