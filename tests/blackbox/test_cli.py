@@ -6,6 +6,7 @@ import re
 import socket
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -40,6 +41,32 @@ def render_dev_contract_fixture(name: str, root: Path, *, port: int | None = Non
     if port is not None:
         expected = expected.replace(b"49321", str(port).encode("ascii"))
     return expected.replace(b"<ROOT>", str(root).encode("utf-8"))
+
+
+class DevContractFixtureReaderTests(unittest.TestCase):
+    def test_reader_preserves_lexical_bytes_and_only_replaces_approved_placeholders(
+        self,
+    ) -> None:
+        synthetic_fixture = (
+            b'{  "z": [1,2],\n'
+            b' "escaped": "\\u003cROOT\\u003e", "root":"<ROOT>",\n'
+            b' "port":49321, "text":"49321", "a":1 }\n'
+        )
+        expected = (
+            b'{  "z": [1,2],\n'
+            b' "escaped": "\\u003cROOT\\u003e", '
+            b'"root":"/synthetic/root-49321",\n'
+            b' "port":55123, "text":"55123", "a":1 }\n'
+        )
+
+        with mock.patch.object(Path, "read_bytes", return_value=synthetic_fixture):
+            actual = render_dev_contract_fixture(
+                "plan_unique_worktree.json",
+                Path("/synthetic/root-49321"),
+                port=55123,
+            )
+
+        self.assertEqual(actual, expected)
 
 
 class CompositionCliBlackBoxTests(unittest.TestCase):
