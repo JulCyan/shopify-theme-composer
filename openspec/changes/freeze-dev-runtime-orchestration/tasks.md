@@ -50,19 +50,19 @@
 
 ## 7. Watch signature、safe capture 与 runtime JSON decisions
 
-- [ ] 7.1 先写RED exact three-root metadata-only signature、same-size/same-mtime与mode-only fidelity、500ms/300ms normalization及within-tick order。
-- [ ] 7.2 先写RED RuntimeJSONFile/Change/Decision/Owner/Event schema、exact enums/reasons、decision matrix、generated-header/semantic JSON、general lossy与decision backpressure。
-- [ ] 7.3 先写RED initial capability capture-before-ready及after-ready ancestor/leaf race：后者error/skip tick、previous snapshot/owners、child continue。
-- [ ] 7.4 先写RED capability source create/write/delete race：ancestor/leaf映射existing blocked/error reason，owner gate只比较byte SHA，zero external/replacement mutation，child continue。
+- [x] 7.1 先写RED exact three-root metadata-only signature、same-size/same-mtime与mode-only fidelity、500ms/300ms normalization及within-tick order。
+- [x] 7.2 先写RED RuntimeJSONFile/Change/Decision/Owner/Event schema、exact enums/reasons、decision matrix、generated-header/semantic JSON、general lossy与decision backpressure。
+- [x] 7.3 先写RED initial capability capture-before-ready及after-ready ancestor/leaf race：后者error/skip tick、previous snapshot/owners、child continue。
+- [x] 7.4 先写RED capability source create/write/delete race：ancestor/leaf映射existing blocked/error reason，owner gate只比较byte SHA，zero external/replacement mutation，child continue。
 - [ ] 7.5 实现blocked bytes/authority区分、decision-derived working owners、blocked sorted recheck、recoverable retry、cleanup warning install与rollback-uncertain fatal；不得新增reason/state machine。
 - [ ] 7.6 Mutants覆盖safe scanner替代metadata signature、ready-before-capture、failed candidate install、source_mode gate、ordinary error fatal化与rollback retry。
 
 ## 8. Direct-child supervisor
 
-- [ ] 8.1 先写selected-path RED table：registration after readiness/allocation、no simultaneous priority、parent same-signal、fatal TERM、ordinary nonjoin/direct-only。
-- [ ] 8.2 用injectable deadline/signal errors写ESRCH、non-ESRCH、kill-error仍mandatory reap，约5秒后kill+wait；加入一个bounded real child case。
-- [ ] 8.3 实现synchronous direct-PID supervisor；禁止process group/session/pre-exec/descendant cleanup。
-- [ ] 8.4 Mutants覆盖send-error early return、kill后不wait、group signal、ordinary watcher join、fatal缺TERM与invented priority。
+- [x] 8.1 先写selected-path RED table：registration after readiness/allocation、no simultaneous priority、parent same-signal、fatal TERM、ordinary nonjoin/direct-only。
+- [x] 8.2 用injectable deadline/signal errors写ESRCH、non-ESRCH、kill-error仍mandatory reap，约5秒后kill+wait；加入一个bounded real child case。
+- [x] 8.3 实现synchronous direct-PID supervisor；禁止process group/session/pre-exec/descendant cleanup。
+- [x] 8.4 Mutants覆盖send-error early return、kill后不wait、group signal、ordinary watcher join、fatal缺TERM与invented priority。
 
 ## 9. Hermetic black-box 与 optional differential
 
