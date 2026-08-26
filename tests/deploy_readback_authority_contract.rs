@@ -5,15 +5,17 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use shopify_theme_composer::deploy::lineage::LineageOutcome;
 use shopify_theme_composer::deploy::push::{
     PushGitEnvironment, PushGitFamily, PushGitOutput, PushProcessContext, PushProcessError,
 };
 use shopify_theme_composer::deploy::readback::{
-    GOVERNED_BLOB_LOOKUP_CANNOT_CLAIM, GovernedGitContextMode, GovernedGitKind,
-    GovernedReadbackGitCall, GovernedReadbackGitRunner, GovernedReadbackOptions,
+    FrozenDeployBindingOptions, GOVERNED_BLOB_LOOKUP_CANNOT_CLAIM, GovernedGitContextMode,
+    GovernedGitKind, GovernedReadbackGitCall, GovernedReadbackGitRunner, GovernedReadbackOptions,
     SPECIAL_FILE_CANNOT_CLAIM, SystemGovernedReadbackGitRunner, TEMP_CLEANUP_CANNOT_CLAIM,
     freeze_governed_readback_with_runner, git_commit_path_bytes_if_exists_with_runner,
     readback_deletion_has_boundary_evidence_with_runner,
+    validate_frozen_deploy_binding_with_runner,
 };
 
 const DEPLOY: &str = "1111111111111111111111111111111111111111";
@@ -91,6 +93,80 @@ fn assert_unbounded_blob_policy(call: &GovernedReadbackGitCall, kind: GovernedGi
     assert_eq!(call.wait_delay, None);
     assert_eq!(call.cwd, None);
     assert!(call.stdin_null);
+}
+
+fn binding(outcome: LineageOutcome) -> FrozenDeployBindingOptions {
+    FrozenDeployBindingOptions {
+        connected_root: PathBuf::from("/synthetic/connected"),
+        deploy_commit: match outcome {
+            LineageOutcome::Merged => LINEAGE.to_owned(),
+            LineageOutcome::Reused => BASE.to_owned(),
+        },
+        deploy_ref: match outcome {
+            LineageOutcome::Merged => LINEAGE_PARENT.to_owned(),
+            LineageOutcome::Reused => BASE.to_owned(),
+        },
+        lineage_commit: LINEAGE.to_owned(),
+        artifact_commit: ARTIFACT.to_owned(),
+        outcome,
+        context: PushProcessContext::background(),
+    }
+}
+
+#[test]
+fn frozen_merged_binding_requires_exact_lineage_parents_before_blob_freeze() {
+    let options = binding(LineageOutcome::Merged);
+    let mut runner = FakeGitRunner::from_outputs([parents(&[LINEAGE_PARENT, ARTIFACT])]);
+    validate_frozen_deploy_binding_with_runner(&options, &mut runner)
+        .expect("merged binding passes");
+    assert_eq!(runner.calls.len(), 1);
+    assert_eq!(runner.calls[0].root, options.connected_root);
+    assert_eq!(runner.calls[0].kind, GovernedGitKind::CommitParents);
+    assert_eq!(runner.calls[0].context_mode, GovernedGitContextMode::Caller);
+    assert_eq!(runner.calls[0].family, PushGitFamily::StdoutOutput);
+    assert_eq!(
+        arguments(&runner.calls[0]),
+        ["show", "-s", "--format=%P", LINEAGE]
+    );
+
+    let mut wrong_parent = FakeGitRunner::from_outputs([parents(&[BASE, ARTIFACT])]);
+    assert!(validate_frozen_deploy_binding_with_runner(&options, &mut wrong_parent).is_err());
+    let mut malformed = options.clone();
+    malformed.deploy_commit = "not-a-commit".to_owned();
+    let mut zero = FakeGitRunner::default();
+    assert!(validate_frozen_deploy_binding_with_runner(&malformed, &mut zero).is_err());
+    assert!(zero.calls.is_empty());
+}
+
+#[test]
+fn frozen_reused_binding_adds_exact_combined_first_parent_history_lookup() {
+    let options = binding(LineageOutcome::Reused);
+    let mut runner = FakeGitRunner::from_outputs([
+        parents(&[LINEAGE_PARENT, ARTIFACT]),
+        success(format!("{BASE}\n{LINEAGE}\n{LINEAGE_PARENT}\n").into_bytes()),
+    ]);
+    validate_frozen_deploy_binding_with_runner(&options, &mut runner)
+        .expect("reused binding is first-parent reachable");
+    assert_eq!(runner.calls.len(), 2);
+    assert_eq!(runner.calls[1].root, options.connected_root);
+    assert_eq!(runner.calls[1].kind, GovernedGitKind::FirstParentHistory);
+    assert_eq!(runner.calls[1].context_mode, GovernedGitContextMode::Caller);
+    assert_eq!(runner.calls[1].family, PushGitFamily::CombinedOutput);
+    assert_eq!(runner.calls[1].environment, PushGitEnvironment::Parent);
+    assert_eq!(runner.calls[1].timeout, None);
+    assert_eq!(runner.calls[1].wait_delay, None);
+    assert_eq!(runner.calls[1].cwd, None);
+    assert!(runner.calls[1].stdin_null);
+    assert_eq!(
+        arguments(&runner.calls[1]),
+        ["rev-list", "--first-parent", BASE]
+    );
+
+    let mut missing = FakeGitRunner::from_outputs([
+        parents(&[LINEAGE_PARENT, ARTIFACT]),
+        success(format!("{BASE}\n{LINEAGE_PARENT}\n").into_bytes()),
+    ]);
+    assert!(validate_frozen_deploy_binding_with_runner(&options, &mut missing).is_err());
 }
 
 #[test]

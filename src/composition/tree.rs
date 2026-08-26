@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::fmt;
 #[cfg(unix)]
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 pub const ALLOWED_ROOTS: [&str; 8] = [
     "assets",
@@ -127,6 +127,250 @@ pub fn freeze_tree(root: &Path, kind: TreeKind) -> Result<FrozenTree, TreeError>
         lifetime: std::marker::PhantomData,
     };
     scanner.freeze(root)
+}
+
+/// Freezes a theme tree while binding every directory component below a real
+/// project root. This preserves the deploy readback boundary: an absolute
+/// path outside the project, a symlinked ancestor, or an ancestor replacement
+/// cannot redirect the scan to a different tree.
+pub fn freeze_tree_contained(
+    project_root: &Path,
+    theme_root: &Path,
+    kind: TreeKind,
+) -> Result<FrozenTree, TreeError> {
+    #[cfg(not(unix))]
+    {
+        let _ = (project_root, theme_root);
+        return Err(TreeError::new(
+            kind.error_category(),
+            "contained filesystem identity is unsupported",
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        let project = absolute_clean_path(project_root, None)
+            .map_err(|reason| TreeError::new(kind.error_category(), reason))?;
+        let theme = absolute_clean_path(theme_root, Some(&project))
+            .map_err(|reason| TreeError::new(kind.error_category(), reason))?;
+        let relative = theme.strip_prefix(&project).map_err(|_| {
+            TreeError::new(
+                kind.error_category(),
+                "theme root must stay below project root",
+            )
+        })?;
+        let segments = relative
+            .components()
+            .map(|component| match component {
+                Component::Normal(segment) => Ok(segment.to_owned()),
+                _ => Err(TreeError::new(
+                    kind.error_category(),
+                    "theme root contains an unsafe path segment",
+                )),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if segments.is_empty() {
+            return Err(TreeError::new(
+                kind.error_category(),
+                "theme root must stay below project root",
+            ));
+        }
+
+        let project_before = std::fs::symlink_metadata(&project)
+            .map(Metadata::from_just_metadata)
+            .map_err(|error| {
+                TreeError::new(
+                    kind.error_category(),
+                    format!("project root: inspect: {error}"),
+                )
+            })?;
+        if project_before.is_symlink() || !project_before.is_dir() {
+            return Err(TreeError::new(
+                kind.error_category(),
+                "project root must be a real directory",
+            ));
+        }
+        let mut current =
+            Dir::open_ambient_dir(&project, ambient_authority()).map_err(|error| {
+                TreeError::new(
+                    kind.error_category(),
+                    format!("project root: open: {error}"),
+                )
+            })?;
+        let project_opened = current.dir_metadata().map_err(|error| {
+            TreeError::new(
+                kind.error_category(),
+                format!("project root: inspect opened handle: {error}"),
+            )
+        })?;
+        ensure_same_metadata(&project_before, &project_opened).map_err(|reason| {
+            TreeError::new(
+                kind.error_category(),
+                format!("project root changed during open: {reason}"),
+            )
+        })?;
+
+        let mut current_info = project_opened;
+        let mut traversed = PathBuf::new();
+        for segment in &segments {
+            traversed.push(segment);
+            let before = current.symlink_metadata(segment).map_err(|error| {
+                TreeError::new(
+                    kind.error_category(),
+                    format!(
+                        "theme root segment {}: inspect: {error}",
+                        traversed.display()
+                    ),
+                )
+            })?;
+            if before.is_symlink() || !before.is_dir() {
+                return Err(TreeError::new(
+                    kind.error_category(),
+                    format!(
+                        "theme root segment {} must be a real directory",
+                        traversed.display()
+                    ),
+                ));
+            }
+            let next = current.open_dir(segment).map_err(|error| {
+                TreeError::new(
+                    kind.error_category(),
+                    format!("theme root segment {}: open: {error}", traversed.display()),
+                )
+            })?;
+            let opened = next.dir_metadata().map_err(|error| {
+                TreeError::new(
+                    kind.error_category(),
+                    format!(
+                        "theme root segment {}: inspect opened handle: {error}",
+                        traversed.display()
+                    ),
+                )
+            })?;
+            let after = current.symlink_metadata(segment).map_err(|error| {
+                TreeError::new(
+                    kind.error_category(),
+                    format!(
+                        "theme root segment {}: verify path: {error}",
+                        traversed.display()
+                    ),
+                )
+            })?;
+            ensure_same_metadata(&before, &opened).map_err(|reason| {
+                TreeError::new(
+                    kind.error_category(),
+                    format!(
+                        "theme root segment {} changed during open: {reason}",
+                        traversed.display()
+                    ),
+                )
+            })?;
+            ensure_same_metadata(&before, &after).map_err(|reason| {
+                TreeError::new(
+                    kind.error_category(),
+                    format!(
+                        "theme root segment {} changed during open: {reason}",
+                        traversed.display()
+                    ),
+                )
+            })?;
+            current = next;
+            current_info = opened;
+        }
+
+        let mut scanner = Scanner {
+            kind,
+            #[cfg(test)]
+            hook: None,
+            #[cfg(not(test))]
+            lifetime: std::marker::PhantomData,
+        };
+        let frozen = scanner.freeze_opened(&current, &current_info)?.tree;
+
+        let mut public_path = project.clone();
+        let public_project = std::fs::symlink_metadata(&public_path)
+            .map(Metadata::from_just_metadata)
+            .map_err(|error| {
+                TreeError::new(
+                    kind.error_category(),
+                    format!("project root: verify after scan: {error}"),
+                )
+            })?;
+        if public_project.is_symlink() || !public_project.is_dir() {
+            return Err(TreeError::new(
+                kind.error_category(),
+                "project root must remain a real directory",
+            ));
+        }
+        for segment in &segments {
+            public_path.push(segment);
+            let public = std::fs::symlink_metadata(&public_path)
+                .map(Metadata::from_just_metadata)
+                .map_err(|error| {
+                    TreeError::new(
+                        kind.error_category(),
+                        format!("theme root public path: verify: {error}"),
+                    )
+                })?;
+            if public.is_symlink() || !public.is_dir() {
+                return Err(TreeError::new(
+                    kind.error_category(),
+                    "theme root public path must remain a real directory",
+                ));
+            }
+            if public_path == theme && !same_file_identity(&current_info, &public) {
+                return Err(TreeError::new(
+                    kind.error_category(),
+                    "theme root public identity changed during scan",
+                ));
+            }
+        }
+        let opened_after = current.dir_metadata().map_err(|error| {
+            TreeError::new(
+                kind.error_category(),
+                format!("theme root opened identity: verify: {error}"),
+            )
+        })?;
+        if !same_file_identity(&current_info, &opened_after) {
+            return Err(TreeError::new(
+                kind.error_category(),
+                "opened theme root identity changed during scan",
+            ));
+        }
+        Ok(frozen)
+    }
+}
+
+fn absolute_clean_path(path: &Path, relative_base: Option<&Path>) -> Result<PathBuf, String> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Some(base) = relative_base {
+        base.join(path)
+    } else {
+        std::env::current_dir()
+            .map_err(|error| format!("resolve current directory: {error}"))?
+            .join(path)
+    };
+    let mut clean = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::Prefix(prefix) => clean.push(prefix.as_os_str()),
+            Component::RootDir => clean.push(Path::new("/")),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let _ = clean.pop();
+            }
+            Component::Normal(segment) => clean.push(segment),
+        }
+    }
+    Ok(clean)
+}
+
+#[cfg(unix)]
+fn same_file_identity(left: &Metadata, right: &Metadata) -> bool {
+    use cap_std::fs::MetadataExt;
+
+    left.dev() == right.dev() && left.ino() == right.ino()
 }
 
 #[cfg(unix)]

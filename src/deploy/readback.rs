@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use super::lineage::LineageOutcome;
 use super::push::{
     NETWORK_GIT_WAIT_DELAY, PushGitCall, PushGitEnvironment, PushGitFamily, PushGitKind,
     PushGitOutput, PushGitRunner, PushProcessContext, PushProcessError, SystemPushGitRunner,
@@ -122,6 +123,7 @@ pub struct PullOptions {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GovernedGitKind {
     CommitParents,
+    FirstParentHistory,
     ListBlob,
     ReadBlob,
 }
@@ -164,7 +166,11 @@ impl GovernedReadbackGitRunner for SystemGovernedReadbackGitRunner {
                 SystemPushGitRunner.run(PushGitCall {
                     root: call.root,
                     arguments: call.arguments,
-                    kind: PushGitKind::ReadbackParents,
+                    kind: if call.kind == GovernedGitKind::FirstParentHistory {
+                        PushGitKind::ReadbackFirstParentHistory
+                    } else {
+                        PushGitKind::ReadbackParents
+                    },
                     family: call.family,
                     environment: call.environment,
                     timeout: call.timeout,
@@ -193,6 +199,17 @@ pub struct GovernedReadbackOptions {
 pub struct FrozenReadbackAuthority {
     pub expected_files: BTreeMap<String, Vec<u8>>,
     pub expected_missing_paths: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FrozenDeployBindingOptions {
+    pub connected_root: PathBuf,
+    pub deploy_commit: String,
+    pub deploy_ref: String,
+    pub lineage_commit: String,
+    pub artifact_commit: String,
+    pub outcome: LineageOutcome,
+    pub context: PushProcessContext,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -845,6 +862,75 @@ fn readback_delivery_failure(
     (result, Some(ReadbackDeliveryError::new(phase, error)))
 }
 
+pub fn validate_frozen_deploy_binding(
+    options: &FrozenDeployBindingOptions,
+) -> Result<(), ReadbackError> {
+    validate_frozen_deploy_binding_with_runner(options, &mut SystemGovernedReadbackGitRunner)
+}
+
+pub fn validate_frozen_deploy_binding_with_runner<Runner: GovernedReadbackGitRunner>(
+    options: &FrozenDeployBindingOptions,
+    runner: &mut Runner,
+) -> Result<(), ReadbackError> {
+    if !canonical_sha_bytes(options.deploy_commit.as_bytes())
+        || !canonical_sha_bytes(options.lineage_commit.as_bytes())
+        || !canonical_sha_bytes(options.artifact_commit.as_bytes())
+    {
+        return Err(ReadbackError::new(
+            "exact deploy, lineage, and artifact commits are required",
+        ));
+    }
+    let parents = exact_commit_parents_with_runner(
+        &options.connected_root,
+        &options.lineage_commit,
+        &options.context,
+        runner,
+    )?;
+    if parents.len() != 2 || parents[1] != options.artifact_commit {
+        return Err(ReadbackError::new(
+            "governed lineage does not retain the artifact as its second parent",
+        ));
+    }
+    match options.outcome {
+        LineageOutcome::Merged => {
+            if options.deploy_commit != options.lineage_commit || parents[0] != options.deploy_ref {
+                return Err(ReadbackError::new(
+                    "merged governed deploy binding does not match the frozen connected head",
+                ));
+            }
+        }
+        LineageOutcome::Reused => {
+            if options.deploy_commit != options.deploy_ref {
+                return Err(ReadbackError::new(
+                    "reused governed deploy binding does not match the frozen connected head",
+                ));
+            }
+            let history = runner.run(caller_combined_git_call(
+                &options.connected_root,
+                GovernedGitKind::FirstParentHistory,
+                [
+                    OsString::from("rev-list"),
+                    OsString::from("--first-parent"),
+                    OsString::from(&options.deploy_commit),
+                ],
+                options.context.clone(),
+            ));
+            if let Some(error) = history.error {
+                return Err(readback_error_from_push_process(
+                    error,
+                    "read governed deploy first-parent history",
+                ));
+            }
+            if !unicode_fields_bytes(&history.output).contains(&options.lineage_commit.as_bytes()) {
+                return Err(ReadbackError::new(
+                    "reused lineage is not on the deploy first-parent chain",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn freeze_governed_readback(
     options: &GovernedReadbackOptions,
     paths: &[String],
@@ -1090,6 +1176,27 @@ fn caller_git_call<const COUNT: usize>(
         kind,
         context_mode: GovernedGitContextMode::Caller,
         family: PushGitFamily::StdoutOutput,
+        environment: PushGitEnvironment::Parent,
+        timeout: None,
+        wait_delay: None,
+        cwd: None,
+        context: Some(context),
+        stdin_null: true,
+    }
+}
+
+fn caller_combined_git_call<const COUNT: usize>(
+    root: &Path,
+    kind: GovernedGitKind,
+    arguments: [OsString; COUNT],
+    context: PushProcessContext,
+) -> GovernedReadbackGitCall {
+    GovernedReadbackGitCall {
+        root: root.to_path_buf(),
+        arguments: arguments.into_iter().collect(),
+        kind,
+        context_mode: GovernedGitContextMode::Caller,
+        family: PushGitFamily::CombinedOutput,
         environment: PushGitEnvironment::Parent,
         timeout: None,
         wait_delay: None,

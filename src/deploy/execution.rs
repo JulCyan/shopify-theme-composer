@@ -1,5 +1,6 @@
 //! Serial deploy execution state and structured report projection.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
@@ -8,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde::Serialize;
+
+use crate::composition::tree::{TreeKind, freeze_tree_contained};
 
 use super::artifact::{DeployArtifactReport, validate_report as validate_deploy_artifact_report};
 use super::connected::{
@@ -21,8 +24,15 @@ use super::lineage::{
 };
 use super::plan::{Plan, Step, StepId, StepStatus, ThemeCheckMode, readback_command};
 use super::push::{
-    PushGitRunner, PushOptions, PushProcessContext, PushSuccessReport,
+    PushGitRunner, PushOptions, PushProcessContext, PushSuccessReport, SystemPushGitRunner,
     push_governed_deploy_with_runner,
+};
+use super::readback::{
+    FrozenDeployBindingOptions, FrozenReadbackAuthority, GovernedReadbackOptions,
+    ReadbackDeliveryError, ReadbackDeliveryOptions, ReadbackDeliveryResult,
+    SystemGovernedReadbackGitRunner, SystemReadbackFilesystem, SystemReadbackPollTimer,
+    SystemThemePullRunner, clean_readback_path, freeze_governed_readback_with_runner,
+    run_readback_delivery_with, validate_frozen_deploy_binding_with_runner,
 };
 use super::runtime::Run;
 use super::source_gate::{SourceBranchGateStatus, inspect_source_branch_gate_with_git};
@@ -240,6 +250,162 @@ impl Default for ExecutionProcessContext {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReadbackArtifactInspection {
+    pub root_sha256: String,
+    pub files: BTreeMap<String, Vec<u8>>,
+}
+
+pub trait ReadbackStepRuntime {
+    fn configured_poll_interval_nanos(&self) -> i64 {
+        0
+    }
+
+    fn configured_poll_timeout_nanos(&self) -> i64 {
+        0
+    }
+
+    fn validate_artifact_governance(
+        &mut self,
+        plan: &Plan,
+        report: &DeployArtifactReport,
+    ) -> Result<(), ExecutionError>;
+
+    fn inspect_artifact(
+        &mut self,
+        plan: &Plan,
+        report: &DeployArtifactReport,
+    ) -> Result<ReadbackArtifactInspection, ExecutionError>;
+
+    fn validate_remote_binding(
+        &mut self,
+        options: &FrozenDeployBindingOptions,
+    ) -> Result<(), ExecutionError>;
+
+    fn freeze_remote_authority(
+        &mut self,
+        options: &GovernedReadbackOptions,
+        paths: &[String],
+    ) -> Result<FrozenReadbackAuthority, ExecutionError>;
+
+    fn deliver(
+        &mut self,
+        options: ReadbackDeliveryOptions,
+        target_context: &TargetProcessContext,
+        push_context: &PushProcessContext,
+    ) -> (ReadbackDeliveryResult, Option<ReadbackDeliveryError>);
+}
+
+pub struct SystemReadbackStepRuntime {
+    governed_git: SystemGovernedReadbackGitRunner,
+    pull: SystemThemePullRunner,
+    filesystem: SystemReadbackFilesystem,
+    timer: SystemReadbackPollTimer,
+    final_git: SystemPushGitRunner,
+    configured_poll_interval_nanos: i64,
+    configured_poll_timeout_nanos: i64,
+}
+
+impl SystemReadbackStepRuntime {
+    pub fn with_poll_configuration(interval_nanos: i64, timeout_nanos: i64) -> Self {
+        Self {
+            configured_poll_interval_nanos: interval_nanos,
+            configured_poll_timeout_nanos: timeout_nanos,
+            ..Self::default()
+        }
+    }
+}
+
+impl Default for SystemReadbackStepRuntime {
+    fn default() -> Self {
+        Self {
+            governed_git: SystemGovernedReadbackGitRunner,
+            pull: SystemThemePullRunner,
+            filesystem: SystemReadbackFilesystem,
+            timer: SystemReadbackPollTimer::default(),
+            final_git: SystemPushGitRunner,
+            configured_poll_interval_nanos: 0,
+            configured_poll_timeout_nanos: 0,
+        }
+    }
+}
+
+impl ReadbackStepRuntime for SystemReadbackStepRuntime {
+    fn configured_poll_interval_nanos(&self) -> i64 {
+        self.configured_poll_interval_nanos
+    }
+
+    fn configured_poll_timeout_nanos(&self) -> i64 {
+        self.configured_poll_timeout_nanos
+    }
+
+    fn validate_artifact_governance(
+        &mut self,
+        plan: &Plan,
+        report: &DeployArtifactReport,
+    ) -> Result<(), ExecutionError> {
+        validate_artifact_report_for_plan(plan, report)
+    }
+
+    fn inspect_artifact(
+        &mut self,
+        plan: &Plan,
+        _report: &DeployArtifactReport,
+    ) -> Result<ReadbackArtifactInspection, ExecutionError> {
+        let artifact_root = Path::new(&plan.dist_root);
+        let artifact_root = if artifact_root.is_absolute() {
+            artifact_root.to_path_buf()
+        } else {
+            plan.project_root.join(artifact_root)
+        };
+        let tree = freeze_tree_contained(&plan.project_root, &artifact_root, TreeKind::Source)
+            .map_err(|_| ExecutionError::new("freeze readback artifact"))?;
+        let root_sha256 = tree
+            .root_sha256
+            .ok_or_else(|| ExecutionError::new("readback artifact root identity is unavailable"))?;
+        let files = tree
+            .files
+            .into_iter()
+            .map(|file| (file.path, file.bytes))
+            .collect();
+        Ok(ReadbackArtifactInspection { root_sha256, files })
+    }
+
+    fn validate_remote_binding(
+        &mut self,
+        options: &FrozenDeployBindingOptions,
+    ) -> Result<(), ExecutionError> {
+        validate_frozen_deploy_binding_with_runner(options, &mut self.governed_git)
+            .map_err(|error| ExecutionError::with_exit_code(error.to_string(), error.exit_code()))
+    }
+
+    fn freeze_remote_authority(
+        &mut self,
+        options: &GovernedReadbackOptions,
+        paths: &[String],
+    ) -> Result<FrozenReadbackAuthority, ExecutionError> {
+        freeze_governed_readback_with_runner(options, paths, &mut self.governed_git)
+            .map_err(|error| ExecutionError::with_exit_code(error.to_string(), error.exit_code()))
+    }
+
+    fn deliver(
+        &mut self,
+        options: ReadbackDeliveryOptions,
+        target_context: &TargetProcessContext,
+        push_context: &PushProcessContext,
+    ) -> (ReadbackDeliveryResult, Option<ReadbackDeliveryError>) {
+        run_readback_delivery_with(
+            options,
+            target_context,
+            push_context,
+            &mut self.pull,
+            &mut self.filesystem,
+            &mut self.timer,
+            &mut self.final_git,
+        )
+    }
+}
+
 pub struct SystemExecutionAdapter<
     Runner = SystemConnectedGitRunner,
     ProcessRunner = SystemExecutionProcessRunner,
@@ -250,6 +416,7 @@ pub struct SystemExecutionAdapter<
     context: ExecutionProcessContext,
     artifact_report: Option<DeployArtifactReport>,
     lineage_report: Option<LineageReport>,
+    readback_runtime: SystemReadbackStepRuntime,
 }
 
 impl SystemExecutionAdapter<SystemConnectedGitRunner, SystemExecutionProcessRunner> {
@@ -261,6 +428,7 @@ impl SystemExecutionAdapter<SystemConnectedGitRunner, SystemExecutionProcessRunn
             context: ExecutionProcessContext::background(),
             artifact_report: None,
             lineage_report: None,
+            readback_runtime: SystemReadbackStepRuntime::default(),
         }
     }
 }
@@ -274,6 +442,7 @@ impl<Runner> SystemExecutionAdapter<Runner, SystemExecutionProcessRunner> {
             context: ExecutionProcessContext::background(),
             artifact_report: None,
             lineage_report: None,
+            readback_runtime: SystemReadbackStepRuntime::default(),
         }
     }
 }
@@ -287,6 +456,7 @@ impl<Runner, ProcessRunner> SystemExecutionAdapter<Runner, ProcessRunner> {
             context: ExecutionProcessContext::background(),
             artifact_report: None,
             lineage_report: None,
+            readback_runtime: SystemReadbackStepRuntime::default(),
         }
     }
 
@@ -303,6 +473,7 @@ impl<Runner, ProcessRunner> SystemExecutionAdapter<Runner, ProcessRunner> {
             context,
             artifact_report: None,
             lineage_report: None,
+            readback_runtime: SystemReadbackStepRuntime::default(),
         }
     }
 
@@ -312,6 +483,28 @@ impl<Runner, ProcessRunner> SystemExecutionAdapter<Runner, ProcessRunner> {
 
     pub const fn process_runner(&self) -> &ProcessRunner {
         &self.process_runner
+    }
+
+    pub fn with_readback_poll_configuration(
+        mut self,
+        interval_nanos: i64,
+        timeout_nanos: i64,
+    ) -> Self {
+        self.readback_runtime =
+            SystemReadbackStepRuntime::with_poll_configuration(interval_nanos, timeout_nanos);
+        self
+    }
+
+    pub fn readback_poll_interval_nanos(&self) -> i64 {
+        super::readback::effective_readback_poll_interval(
+            self.readback_runtime.configured_poll_interval_nanos(),
+        )
+    }
+
+    pub fn readback_poll_timeout_nanos(&self) -> i64 {
+        super::readback::effective_readback_poll_timeout(
+            self.readback_runtime.configured_poll_timeout_nanos(),
+        )
     }
 }
 
@@ -457,6 +650,16 @@ where
                 self.artifact_report.as_ref(),
                 self.lineage_report.as_ref(),
                 self.context.push.clone(),
+            );
+        }
+        if step.id == StepId::Readback {
+            return run_readback_step_with_runtime(
+                &mut self.readback_runtime,
+                plan,
+                self.artifact_report.as_ref(),
+                self.lineage_report.as_ref(),
+                &self.context.target,
+                &self.context.push,
             );
         }
         if step.id == StepId::DeployBranchSync {
@@ -637,6 +840,210 @@ fn run_lineage_step<Runner: ExecutionProcessRunner>(
             ..ExecutionStepResult::default()
         },
         None,
+    )
+}
+
+pub fn run_readback_step_with_runtime<Runtime: ReadbackStepRuntime + ?Sized>(
+    runtime: &mut Runtime,
+    plan: &Plan,
+    artifact_report: Option<&DeployArtifactReport>,
+    lineage_report: Option<&LineageReport>,
+    target_context: &TargetProcessContext,
+    push_context: &PushProcessContext,
+) -> (ExecutionStepResult, Option<ExecutionError>) {
+    if plan.readback_paths.is_empty() {
+        return readback_step_failure(
+            "path-authority",
+            ExecutionError::new("readback requires deploy branch update readback paths"),
+        );
+    }
+    let Some(artifact_report) = artifact_report else {
+        return readback_step_failure(
+            "expected-freeze",
+            ExecutionError::new("readback requires validated deploy artifact governance"),
+        );
+    };
+    if let Err(error) = runtime.validate_artifact_governance(plan, artifact_report) {
+        return readback_step_failure("expected-freeze", error);
+    }
+    let inspection = match runtime.inspect_artifact(plan, artifact_report) {
+        Ok(inspection) => inspection,
+        Err(error) => return readback_step_failure("expected-freeze", error),
+    };
+    if inspection.root_sha256 != artifact_report.artifact_root_sha256 {
+        return readback_step_failure(
+            "expected-freeze",
+            ExecutionError::new("readback artifact root changed after governance validation"),
+        );
+    }
+    let Some(target) = plan.target.clone() else {
+        return readback_step_failure(
+            "result-construction",
+            ExecutionError::new("readback requires a resolved Shopify target"),
+        );
+    };
+
+    let (
+        authority,
+        expected_source,
+        expected_deploy_commit,
+        governed_deploy_commit,
+        artifact_commit,
+    ) = if plan.remote_write {
+        let Some(lineage_report) = lineage_report else {
+            return readback_step_failure(
+                "expected-freeze",
+                ExecutionError::new("readback requires validated governed lineage"),
+            );
+        };
+        let identities = (
+            lineage_report.deploy_commit.clone(),
+            lineage_report.lineage_commit.clone(),
+            lineage_report.artifact_commit.clone(),
+            lineage_report.outcome,
+        );
+        let (Some(deploy_commit), Some(lineage_commit), Some(artifact_commit), Some(outcome)) =
+            identities
+        else {
+            return readback_step_failure(
+                "expected-freeze",
+                ExecutionError::new("readback governed lineage identities are incomplete"),
+            );
+        };
+        let binding = FrozenDeployBindingOptions {
+            connected_root: PathBuf::from(&plan.connected_root),
+            deploy_commit: deploy_commit.clone(),
+            deploy_ref: plan.deploy_ref.clone(),
+            lineage_commit: lineage_commit.clone(),
+            artifact_commit: artifact_commit.clone(),
+            outcome,
+            context: push_context.clone(),
+        };
+        if let Err(error) = runtime.validate_remote_binding(&binding) {
+            return readback_step_failure("expected-freeze", error);
+        }
+        let governed = GovernedReadbackOptions {
+            connected_root: PathBuf::from(&plan.connected_root),
+            deploy_commit: deploy_commit.clone(),
+            readback_base: plan.remote_deploy_ref.clone(),
+            deploy_ref: plan.deploy_ref.clone(),
+            lineage_commit,
+            artifact_commit: artifact_commit.clone(),
+            context: push_context.clone(),
+        };
+        let authority = match runtime.freeze_remote_authority(&governed, &plan.readback_paths) {
+            Ok(authority) => authority,
+            Err(error) => return readback_step_failure("expected-freeze", error),
+        };
+        (
+            authority,
+            "governed_deploy_commit".to_owned(),
+            deploy_commit.clone(),
+            deploy_commit,
+            artifact_commit,
+        )
+    } else {
+        let authority = match freeze_local_readback_authority(&inspection, &plan.readback_paths) {
+            Ok(authority) => authority,
+            Err(error) => return readback_step_failure("expected-freeze", error),
+        };
+        (
+            authority,
+            "deploy_artifact".to_owned(),
+            String::new(),
+            String::new(),
+            String::new(),
+        )
+    };
+    let delivery_options = ReadbackDeliveryOptions {
+        pull: super::readback::PullOptions {
+            store: target.shopify_store.clone(),
+            theme_id: target.theme_id.clone(),
+            paths: plan.readback_paths.clone(),
+            dist_root: None,
+            expected_files: Some(authority.expected_files),
+            expected_missing_paths: authority.expected_missing_paths,
+        },
+        target,
+        artifact_root_sha256: inspection.root_sha256,
+        readback_expected_source: expected_source,
+        readback_expected_deploy_commit: expected_deploy_commit,
+        remote_write: plan.remote_write,
+        connected_root: PathBuf::from(&plan.connected_root),
+        deploy_branch: plan.deploy_branch.clone(),
+        governed_deploy_commit,
+        artifact_commit,
+        configured_poll_interval_nanos: runtime.configured_poll_interval_nanos(),
+        configured_poll_timeout_nanos: runtime.configured_poll_timeout_nanos(),
+    };
+    let (delivery, error) = runtime.deliver(delivery_options, target_context, push_context);
+    let readback = delivery
+        .readback
+        .as_ref()
+        .map(|readback| serde_json::to_value(readback).expect("readback result serializes"));
+    let result = ExecutionStepResult {
+        summary: delivery.summary,
+        evidence: Some(delivery.evidence),
+        readback,
+        ..ExecutionStepResult::default()
+    };
+    let error =
+        error.map(|error| ExecutionError::with_exit_code(error.to_string(), error.exit_code()));
+    (result, error)
+}
+
+fn freeze_local_readback_authority(
+    inspection: &ReadbackArtifactInspection,
+    paths: &[String],
+) -> Result<FrozenReadbackAuthority, ExecutionError> {
+    let mut expected_files = BTreeMap::new();
+    for raw in paths {
+        let path = clean_readback_path(raw)
+            .map_err(|_| ExecutionError::new("readback artifact path is unsafe"))?;
+        if path != *raw {
+            return Err(ExecutionError::new(
+                "readback artifact path is unsafe or non-canonical",
+            ));
+        }
+        if expected_files.contains_key(&path) {
+            return Err(ExecutionError::new("readback artifact path is duplicated"));
+        }
+        let body = inspection
+            .files
+            .get(&path)
+            .ok_or_else(|| ExecutionError::new("readback artifact path is missing"))?;
+        expected_files.insert(path, body.clone());
+    }
+    Ok(FrozenReadbackAuthority {
+        expected_files,
+        expected_missing_paths: Vec::new(),
+    })
+}
+
+fn readback_step_failure(
+    phase: &'static str,
+    error: ExecutionError,
+) -> (ExecutionStepResult, Option<ExecutionError>) {
+    let mut evidence = serde_json::Map::new();
+    if let Some(exit_status) = error.discovered_exit_code {
+        evidence.insert("exit_status".to_owned(), serde_json::json!(exit_status));
+    }
+    evidence.insert("failure_phase".to_owned(), serde_json::json!(phase));
+    evidence.insert(
+        "process_category".to_owned(),
+        serde_json::json!(if error.discovered_exit_code.is_some() {
+            "nonzero"
+        } else {
+            "validation"
+        }),
+    );
+    (
+        ExecutionStepResult {
+            summary: format!("step readback failed during {phase}"),
+            evidence: Some(serde_json::Value::Object(evidence)),
+            ..ExecutionStepResult::default()
+        },
+        Some(error),
     )
 }
 

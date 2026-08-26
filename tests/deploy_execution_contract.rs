@@ -1216,6 +1216,26 @@ fn system_validation_stops_target_and_declared_branch_mismatches_before_connecte
 }
 
 #[test]
+fn system_execution_adapter_exposes_only_positive_readback_poll_overrides() {
+    let temporary = tempfile::tempdir().expect("create adapter polling fixture");
+    let runner = GitRunner {
+        calls: Vec::new(),
+        outputs: VecDeque::new(),
+        sync_calls: Vec::new(),
+        sync_outputs: VecDeque::new(),
+    };
+    let adapter = SystemExecutionAdapter::with_runner(temporary.path().to_owned(), runner);
+    assert_eq!(adapter.readback_poll_interval_nanos(), 5_000_000_000);
+    assert_eq!(adapter.readback_poll_timeout_nanos(), 120_000_000_000);
+    let adapter = adapter.with_readback_poll_configuration(17, 29);
+    assert_eq!(adapter.readback_poll_interval_nanos(), 17);
+    assert_eq!(adapter.readback_poll_timeout_nanos(), 29);
+    let adapter = adapter.with_readback_poll_configuration(-1, 0);
+    assert_eq!(adapter.readback_poll_interval_nanos(), 5_000_000_000);
+    assert_eq!(adapter.readback_poll_timeout_nanos(), 120_000_000_000);
+}
+
+#[test]
 fn late_readback_failures_preserve_passed_result_and_select_exact_cannot_claim_vector() {
     let late_cases = [
         (
