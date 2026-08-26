@@ -9,6 +9,7 @@ pub mod options;
 pub mod orchestrate;
 pub mod plan;
 pub mod preflight;
+pub mod push;
 pub mod runtime;
 pub mod source;
 pub mod source_gate;

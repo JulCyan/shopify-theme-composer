@@ -985,7 +985,7 @@ fn apply_environment(command: &mut Command, profile: SyncGitEnvironment) {
     command.envs(environment);
 }
 
-fn noninteractive_environment(
+pub(crate) fn noninteractive_environment(
     source: &[(OsString, OsString)],
     profile: SyncGitEnvironment,
 ) -> Vec<(OsString, OsString)> {

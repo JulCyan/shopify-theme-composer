@@ -170,20 +170,51 @@ fn blank_root_and_each_identity_or_readiness_gate_stop_before_later_children() {
 #[test]
 fn process_failures_preserve_only_safe_category_exit_and_action() {
     let project = tempfile::tempdir().expect("create project root");
-    for (failure, expected) in [
-        (ConnectedProcessError::Start, "connected-git-start-failed"),
+    for (failure, expected, expected_category) in [
+        (
+            ConnectedProcessError::Start,
+            "connected-git-start-failed",
+            "start",
+        ),
         (
             ConnectedProcessError::Exit(Some(29)),
             "Git exited with status 29",
+            "nonzero",
         ),
         (
             ConnectedProcessError::Exit(None),
             "without a positive exit status",
+            "nonzero",
         ),
-        (ConnectedProcessError::Wait, "connected-git-wait-failed"),
+        (
+            ConnectedProcessError::Wait,
+            "connected-git-wait-failed",
+            "io",
+        ),
         (
             ConnectedProcessError::Capture,
             "connected-git-capture-failed",
+            "io",
+        ),
+        (
+            ConnectedProcessError::TimedOut,
+            "connected-git-timeout",
+            "timeout",
+        ),
+        (
+            ConnectedProcessError::WaitDelay,
+            "connected-git-wait-delay",
+            "io",
+        ),
+        (
+            ConnectedProcessError::Cancelled,
+            "connected-git-cancelled",
+            "cancelled",
+        ),
+        (
+            ConnectedProcessError::CancelledBeforeSpawn,
+            "connected-git-cancelled",
+            "cancelled",
         ),
     ] {
         let mut runner = FakeRunner {
@@ -202,6 +233,7 @@ fn process_failures_preserve_only_safe_category_exit_and_action() {
         assert!(rendered.contains("verify local Git and retry"));
         assert!(!rendered.contains("synthetic-credential-value"));
         assert_eq!(error.exit_code(), failure.exit_code());
+        assert_eq!(error.process_category(), Some(expected_category));
         assert_eq!(runner.calls.len(), 1);
     }
 }

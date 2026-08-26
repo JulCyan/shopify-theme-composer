@@ -11,14 +11,15 @@ use std::process::{Command, Stdio};
 use sha2::{Digest, Sha256};
 use shopify_theme_composer::composition::tree::{TreeKind, freeze_tree};
 use shopify_theme_composer::deploy::connected::{
-    ConnectedGitCall, ConnectedGitRunner, ConnectedProcessError,
+    ConnectedGitCall, ConnectedGitRunner, ConnectedProcessError, SystemConnectedGitRunner,
 };
 use shopify_theme_composer::deploy::execution::{
-    ExecutionAdapter, ExecutionError, ExecutionProcessCall, ExecutionProcessError,
-    ExecutionProcessOutput, ExecutionProcessRunner, ExecutionStepResult, SystemExecutionAdapter,
-    SystemExecutionProcessRunner,
+    ExecutionAdapter, ExecutionError, ExecutionProcessCall, ExecutionProcessContext,
+    ExecutionProcessError, ExecutionProcessOutput, ExecutionProcessRunner, ExecutionStepResult,
+    SystemExecutionAdapter, SystemExecutionProcessRunner,
 };
 use shopify_theme_composer::deploy::plan::{Plan, Step, StepId, ThemeCheckMode};
+use shopify_theme_composer::deploy::push::{PushGitCall, PushGitOutput, PushGitRunner};
 use shopify_theme_composer::deploy::source_gate::{
     HeadIdentityKind, SourceBranchGate, SourceBranchGateStatus,
 };
@@ -42,6 +43,12 @@ impl ConnectedGitRunner for NoGitRunner {
 impl SyncGitRunner for NoGitRunner {
     fn run(&mut self, _call: SyncGitCall) -> SyncGitOutput {
         panic!("artifact step must not invoke sync Git")
+    }
+}
+
+impl PushGitRunner for NoGitRunner {
+    fn run(&mut self, _call: PushGitCall) -> PushGitOutput {
+        panic!("artifact and lineage steps must not invoke push Git")
     }
 }
 
@@ -373,6 +380,111 @@ fn lineage_success_consumes_runtime_and_revalidates_governed_commits() {
 }
 
 #[test]
+fn system_adapter_pushes_governed_lineage_only_to_an_isolated_local_bare_remote() {
+    let run_id = "local-push-success";
+    let (_temporary, root, plan, lineage) = produced_lineage_fixture(run_id);
+    let process = RecordingProcessRunner {
+        calls: Vec::new(),
+        outputs: VecDeque::from([
+            ExecutionProcessOutput::success(b"ignored artifact child output\n".to_vec()),
+            ExecutionProcessOutput::success(b"ignored lineage child output\n".to_vec()),
+        ]),
+    };
+    let mut adapter = SystemExecutionAdapter::with_runners(root, SystemConnectedGitRunner, process);
+    let (artifact, artifact_error) = adapter.run_step(&plan.steps[0], &plan);
+    assert_eq!(artifact_error, None);
+    assert!(artifact.artifact_report.is_some());
+    let (lineage_result, lineage_error) = adapter.run_step(&lineage, &plan);
+    assert_eq!(lineage_error, None);
+    let deploy_commit = lineage_result
+        .deploy_commit
+        .expect("governed deploy commit");
+    let push = governed_push_step(&plan, &deploy_commit);
+
+    let (result, error) = adapter.run_step(&push, &plan);
+
+    assert_eq!(error, None);
+    assert_eq!(
+        result.summary,
+        "Deploy branch push and post-push remote-ref verification passed"
+    );
+    assert_eq!(
+        result.pushed_ref.as_deref(),
+        Some(format!("origin/{}", plan.deploy_branch).as_str())
+    );
+    let report = result.push_report.expect("typed push success report");
+    assert_eq!(report.deploy_commit, deploy_commit);
+    assert_eq!(report.remote_sha, deploy_commit);
+    let remote = git_stdout(
+        Path::new(&plan.connected_root),
+        &[
+            "ls-remote",
+            "--refs",
+            "origin",
+            &format!("refs/heads/{}", plan.deploy_branch),
+        ],
+    );
+    assert_eq!(
+        remote.split_whitespace().next(),
+        Some(deploy_commit.as_str())
+    );
+}
+
+#[test]
+fn system_adapter_passes_caller_cancellation_to_push_preflight_without_remote_write() {
+    let run_id = "local-push-cancelled";
+    let (_temporary, root, plan, lineage) = produced_lineage_fixture(run_id);
+    let process = RecordingProcessRunner {
+        calls: Vec::new(),
+        outputs: VecDeque::from([
+            ExecutionProcessOutput::success(Vec::new()),
+            ExecutionProcessOutput::success(Vec::new()),
+        ]),
+    };
+    let context = ExecutionProcessContext::background();
+    let mut adapter = SystemExecutionAdapter::with_runners_and_context(
+        root,
+        SystemConnectedGitRunner,
+        process,
+        context.clone(),
+    );
+    let (artifact, artifact_error) = adapter.run_step(&plan.steps[0], &plan);
+    assert_eq!(artifact_error, None);
+    assert!(artifact.artifact_report.is_some());
+    let (lineage_result, lineage_error) = adapter.run_step(&lineage, &plan);
+    assert_eq!(lineage_error, None);
+    let deploy_commit = lineage_result
+        .deploy_commit
+        .expect("governed deploy commit");
+    context.cancel();
+
+    let (result, error) = adapter.run_step(&governed_push_step(&plan, &deploy_commit), &plan);
+
+    assert!(error.is_some());
+    assert!(result.push_report.is_none());
+    assert_eq!(
+        result.evidence,
+        Some(serde_json::json!({
+            "failure_phase": "remote-preflight",
+            "process_category": "cancelled",
+        }))
+    );
+    let remote = git_stdout(
+        Path::new(&plan.connected_root),
+        &[
+            "ls-remote",
+            "--refs",
+            "origin",
+            &format!("refs/heads/{}", plan.deploy_branch),
+        ],
+    );
+    assert_eq!(
+        remote.split_whitespace().next(),
+        Some(plan.remote_deploy_ref.as_str())
+    );
+}
+
+#[test]
 fn lineage_consumer_failures_keep_empty_domain_evidence_and_exact_phase() {
     let (_temporary, root, plan, lineage) = produced_lineage_fixture("lineage-status");
     rewrite_lineage_manifest(&root, "lineage-status", |manifest| {
@@ -500,7 +612,11 @@ fn produced_lineage_fixture(run_id: &str) -> (tempfile::TempDir, PathBuf, Plan, 
         .and_then(|gate| gate.head.as_deref())
         .expect("frozen source commit");
     let parent = initialize_connected_git(&connected, &plan.deploy_branch, source_commit);
+    let remote = root.parent().expect("fixture parent").join("remote.git");
+    initialize_local_bare_remote(&connected, &remote, &plan.deploy_branch);
     plan.connected_root = connected.to_string_lossy().into_owned();
+    plan.connected_origin = remote.to_string_lossy().into_owned();
+    plan.connected_push_urls = vec![plan.connected_origin.clone()];
     plan.deploy_ref = parent.clone();
     plan.remote_deploy_ref = parent.clone();
     plan.connected_head_before = parent;
@@ -516,6 +632,61 @@ fn produced_lineage_fixture(run_id: &str) -> (tempfile::TempDir, PathBuf, Plan, 
         String::from_utf8_lossy(&producer.stderr)
     );
     (temporary, root, plan, lineage)
+}
+
+fn governed_push_step(plan: &Plan, deploy_commit: &str) -> Step {
+    Step {
+        id: StepId::Push,
+        command: vec![
+            "git".to_owned(),
+            "-C".to_owned(),
+            plan.connected_root.clone(),
+            "push".to_owned(),
+            "origin".to_owned(),
+            format!("{deploy_commit}:refs/heads/{}", plan.deploy_branch),
+        ],
+        remote_write: true,
+        required: true,
+        summary: "planned push".to_owned(),
+        status: None,
+        evidence: None,
+    }
+}
+
+fn initialize_local_bare_remote(connected: &Path, remote: &Path, branch: &str) {
+    let output = Command::new("git")
+        .args([
+            "init",
+            "--bare",
+            remote.to_str().expect("UTF-8 bare remote"),
+        ])
+        .output()
+        .expect("initialize local bare remote");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for arguments in [
+        vec![
+            "remote",
+            "add",
+            "origin",
+            remote.to_str().expect("UTF-8 bare remote"),
+        ],
+        vec!["push", "origin", branch],
+    ] {
+        let output = Command::new("git")
+            .args(arguments)
+            .current_dir(connected)
+            .output()
+            .expect("configure isolated local remote");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 fn run_recorded_artifact(

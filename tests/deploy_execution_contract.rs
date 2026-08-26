@@ -12,6 +12,9 @@ use shopify_theme_composer::deploy::execution::{
 };
 use shopify_theme_composer::deploy::lineage::{LineageOutcome, LineageReport};
 use shopify_theme_composer::deploy::plan::{Plan, Step, StepId, StepStatus, ThemeCheckMode};
+use shopify_theme_composer::deploy::push::{
+    PushGitCall, PushGitOutput, PushGitRunner, PushResultKind, PushSuccessReport,
+};
 use shopify_theme_composer::deploy::sync::{SyncGitCall, SyncGitOutput, SyncGitRunner};
 use shopify_theme_composer::deploy::target::{
     RequestedTarget, Resolution, ResolutionStatus, Target,
@@ -49,7 +52,12 @@ impl ExecutionAdapter for FakeAdapter {
         step: &Step,
         _plan: &Plan,
     ) -> (ExecutionStepResult, Option<ExecutionError>) {
-        self.events.push(format!("step:{}", step.id));
+        if step.id == StepId::Push {
+            self.events
+                .push(format!("step:push:{}", step.command.join("|")));
+        } else {
+            self.events.push(format!("step:{}", step.id));
+        }
         self.steps.pop_front().expect("one step result")
     }
 
@@ -58,6 +66,11 @@ impl ExecutionAdapter for FakeAdapter {
         self.source_revalidations
             .pop_front()
             .expect("one source revalidation result")
+    }
+
+    fn revalidate_target(&mut self, _plan: &Plan) -> Result<(), ExecutionError> {
+        self.events.push("revalidate-target".to_owned());
+        Ok(())
     }
 
     fn validate_artifact_report(
@@ -854,6 +867,201 @@ fn lineage_success_projects_typed_commits_and_updates_readback_authority() {
     assert!(!encoded.contains("untrusted lineage summary"));
 }
 
+#[test]
+fn push_runs_source_target_artifact_prechecks_and_accepts_only_typed_success() {
+    let artifact = artifact_report();
+    let lineage = lineage_report();
+    let deploy_commit = lineage
+        .deploy_commit
+        .clone()
+        .expect("synthetic lineage deploy commit");
+    let branch = "deploy/main/store/default";
+    let pushed_ref = format!("origin/{branch}");
+    let push_report = PushSuccessReport {
+        deploy_commit: deploy_commit.clone(),
+        deploy_content_changed: true,
+        deploy_delta_path_count: 1,
+        deploy_delta_paths: vec!["layout/theme.liquid".to_owned()],
+        deploy_delta_paths_withheld: false,
+        push_result: PushResultKind::Updated,
+        remote_sha: deploy_commit.clone(),
+        pushed_ref: pushed_ref.clone(),
+    };
+    let expected_command =
+        format!("git|-C|/synthetic/connected|push|origin|{deploy_commit}:refs/heads/{branch}");
+    let mut adapter = FakeAdapter {
+        events: Vec::new(),
+        source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_B.to_owned())]),
+        validation: Some(Ok(())),
+        source_revalidations: VecDeque::from([Ok(()), Ok(())]),
+        artifact_validations: VecDeque::from([Ok(()), Ok(()), Ok(())]),
+        steps: VecDeque::from([
+            (
+                ExecutionStepResult {
+                    artifact_report: Some(artifact.clone()),
+                    evidence: Some(artifact_evidence(&artifact)),
+                    ..ExecutionStepResult::default()
+                },
+                None,
+            ),
+            (
+                ExecutionStepResult {
+                    lineage_report: Some(lineage.clone()),
+                    ..ExecutionStepResult::default()
+                },
+                None,
+            ),
+            (
+                ExecutionStepResult {
+                    summary: "untrusted push summary".to_owned(),
+                    evidence: Some(serde_json::json!({
+                        "output": "synthetic-push-secret",
+                    })),
+                    push_report: Some(push_report.clone()),
+                    pushed_ref: Some(pushed_ref.clone()),
+                    ..ExecutionStepResult::default()
+                },
+                None,
+            ),
+        ]),
+    };
+
+    let outcome = execute_with_adapter(
+        plan(vec![
+            step(StepId::Artifact, false),
+            step(StepId::ArtifactLineageMerge, false),
+            step(StepId::Push, true),
+        ]),
+        &mut adapter,
+    );
+
+    assert_eq!(
+        adapter.events,
+        [
+            "source-commit",
+            "validate-execution",
+            "step:artifact",
+            "validate-artifact-report",
+            "revalidate-source-branch",
+            "validate-artifact-report",
+            "step:artifact-lineage-merge",
+            "revalidate-source-branch",
+            "revalidate-target",
+            "validate-artifact-report",
+            &format!("step:push:{expected_command}"),
+            "source-commit",
+        ]
+    );
+    assert_eq!(outcome.report.steps[2].status, Some(StepStatus::Passed));
+    assert_eq!(
+        outcome.report.steps[2].summary,
+        "Deploy branch push and post-push remote-ref verification passed"
+    );
+    assert_eq!(
+        outcome.report.steps[2].evidence,
+        Some(push_report.evidence())
+    );
+    assert_eq!(
+        outcome.report.pushed_ref.as_deref(),
+        Some(pushed_ref.as_str())
+    );
+    assert_eq!(outcome.report.deployment_status, DeploymentStatus::Pushed);
+    let encoded = encode_struct(&outcome.report).expect("encode push report");
+    assert!(!encoded.contains("synthetic-push-secret"));
+    assert!(!encoded.contains("untrusted push summary"));
+}
+
+#[test]
+fn ambiguous_push_with_confirmed_remote_is_incomplete_but_preserves_pushed_fact() {
+    let artifact = artifact_report();
+    let lineage = lineage_report();
+    let deploy_commit = lineage
+        .deploy_commit
+        .clone()
+        .expect("synthetic lineage deploy commit");
+    let pushed_ref = "origin/deploy/main/store/default".to_owned();
+    let ambiguous = serde_json::json!({
+        "deploy_commit": deploy_commit,
+        "deploy_content_changed": true,
+        "deploy_delta_path_count": 1,
+        "deploy_delta_paths": ["layout/theme.liquid"],
+        "deploy_delta_paths_withheld": false,
+        "post_push_verification_stage": "push-command-outcome",
+        "post_push_verification_status": "incomplete",
+        "push_command_attempted": true,
+        "push_command_status": "ambiguous",
+        "push_command_succeeded": false,
+        "push_result": "updated",
+        "remote_binding_readback_attempted": true,
+        "remote_binding_status": "deploy_merge_confirmed",
+        "remote_sha": "dddddddddddddddddddddddddddddddddddddddd",
+        "failure_phase": "push-command",
+        "process_category": "nonzero",
+        "exit_status": 23,
+    });
+    let mut returned_ambiguous = ambiguous.clone();
+    returned_ambiguous["output"] = serde_json::json!("synthetic-ambiguous-output-secret");
+    returned_ambiguous["unknown"] = serde_json::json!("synthetic-unknown-secret");
+    let mut adapter = FakeAdapter {
+        events: Vec::new(),
+        source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_B.to_owned())]),
+        validation: Some(Ok(())),
+        source_revalidations: VecDeque::from([Ok(()), Ok(())]),
+        artifact_validations: VecDeque::from([Ok(()), Ok(()), Ok(())]),
+        steps: VecDeque::from([
+            (
+                ExecutionStepResult {
+                    artifact_report: Some(artifact.clone()),
+                    evidence: Some(artifact_evidence(&artifact)),
+                    ..ExecutionStepResult::default()
+                },
+                None,
+            ),
+            (
+                ExecutionStepResult {
+                    lineage_report: Some(lineage),
+                    ..ExecutionStepResult::default()
+                },
+                None,
+            ),
+            (
+                ExecutionStepResult {
+                    summary: "step push failed during push-command".to_owned(),
+                    evidence: Some(returned_ambiguous),
+                    pushed_ref: Some(pushed_ref.clone()),
+                    ..ExecutionStepResult::default()
+                },
+                Some(ExecutionError::with_exit_code(
+                    "governed exact-ref push outcome is ambiguous",
+                    Some(23),
+                )),
+            ),
+        ]),
+    };
+
+    let outcome = execute_with_adapter(
+        plan(vec![
+            step(StepId::Artifact, false),
+            step(StepId::ArtifactLineageMerge, false),
+            step(StepId::Push, true),
+        ]),
+        &mut adapter,
+    );
+
+    assert_eq!(outcome.report.status, ExecutionStatus::Incomplete);
+    assert_eq!(outcome.report.deployment_status, DeploymentStatus::Pushed);
+    assert_eq!(
+        outcome.report.pushed_ref.as_deref(),
+        Some(pushed_ref.as_str())
+    );
+    assert_eq!(outcome.report.steps[2].status, Some(StepStatus::Failed));
+    assert_eq!(outcome.report.steps[2].evidence, Some(ambiguous));
+    let encoded = encode_struct(&outcome.report).expect("encode ambiguous report");
+    assert!(!encoded.contains("synthetic-ambiguous-output-secret"));
+    assert!(!encoded.contains("synthetic-unknown-secret"));
+    assert_eq!(outcome.error.expect("ambiguous push error").exit_code(), 23);
+}
+
 struct GitRunner {
     calls: Vec<ConnectedGitCall>,
     outputs: VecDeque<Result<Vec<u8>, ConnectedProcessError>>,
@@ -874,6 +1082,12 @@ impl SyncGitRunner for GitRunner {
         self.sync_outputs
             .pop_front()
             .expect("one fake sync Git output")
+    }
+}
+
+impl PushGitRunner for GitRunner {
+    fn run(&mut self, _call: PushGitCall) -> PushGitOutput {
+        panic!("this execution fixture must stop before push Git")
     }
 }
 

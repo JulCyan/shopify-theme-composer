@@ -30,9 +30,23 @@ pub enum ConnectedProcessError {
     Exit(Option<i32>),
     Wait,
     Capture,
+    TimedOut,
+    WaitDelay,
+    Cancelled,
+    CancelledBeforeSpawn,
 }
 
 impl ConnectedProcessError {
+    pub const fn process_category(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Exit(_) => "nonzero",
+            Self::TimedOut => "timeout",
+            Self::Cancelled | Self::CancelledBeforeSpawn => "cancelled",
+            Self::Wait | Self::Capture | Self::WaitDelay => "io",
+        }
+    }
+
     pub const fn exit_code(self) -> Option<i32> {
         match self {
             Self::Exit(Some(code)) if code > 0 => Some(code),
@@ -49,6 +63,10 @@ impl ConnectedProcessError {
             Self::Exit(_) => "connected-git-exit: Git terminated without a positive exit status; verify local Git and retry".to_owned(),
             Self::Wait => "connected-git-wait-failed: unable to reap Git; verify local Git and retry".to_owned(),
             Self::Capture => "connected-git-capture-failed: unable to capture Git output; verify local Git and retry".to_owned(),
+            Self::TimedOut => "connected-git-timeout: Git exceeded its caller-owned deadline; verify local Git and retry".to_owned(),
+            Self::WaitDelay => "connected-git-wait-delay: Git descendants retained process pipes after exit; verify local Git and retry".to_owned(),
+            Self::Cancelled => "connected-git-cancelled: Git was cancelled after spawn; verify local Git and retry".to_owned(),
+            Self::CancelledBeforeSpawn => "connected-git-cancelled: Git was cancelled before spawn; verify local Git and retry".to_owned(),
         }
     }
 }
@@ -106,6 +124,7 @@ impl fmt::Debug for ConnectedInspection {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConnectedError {
     context: String,
+    process_category: Option<&'static str>,
     discovered_exit_code: Option<i32>,
 }
 
@@ -113,6 +132,7 @@ impl ConnectedError {
     fn new(context: impl Into<String>) -> Self {
         Self {
             context: context.into(),
+            process_category: None,
             discovered_exit_code: None,
         }
     }
@@ -120,8 +140,13 @@ impl ConnectedError {
     fn process(action: &str, error: ConnectedProcessError) -> Self {
         Self {
             context: format!("{action}: {}", error.safe_message()),
+            process_category: Some(error.process_category()),
             discovered_exit_code: error.exit_code(),
         }
+    }
+
+    pub const fn process_category(&self) -> Option<&'static str> {
+        self.process_category
     }
 
     pub const fn exit_code(&self) -> Option<i32> {

@@ -16,13 +16,18 @@ use super::connected::{
 };
 use super::lineage::{
     LineageConsumerFailurePhase, LineageConsumerOptions, LineageOutcome, LineageReport,
-    consume_lineage_runtime_report_staged,
+    consume_lineage_runtime_report_staged, project_safe_theme_path,
+    revalidate_governed_lineage_staged,
 };
 use super::plan::{Plan, Step, StepId, StepStatus, ThemeCheckMode, readback_command};
+use super::push::{
+    PushGitRunner, PushOptions, PushProcessContext, PushSuccessReport,
+    push_governed_deploy_with_runner,
+};
 use super::runtime::Run;
 use super::source_gate::{SourceBranchGateStatus, inspect_source_branch_gate_with_git};
 use super::sync::{SyncGitRunner, synchronize_deploy_branch_with_runner};
-use super::target::ResolutionStatus;
+use super::target::{ResolutionStatus, TargetProcessContext, revalidate_shopify_target};
 use super::unicode15::trim_space;
 
 const REPORT_STAGE: &str = "Shopify Theme Composer deploy execution";
@@ -119,6 +124,7 @@ pub struct ExecutionStepResult {
     pub evidence: Option<serde_json::Value>,
     pub artifact_report: Option<DeployArtifactReport>,
     pub lineage_report: Option<LineageReport>,
+    pub push_report: Option<PushSuccessReport>,
     pub connected_head_before: Option<String>,
     pub remote_deploy_ref: Option<String>,
     pub deploy_ref: Option<String>,
@@ -137,6 +143,12 @@ pub trait ExecutionAdapter {
     fn validate_execution(&mut self, plan: &Plan) -> Result<(), ExecutionError>;
 
     fn revalidate_source_branch_gate(&mut self, plan: &Plan) -> Result<(), ExecutionError>;
+
+    fn revalidate_target(&mut self, _plan: &Plan) -> Result<(), ExecutionError> {
+        Err(ExecutionError::new(
+            "Shopify target revalidation boundary is unavailable",
+        ))
+    }
 
     fn run_step(
         &mut self,
@@ -202,6 +214,32 @@ impl ExecutionProcessRunner for SystemExecutionProcessRunner {
     }
 }
 
+#[derive(Clone)]
+pub struct ExecutionProcessContext {
+    target: TargetProcessContext,
+    push: PushProcessContext,
+}
+
+impl ExecutionProcessContext {
+    pub fn background() -> Self {
+        Self {
+            target: TargetProcessContext::background(),
+            push: PushProcessContext::background(),
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.target.cancel();
+        self.push.cancel();
+    }
+}
+
+impl Default for ExecutionProcessContext {
+    fn default() -> Self {
+        Self::background()
+    }
+}
+
 pub struct SystemExecutionAdapter<
     Runner = SystemConnectedGitRunner,
     ProcessRunner = SystemExecutionProcessRunner,
@@ -209,7 +247,9 @@ pub struct SystemExecutionAdapter<
     root: PathBuf,
     runner: Runner,
     process_runner: ProcessRunner,
+    context: ExecutionProcessContext,
     artifact_report: Option<DeployArtifactReport>,
+    lineage_report: Option<LineageReport>,
 }
 
 impl SystemExecutionAdapter<SystemConnectedGitRunner, SystemExecutionProcessRunner> {
@@ -218,7 +258,9 @@ impl SystemExecutionAdapter<SystemConnectedGitRunner, SystemExecutionProcessRunn
             root,
             runner: SystemConnectedGitRunner,
             process_runner: SystemExecutionProcessRunner,
+            context: ExecutionProcessContext::background(),
             artifact_report: None,
+            lineage_report: None,
         }
     }
 }
@@ -229,7 +271,9 @@ impl<Runner> SystemExecutionAdapter<Runner, SystemExecutionProcessRunner> {
             root,
             runner,
             process_runner: SystemExecutionProcessRunner,
+            context: ExecutionProcessContext::background(),
             artifact_report: None,
+            lineage_report: None,
         }
     }
 }
@@ -240,7 +284,25 @@ impl<Runner, ProcessRunner> SystemExecutionAdapter<Runner, ProcessRunner> {
             root,
             runner,
             process_runner,
+            context: ExecutionProcessContext::background(),
             artifact_report: None,
+            lineage_report: None,
+        }
+    }
+
+    pub fn with_runners_and_context(
+        root: PathBuf,
+        runner: Runner,
+        process_runner: ProcessRunner,
+        context: ExecutionProcessContext,
+    ) -> Self {
+        Self {
+            root,
+            runner,
+            process_runner,
+            context,
+            artifact_report: None,
+            lineage_report: None,
         }
     }
 
@@ -255,7 +317,7 @@ impl<Runner, ProcessRunner> SystemExecutionAdapter<Runner, ProcessRunner> {
 
 impl<Runner, ProcessRunner> ExecutionAdapter for SystemExecutionAdapter<Runner, ProcessRunner>
 where
-    Runner: ConnectedGitRunner + SyncGitRunner,
+    Runner: ConnectedGitRunner + SyncGitRunner + PushGitRunner,
     ProcessRunner: ExecutionProcessRunner,
 {
     fn source_commit(&mut self) -> Result<String, ExecutionError> {
@@ -354,6 +416,14 @@ where
         Ok(())
     }
 
+    fn revalidate_target(&mut self, plan: &Plan) -> Result<(), ExecutionError> {
+        let target = plan.target.as_ref().ok_or_else(|| {
+            ExecutionError::new("resolved Shopify target is unavailable for revalidation")
+        })?;
+        revalidate_shopify_target(&plan.requested_target, target, &self.context.target)
+            .map_err(|_| ExecutionError::new("Shopify target revalidation failed before push"))
+    }
+
     fn run_step(
         &mut self,
         step: &Step,
@@ -367,12 +437,26 @@ where
             return outcome;
         }
         if step.id == StepId::ArtifactLineageMerge {
-            return run_lineage_step(
+            let outcome = run_lineage_step(
                 &mut self.process_runner,
                 &self.root,
                 step,
                 plan,
                 self.artifact_report.as_ref(),
+            );
+            if let Some(report) = outcome.0.lineage_report.as_ref() {
+                self.lineage_report = Some(report.clone());
+            }
+            return outcome;
+        }
+        if step.id == StepId::Push {
+            return run_push_step(
+                &mut self.runner,
+                step,
+                plan,
+                self.artifact_report.as_ref(),
+                self.lineage_report.as_ref(),
+                self.context.push.clone(),
             );
         }
         if step.id == StepId::DeployBranchSync {
@@ -553,6 +637,148 @@ fn run_lineage_step<Runner: ExecutionProcessRunner>(
             ..ExecutionStepResult::default()
         },
         None,
+    )
+}
+
+fn run_push_step<Runner: ConnectedGitRunner + PushGitRunner>(
+    runner: &mut Runner,
+    step: &Step,
+    plan: &Plan,
+    artifact_report: Option<&DeployArtifactReport>,
+    lineage_report: Option<&LineageReport>,
+    context: PushProcessContext,
+) -> (ExecutionStepResult, Option<ExecutionError>) {
+    let Some(artifact_report) = artifact_report else {
+        return push_step_failure(
+            Default::default(),
+            "artifact-authority",
+            "validation",
+            None,
+            "push requires validated deploy artifact governance",
+        );
+    };
+    let Some(lineage_report) = lineage_report else {
+        return push_step_failure(
+            Default::default(),
+            "governed-binding",
+            "validation",
+            None,
+            "push requires validated governed lineage",
+        );
+    };
+    let Some(deploy_commit) = lineage_report
+        .deploy_commit
+        .as_deref()
+        .filter(|commit| canonical_sha(commit))
+    else {
+        return push_step_failure(
+            Default::default(),
+            "command-binding",
+            "validation",
+            None,
+            "push governed deploy commit is unavailable",
+        );
+    };
+    let Some(source_commit) = plan
+        .source_branch_gate
+        .as_ref()
+        .and_then(|gate| gate.head.as_deref())
+        .filter(|commit| canonical_sha(commit))
+    else {
+        return push_step_failure(
+            Default::default(),
+            "source-revalidation",
+            "validation",
+            None,
+            "push source authority is unavailable",
+        );
+    };
+    let lineage_options = LineageConsumerOptions {
+        root: plan.project_root.clone(),
+        connected_root: PathBuf::from(&plan.connected_root),
+        store: plan.store.clone(),
+        run_id: plan.run_id.clone(),
+        dist_root: PathBuf::from(&plan.dist_root),
+        expected_branch: plan.deploy_branch.clone(),
+        expected_parent: plan.deploy_ref.clone(),
+        readback_base: plan.remote_deploy_ref.clone(),
+        source_commit: source_commit.to_owned(),
+        artifact_root_sha256: artifact_report.artifact_root_sha256.clone(),
+    };
+    let push_options = PushOptions {
+        project_root: plan.project_root.clone(),
+        connected_root: PathBuf::from(&plan.connected_root),
+        deploy_branch: plan.deploy_branch.clone(),
+        remote_deploy_ref: plan.remote_deploy_ref.clone(),
+        deploy_ref: plan.deploy_ref.clone(),
+        deploy_commit: deploy_commit.to_owned(),
+        frozen_identity: ConnectedRemoteIdentity {
+            fetch_url: plan.connected_origin.clone(),
+            push_urls: plan.connected_push_urls.clone(),
+        },
+        command: step.command.iter().map(OsString::from).collect(),
+        context,
+    };
+    let governed_report = lineage_report.clone();
+    let (result, error) = push_governed_deploy_with_runner(&push_options, runner, || {
+        revalidate_governed_lineage_staged(&lineage_options, governed_report.clone())
+            .map(|_| ())
+            .map_err(|_| ())
+    });
+    if let Some(error) = error {
+        let phase = error.phase();
+        let category = error.process_category().unwrap_or("validation");
+        let exit_code = error.exit_code();
+        return push_step_failure(
+            result,
+            phase,
+            category,
+            exit_code,
+            "governed exact-ref push failed",
+        );
+    }
+    let Some(push_report) = result.success_report else {
+        return push_step_failure(
+            result,
+            "post-push-remote-binding",
+            "validation",
+            None,
+            "push returned no structured confirmed result",
+        );
+    };
+    (
+        ExecutionStepResult {
+            summary: result.summary,
+            evidence: Some(push_report.evidence()),
+            push_report: Some(push_report),
+            pushed_ref: result.pushed_ref,
+            ..ExecutionStepResult::default()
+        },
+        None,
+    )
+}
+
+fn push_step_failure(
+    result: super::push::GovernedPushResult,
+    phase: &'static str,
+    category: &'static str,
+    exit_status: Option<i32>,
+    context: &'static str,
+) -> (ExecutionStepResult, Option<ExecutionError>) {
+    let mut evidence = result.evidence.as_object().cloned().unwrap_or_default();
+    if let Some(exit_status) = exit_status.filter(|status| *status > 0) {
+        evidence.insert("exit_status".to_owned(), serde_json::json!(exit_status));
+    }
+    evidence.insert("failure_phase".to_owned(), serde_json::json!(phase));
+    evidence.insert("process_category".to_owned(), serde_json::json!(category));
+    (
+        ExecutionStepResult {
+            summary: format!("step push failed during {phase}"),
+            evidence: Some(serde_json::Value::Object(evidence)),
+            pushed_ref: result.pushed_ref,
+            ..ExecutionStepResult::default()
+        },
+        Some(ExecutionError::with_exit_code(context, exit_status)),
     )
 }
 
@@ -862,6 +1088,19 @@ pub fn execute_with_adapter<Adapter: ExecutionAdapter>(
                 error,
             );
         }
+        if step.id == StepId::Push
+            && let Err(error) = adapter.revalidate_target(&plan)
+        {
+            return step_precheck_failure(
+                report,
+                index,
+                adapter,
+                &source_before,
+                step.id,
+                "target-revalidation",
+                error,
+            );
+        }
         if step_consumes_artifact(step.id, plan.theme_check_mode) {
             let Some(artifact_report) = validated_artifact_report.as_ref() else {
                 return step_precheck_failure(
@@ -891,6 +1130,20 @@ pub fn execute_with_adapter<Adapter: ExecutionAdapter>(
         }
         let (mut result, error) = adapter.run_step(&step, &plan);
         if let Some(error) = error {
+            if step.id == StepId::Push {
+                result.evidence = Some(project_push_failure_evidence(result.evidence.as_ref()));
+            }
+            if step.id == StepId::Push
+                && confirmed_ambiguous_push(
+                    &result,
+                    report.deploy_commit.as_deref(),
+                    &plan.deploy_branch,
+                )
+                && let Some(pushed_ref) = result.pushed_ref.clone()
+            {
+                report.pushed_ref = Some(pushed_ref);
+                report.deployment_status = DeploymentStatus::Pushed;
+            }
             report.status = if step.remote_write
                 || report.pushed_ref.is_some()
                 || step.id == StepId::Readback
@@ -1028,6 +1281,56 @@ pub fn execute_with_adapter<Adapter: ExecutionAdapter>(
             result.lineage_commit = lineage_report.lineage_commit.clone();
             result.lineage_outcome = lineage_report.outcome;
             result.readback_paths = lineage_report.readback_paths.clone().unwrap_or_default();
+            let deploy_commit = lineage_report
+                .deploy_commit
+                .as_deref()
+                .expect("validated lineage deploy commit");
+            replace_push_command(
+                &mut plan.steps,
+                &plan.connected_root,
+                &plan.deploy_branch,
+                deploy_commit,
+            );
+            replace_push_command(
+                &mut report.steps,
+                &plan.connected_root,
+                &plan.deploy_branch,
+                deploy_commit,
+            );
+            report.plan.steps.clone_from(&plan.steps);
+        }
+
+        if step.id == StepId::Push {
+            let Some(push_report) = result.push_report.as_ref() else {
+                return step_precheck_failure(
+                    report,
+                    index,
+                    adapter,
+                    &source_before,
+                    step.id,
+                    "post-push-remote-binding",
+                    ExecutionError::new("push step returned no structured confirmed result"),
+                );
+            };
+            if !valid_push_structured_result(
+                push_report,
+                report.deploy_commit.as_deref(),
+                &plan.deploy_branch,
+            ) {
+                return step_precheck_failure(
+                    report,
+                    index,
+                    adapter,
+                    &source_before,
+                    step.id,
+                    "post-push-remote-binding",
+                    ExecutionError::new("push step returned invalid confirmed identities"),
+                );
+            }
+            result.summary =
+                "Deploy branch push and post-push remote-ref verification passed".to_owned();
+            result.evidence = Some(push_report.evidence());
+            result.pushed_ref = Some(push_report.pushed_ref.clone());
         }
 
         report.steps[index].status = Some(StepStatus::Passed);
@@ -1192,14 +1495,135 @@ fn full_sha256(value: &str) -> bool {
 }
 
 fn step_consumes_artifact(step: StepId, theme_check_mode: ThemeCheckMode) -> bool {
-    matches!(step, StepId::ArtifactLineageMerge | StepId::Readback)
-        || (step == StepId::ThemeCheck && theme_check_mode != ThemeCheckMode::Post)
+    matches!(
+        step,
+        StepId::ArtifactLineageMerge | StepId::Push | StepId::Readback
+    ) || (step == StepId::ThemeCheck && theme_check_mode != ThemeCheckMode::Post)
 }
 
 fn replace_readback_command(steps: &mut [Step], command: &[String]) {
     if let Some(step) = steps.iter_mut().find(|step| step.id == StepId::Readback) {
         step.command = command.to_vec();
     }
+}
+
+fn replace_push_command(steps: &mut [Step], root: &str, branch: &str, deploy_commit: &str) {
+    if let Some(step) = steps.iter_mut().find(|step| step.id == StepId::Push) {
+        step.command = vec![
+            "git".to_owned(),
+            "-C".to_owned(),
+            root.to_owned(),
+            "push".to_owned(),
+            "origin".to_owned(),
+            format!("{deploy_commit}:refs/heads/{branch}"),
+        ];
+    }
+}
+
+fn valid_push_structured_result(
+    report: &PushSuccessReport,
+    expected_deploy_commit: Option<&str>,
+    expected_branch: &str,
+) -> bool {
+    let expected_ref = format!("origin/{expected_branch}");
+    expected_deploy_commit == Some(report.deploy_commit.as_str())
+        && canonical_sha(&report.deploy_commit)
+        && report.remote_sha == report.deploy_commit
+        && report.pushed_ref == expected_ref
+        && report.pushed_ref.len() > "origin/".len()
+        && report.deploy_content_changed == (report.deploy_delta_path_count > 0)
+        && report.deploy_delta_path_count >= report.deploy_delta_paths.len()
+        && report
+            .deploy_delta_paths
+            .windows(2)
+            .all(|paths| paths[0].as_bytes() <= paths[1].as_bytes())
+        && report
+            .deploy_delta_paths
+            .iter()
+            .all(|path| project_safe_theme_path(path.as_bytes()).as_deref() == Some(path.as_str()))
+        && (report.deploy_delta_paths_withheld
+            || report.deploy_delta_path_count == report.deploy_delta_paths.len())
+}
+
+fn confirmed_ambiguous_push(
+    result: &ExecutionStepResult,
+    expected_deploy_commit: Option<&str>,
+    expected_branch: &str,
+) -> bool {
+    let expected_ref = format!("origin/{expected_branch}");
+    let evidence = result
+        .evidence
+        .as_ref()
+        .and_then(serde_json::Value::as_object);
+    let expected_commit = expected_deploy_commit.filter(|commit| canonical_sha(commit));
+    result.pushed_ref.as_deref() == Some(expected_ref.as_str())
+        && evidence
+            .and_then(|evidence| evidence.get("remote_binding_status"))
+            .and_then(serde_json::Value::as_str)
+            == Some("deploy_merge_confirmed")
+        && evidence
+            .and_then(|evidence| evidence.get("push_command_status"))
+            .and_then(serde_json::Value::as_str)
+            == Some("ambiguous")
+        && evidence
+            .and_then(|evidence| evidence.get("remote_sha"))
+            .and_then(serde_json::Value::as_str)
+            == expected_commit
+}
+
+fn project_push_failure_evidence(evidence: Option<&serde_json::Value>) -> serde_json::Value {
+    const DIAGNOSTIC: [&str; 3] = ["exit_status", "failure_phase", "process_category"];
+    const AMBIGUOUS: [&str; 14] = [
+        "deploy_commit",
+        "deploy_content_changed",
+        "deploy_delta_path_count",
+        "deploy_delta_paths",
+        "deploy_delta_paths_withheld",
+        "post_push_verification_stage",
+        "post_push_verification_status",
+        "push_command_attempted",
+        "push_command_status",
+        "push_command_succeeded",
+        "push_result",
+        "remote_binding_readback_attempted",
+        "remote_binding_status",
+        "remote_sha",
+    ];
+    const POST_BINDING: [&str; 12] = [
+        "deploy_commit",
+        "deploy_content_changed",
+        "deploy_delta_path_count",
+        "deploy_delta_paths",
+        "deploy_delta_paths_withheld",
+        "post_push_verification_stage",
+        "post_push_verification_status",
+        "push_command_attempted",
+        "push_command_status",
+        "push_command_succeeded",
+        "push_result",
+        "remote_sha",
+    ];
+    let source = evidence.and_then(serde_json::Value::as_object);
+    let phase = source
+        .and_then(|source| source.get("failure_phase"))
+        .and_then(serde_json::Value::as_str);
+    let command_status = source
+        .and_then(|source| source.get("push_command_status"))
+        .and_then(serde_json::Value::as_str);
+    let domain = if phase == Some("push-command") && command_status == Some("ambiguous") {
+        AMBIGUOUS.as_slice()
+    } else if phase == Some("post-push-remote-binding") {
+        POST_BINDING.as_slice()
+    } else {
+        &[]
+    };
+    let mut projected = serde_json::Map::new();
+    for key in domain.iter().chain(DIAGNOSTIC.iter()) {
+        if let Some(value) = source.and_then(|source| source.get(*key)) {
+            projected.insert((*key).to_owned(), value.clone());
+        }
+    }
+    serde_json::Value::Object(projected)
 }
 
 fn project_artifact_evidence(evidence: Option<&serde_json::Value>) -> serde_json::Value {
@@ -1335,6 +1759,10 @@ fn source_process_error(error: ConnectedProcessError) -> ExecutionError {
         ConnectedProcessError::Exit(_) => "source-commit-git-exit: Git terminated without a positive exit status; verify local Git and retry".to_owned(),
         ConnectedProcessError::Wait => "source-commit-git-wait-failed: unable to reap Git; verify local Git and retry".to_owned(),
         ConnectedProcessError::Capture => "source-commit-git-capture-failed: unable to capture Git output; verify local Git and retry".to_owned(),
+        ConnectedProcessError::TimedOut => "source-commit-git-timeout: Git exceeded its caller-owned deadline; verify local Git and retry".to_owned(),
+        ConnectedProcessError::WaitDelay => "source-commit-git-wait-delay: Git descendants retained process pipes after exit; verify local Git and retry".to_owned(),
+        ConnectedProcessError::Cancelled => "source-commit-git-cancelled: Git was cancelled after spawn; verify local Git and retry".to_owned(),
+        ConnectedProcessError::CancelledBeforeSpawn => "source-commit-git-cancelled: Git was cancelled before spawn; verify local Git and retry".to_owned(),
     };
     ExecutionError::with_exit_code(context, error.exit_code())
 }
