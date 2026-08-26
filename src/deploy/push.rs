@@ -26,6 +26,7 @@ pub const NETWORK_GIT_WAIT_DELAY: Duration = Duration::from_millis(250);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PushGitKind {
     RemoteRef,
+    ReadbackFinalRemoteCas,
     Ancestor,
     Delta,
     OriginIdentity,
@@ -743,7 +744,7 @@ fn remote_ref_sha<Runner: PushGitRunner>(
         .ok_or_else(|| PushError::validation(phase, context))
 }
 
-fn parse_remote_ref(output: &[u8], exact_ref: &str) -> Option<String> {
+pub(crate) fn parse_remote_ref(output: &[u8], exact_ref: &str) -> Option<String> {
     let decoded = go_lossy_utf8(output);
     let trimmed = trim_space(&decoded);
     let mut lines = trimmed.split('\n');

@@ -5,6 +5,7 @@ use std::fmt;
 use std::io::Read as _;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -126,8 +127,20 @@ impl TargetProcessContext {
         wake.notify_all();
     }
 
-    fn is_cancelled(&self) -> bool {
+    pub(crate) fn is_cancelled(&self) -> bool {
         *self.inner.0.lock().expect("target context mutex poisoned")
+    }
+
+    pub(crate) fn wait_for_cancellation_timeout(&self, timeout: Duration) -> bool {
+        let (state, wake) = &*self.inner;
+        let cancelled = state.lock().expect("target context mutex poisoned");
+        if *cancelled {
+            return true;
+        }
+        let (cancelled, _) = wake
+            .wait_timeout_while(cancelled, timeout, |cancelled| !*cancelled)
+            .expect("target context mutex poisoned while waiting");
+        *cancelled
     }
 
     fn wait_for_cancellation(&self, completed: &std::sync::atomic::AtomicBool) -> bool {

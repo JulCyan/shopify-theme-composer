@@ -1133,6 +1133,16 @@ pub fn execute_with_adapter<Adapter: ExecutionAdapter>(
             if step.id == StepId::Push {
                 result.evidence = Some(project_push_failure_evidence(result.evidence.as_ref()));
             }
+            if step.id == StepId::Readback {
+                result.evidence = Some(project_readback_failure_evidence(result.evidence.as_ref()));
+                if let Some(readback) = result.readback.take() {
+                    if readback_passed(&readback) {
+                        report.deployment_status = DeploymentStatus::ReadbackVerified;
+                    }
+                    report.readback = Some(readback);
+                }
+                report.cannot_claim = failed_readback_cannot_claim(result.evidence.as_ref());
+            }
             if step.id == StepId::Push
                 && confirmed_ambiguous_push(
                     &result,
@@ -1624,6 +1634,62 @@ fn project_push_failure_evidence(evidence: Option<&serde_json::Value>) -> serde_
         }
     }
     serde_json::Value::Object(projected)
+}
+
+fn project_readback_failure_evidence(evidence: Option<&serde_json::Value>) -> serde_json::Value {
+    const DIAGNOSTIC: [&str; 3] = ["exit_status", "failure_phase", "process_category"];
+    const LATE_READBACK: [&str; 12] = [
+        "artifact_root_sha256",
+        "expected_missing_paths",
+        "final_remote_cas_status",
+        "final_remote_sha",
+        "readback_attempts",
+        "readback_expected_deploy_commit",
+        "readback_expected_source",
+        "readback_poll_interval",
+        "readback_poll_timeout",
+        "theme_id",
+        "theme_name",
+        "verified_paths",
+    ];
+    let source = evidence.and_then(serde_json::Value::as_object);
+    let phase = source
+        .and_then(|source| source.get("failure_phase"))
+        .and_then(serde_json::Value::as_str);
+    let domain = if matches!(phase, Some("final-remote-cas" | "artifact-reachability")) {
+        LATE_READBACK.as_slice()
+    } else {
+        &[]
+    };
+    let mut projected = serde_json::Map::new();
+    for key in domain.iter().chain(DIAGNOSTIC.iter()) {
+        if let Some(value) = source.and_then(|source| source.get(*key)) {
+            projected.insert((*key).to_owned(), value.clone());
+        }
+    }
+    serde_json::Value::Object(projected)
+}
+
+fn failed_readback_cannot_claim(evidence: Option<&serde_json::Value>) -> Vec<String> {
+    const PUBLISH: &str = "Shopify theme publish has not been executed";
+    const ROLLOUT: &str = "all configured store rollouts have not been completed";
+    const BINDING: &str =
+        "Shopify connected branch is operator-declared and not independently read from Shopify";
+    const FINALIZATION: &str = "OpenSpec-native evidence finalization has not been completed";
+    const RUNTIME_ROOT: &str = "runtime path preflight does not bind subsequent directory creation or mutation to the validated root";
+    let final_cas_failed = evidence
+        .and_then(|evidence| evidence.get("final_remote_cas_status"))
+        .and_then(serde_json::Value::as_str)
+        == Some("failed");
+    let first = if final_cas_failed {
+        "deploy branch final remote CAS is incomplete"
+    } else {
+        "Shopify Connector readback has not been completed"
+    };
+    [first, PUBLISH, ROLLOUT, BINDING, FINALIZATION, RUNTIME_ROOT]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
 }
 
 fn project_artifact_evidence(evidence: Option<&serde_json::Value>) -> serde_json::Value {

@@ -7,14 +7,17 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
+use serde_json::{Value, json};
 
 use super::push::{
-    PushGitCall, PushGitEnvironment, PushGitFamily, PushGitKind, PushGitOutput, PushGitRunner,
-    PushProcessContext, PushProcessError, SystemPushGitRunner,
+    NETWORK_GIT_WAIT_DELAY, PushGitCall, PushGitEnvironment, PushGitFamily, PushGitKind,
+    PushGitOutput, PushGitRunner, PushProcessContext, PushProcessError, SystemPushGitRunner,
+    parse_remote_ref,
 };
+use super::sync::REMOTE_REF_TIMEOUT;
 use super::target::{
     Target, TargetProcessContext, ThemeListProcessError, deploy_shopify_command,
     run_system_shopify_combined,
@@ -28,12 +31,83 @@ const MAX_JSON_DEPTH: usize = 10_000;
 const HEADER_HYPHENS: &[u8] = b"------------------------------------------------------------";
 const HEADER_GENERATED: &[u8] = b"IMPORTANT: The contents of this file are auto-generated.";
 
+pub const DEFAULT_READBACK_POLL_INTERVAL_NANOS: i64 = 5_000_000_000;
+pub const DEFAULT_READBACK_POLL_TIMEOUT_NANOS: i64 = 120_000_000_000;
+
 pub const GOVERNED_BLOB_LOOKUP_CANNOT_CLAIM: &str =
     "governed readback Git blob lookup has no internal timeout or cancellation context";
 pub const TEMP_CLEANUP_CANNOT_CLAIM: &str =
     "readback temporary-directory cleanup outcome is not observable";
 pub const SPECIAL_FILE_CANNOT_CLAIM: &str =
     "readback filesystem may block on a non-directory special file created by the trusted child";
+
+pub const fn effective_readback_poll_interval(configured_nanos: i64) -> i64 {
+    if configured_nanos > 0 {
+        configured_nanos
+    } else {
+        DEFAULT_READBACK_POLL_INTERVAL_NANOS
+    }
+}
+
+pub const fn effective_readback_poll_timeout(configured_nanos: i64) -> i64 {
+    if configured_nanos > 0 {
+        configured_nanos
+    } else {
+        DEFAULT_READBACK_POLL_TIMEOUT_NANOS
+    }
+}
+
+/// Formats a signed nanosecond count with Go 1.26 `time.Duration.String()`
+/// lexemes. Deploy evidence relies on this representation rather than a Rust
+/// debug value or an integer millisecond count.
+pub fn go_duration_string(nanos: i64) -> String {
+    if nanos == 0 {
+        return "0s".to_owned();
+    }
+    let negative = nanos < 0;
+    let value = i128::from(nanos).abs();
+    let sign = if negative { "-" } else { "" };
+    if value < 1_000 {
+        return format!("{sign}{value}ns");
+    }
+    if value < 1_000_000 {
+        return format!("{sign}{}µs", decimal_duration(value, 1_000, 3));
+    }
+    if value < 1_000_000_000 {
+        return format!("{sign}{}ms", decimal_duration(value, 1_000_000, 6));
+    }
+
+    const SECOND: i128 = 1_000_000_000;
+    const MINUTE: i128 = 60 * SECOND;
+    const HOUR: i128 = 60 * MINUTE;
+    let hours = value / HOUR;
+    let after_hours = value % HOUR;
+    let minutes = after_hours / MINUTE;
+    let seconds = after_hours % MINUTE;
+    let mut formatted = String::from(sign);
+    if hours > 0 {
+        formatted.push_str(&format!("{hours}h"));
+    }
+    if hours > 0 || minutes > 0 {
+        formatted.push_str(&format!("{minutes}m"));
+    }
+    formatted.push_str(&decimal_duration(seconds, SECOND, 9));
+    formatted.push('s');
+    formatted
+}
+
+fn decimal_duration(value: i128, unit: i128, fractional_digits: usize) -> String {
+    let whole = value / unit;
+    let fraction = value % unit;
+    if fraction == 0 {
+        return whole.to_string();
+    }
+    let mut fractional = format!("{fraction:0fractional_digits$}");
+    while fractional.ends_with('0') {
+        fractional.pop();
+    }
+    format!("{whole}.{fractional}")
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PullOptions {
@@ -247,16 +321,63 @@ impl ReadbackFilesystem for SystemReadbackFilesystem {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReadbackProcessCategory {
+    Start,
+    Nonzero,
+    Cancelled,
+    Timeout,
+    Io,
+    Validation,
+}
+
+impl ReadbackProcessCategory {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Nonzero => "nonzero",
+            Self::Cancelled => "cancelled",
+            Self::Timeout => "timeout",
+            Self::Io => "io",
+            Self::Validation => "validation",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReadbackError {
     context: String,
+    process_category: ReadbackProcessCategory,
+    discovered_exit_code: Option<i32>,
 }
 
 impl ReadbackError {
     fn new(context: impl Into<String>) -> Self {
         Self {
             context: context.into(),
+            process_category: ReadbackProcessCategory::Validation,
+            discovered_exit_code: None,
         }
+    }
+
+    pub fn from_safe_process(
+        context: impl Into<String>,
+        process_category: ReadbackProcessCategory,
+        exit_code: Option<i32>,
+    ) -> Self {
+        Self {
+            context: context.into(),
+            process_category,
+            discovered_exit_code: exit_code.filter(|code| *code > 0),
+        }
+    }
+
+    pub const fn process_category(&self) -> ReadbackProcessCategory {
+        self.process_category
+    }
+
+    pub const fn exit_code(&self) -> Option<i32> {
+        self.discovered_exit_code
     }
 }
 
@@ -267,6 +388,246 @@ impl fmt::Display for ReadbackError {
 }
 
 impl std::error::Error for ReadbackError {}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReadbackPollWake {
+    Interval,
+    Done,
+}
+
+pub trait ReadbackPollTimer {
+    fn start_window(&mut self, timeout_nanos: i64);
+
+    fn wait_after_failure(
+        &mut self,
+        context: &TargetProcessContext,
+        interval_nanos: i64,
+    ) -> ReadbackPollWake;
+}
+
+#[derive(Default)]
+pub struct SystemReadbackPollTimer {
+    deadline: Option<Instant>,
+}
+
+impl ReadbackPollTimer for SystemReadbackPollTimer {
+    fn start_window(&mut self, timeout_nanos: i64) {
+        let timeout = Duration::from_nanos(timeout_nanos as u64);
+        self.deadline = Instant::now().checked_add(timeout);
+    }
+
+    fn wait_after_failure(
+        &mut self,
+        context: &TargetProcessContext,
+        interval_nanos: i64,
+    ) -> ReadbackPollWake {
+        if context.is_cancelled() {
+            return ReadbackPollWake::Done;
+        }
+        let Some(deadline) = self.deadline else {
+            return ReadbackPollWake::Done;
+        };
+        let now = Instant::now();
+        if now >= deadline {
+            return ReadbackPollWake::Done;
+        }
+        let interval = Duration::from_nanos(interval_nanos as u64);
+        let remaining = deadline.saturating_duration_since(now);
+        let wait = interval.min(remaining);
+        if context.wait_for_cancellation_timeout(wait) || Instant::now() >= deadline {
+            ReadbackPollWake::Done
+        } else {
+            ReadbackPollWake::Interval
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReadbackPollSuccess<T> {
+    pub value: T,
+    pub attempts: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReadbackPollError {
+    pub attempts: usize,
+    last_error: ReadbackError,
+}
+
+impl ReadbackPollError {
+    pub const fn process_category(&self) -> ReadbackProcessCategory {
+        self.last_error.process_category()
+    }
+
+    pub const fn exit_code(&self) -> Option<i32> {
+        self.last_error.exit_code()
+    }
+
+    pub const fn last_error(&self) -> &ReadbackError {
+        &self.last_error
+    }
+}
+
+impl fmt::Display for ReadbackPollError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "theme pull readback did not pass before timeout after {} attempts: {}",
+            self.attempts, self.last_error
+        )
+    }
+}
+
+impl std::error::Error for ReadbackPollError {}
+
+pub fn poll_readback_with_timer<T, Timer, Attempt>(
+    context: &TargetProcessContext,
+    interval_nanos: i64,
+    timeout_nanos: i64,
+    timer: &mut Timer,
+    mut attempt: Attempt,
+) -> Result<ReadbackPollSuccess<T>, ReadbackPollError>
+where
+    Timer: ReadbackPollTimer + ?Sized,
+    Attempt: FnMut() -> Result<T, ReadbackError>,
+{
+    let interval_nanos = interval_nanos.max(0);
+    let timeout_nanos = if timeout_nanos > 0 {
+        timeout_nanos
+    } else {
+        DEFAULT_READBACK_POLL_TIMEOUT_NANOS
+    };
+    timer.start_window(timeout_nanos);
+
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
+        match attempt() {
+            Ok(value) => return Ok(ReadbackPollSuccess { value, attempts }),
+            Err(last_error) => {
+                if timer.wait_after_failure(context, interval_nanos) == ReadbackPollWake::Done {
+                    return Err(ReadbackPollError {
+                        attempts,
+                        last_error,
+                    });
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FinalRemoteCasStatus {
+    Passed,
+    Failed,
+    NotApplicable,
+}
+
+impl FinalRemoteCasStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+            Self::NotApplicable => "not_applicable",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FinalRemoteCasOptions {
+    pub connected_root: PathBuf,
+    pub deploy_branch: String,
+    pub governed_deploy_commit: String,
+    pub context: PushProcessContext,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FinalRemoteCasOutcome {
+    pub final_remote_sha: String,
+    pub status: FinalRemoteCasStatus,
+    pub error: Option<ReadbackError>,
+}
+
+pub fn final_remote_cas_with_runner<Runner: PushGitRunner + ?Sized>(
+    options: &FinalRemoteCasOptions,
+    runner: &mut Runner,
+) -> FinalRemoteCasOutcome {
+    let exact_ref = format!("refs/heads/{}", options.deploy_branch);
+    let output = runner.run(PushGitCall {
+        root: options.connected_root.clone(),
+        arguments: [
+            OsString::from("ls-remote"),
+            OsString::from("--refs"),
+            OsString::from("origin"),
+            OsString::from(&exact_ref),
+        ]
+        .into_iter()
+        .collect(),
+        kind: PushGitKind::ReadbackFinalRemoteCas,
+        family: PushGitFamily::StdoutOutput,
+        environment: PushGitEnvironment::NonInteractive,
+        timeout: Some(REMOTE_REF_TIMEOUT),
+        wait_delay: Some(NETWORK_GIT_WAIT_DELAY),
+        cwd: None,
+        context: options.context.clone(),
+    });
+    if let Some(process_error) = output.error {
+        return FinalRemoteCasOutcome {
+            final_remote_sha: String::new(),
+            status: FinalRemoteCasStatus::Failed,
+            error: Some(readback_error_from_push_process(
+                process_error,
+                "read final remote deploy ref after Shopify readback",
+            )),
+        };
+    }
+    let Some(remote_sha) = parse_remote_ref(&output.output, &exact_ref) else {
+        return FinalRemoteCasOutcome {
+            final_remote_sha: String::new(),
+            status: FinalRemoteCasStatus::Failed,
+            error: Some(ReadbackError::new(
+                "final remote deploy ref was unavailable or malformed after Shopify readback",
+            )),
+        };
+    };
+    if remote_sha != options.governed_deploy_commit {
+        return FinalRemoteCasOutcome {
+            final_remote_sha: remote_sha,
+            status: FinalRemoteCasStatus::Failed,
+            error: Some(ReadbackError::new(
+                "deploy branch moved during Shopify Connector readback",
+            )),
+        };
+    }
+    FinalRemoteCasOutcome {
+        final_remote_sha: remote_sha,
+        status: FinalRemoteCasStatus::Passed,
+        error: None,
+    }
+}
+
+fn readback_error_from_push_process(
+    error: PushProcessError,
+    safe_context: &'static str,
+) -> ReadbackError {
+    let category = match error {
+        PushProcessError::Start => ReadbackProcessCategory::Start,
+        PushProcessError::Exit(_) => ReadbackProcessCategory::Nonzero,
+        PushProcessError::TimedOut => ReadbackProcessCategory::Timeout,
+        PushProcessError::Cancelled | PushProcessError::CancelledBeforeSpawn => {
+            ReadbackProcessCategory::Cancelled
+        }
+        PushProcessError::Wait | PushProcessError::Capture | PushProcessError::WaitDelay => {
+            ReadbackProcessCategory::Io
+        }
+    };
+    let exit_code = match error {
+        PushProcessError::Exit(Some(code)) if code > 0 => Some(code),
+        _ => None,
+    };
+    ReadbackError::from_safe_process(safe_context, category, exit_code)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -289,6 +650,199 @@ pub struct ReadbackResult {
     pub editor_url: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub verified_paths: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReadbackDeliveryOptions {
+    pub pull: PullOptions,
+    pub target: Target,
+    pub artifact_root_sha256: String,
+    pub readback_expected_source: String,
+    pub readback_expected_deploy_commit: String,
+    pub remote_write: bool,
+    pub connected_root: PathBuf,
+    pub deploy_branch: String,
+    pub governed_deploy_commit: String,
+    pub artifact_commit: String,
+    pub configured_poll_interval_nanos: i64,
+    pub configured_poll_timeout_nanos: i64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReadbackDeliveryResult {
+    pub summary: String,
+    pub evidence: Value,
+    pub readback: Option<ReadbackResult>,
+}
+
+impl Default for ReadbackDeliveryResult {
+    fn default() -> Self {
+        Self {
+            summary: String::new(),
+            evidence: json!({}),
+            readback: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReadbackDeliveryError {
+    phase: &'static str,
+    source: ReadbackError,
+}
+
+impl ReadbackDeliveryError {
+    fn new(phase: &'static str, source: ReadbackError) -> Self {
+        Self { phase, source }
+    }
+
+    pub const fn phase(&self) -> &'static str {
+        self.phase
+    }
+
+    pub const fn process_category(&self) -> ReadbackProcessCategory {
+        self.source.process_category()
+    }
+
+    pub const fn exit_code(&self) -> Option<i32> {
+        self.source.exit_code()
+    }
+}
+
+impl fmt::Display for ReadbackDeliveryError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.source.fmt(formatter)
+    }
+}
+
+impl std::error::Error for ReadbackDeliveryError {}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_readback_delivery_with<PullRunner, Filesystem, Timer, GitRunner>(
+    options: ReadbackDeliveryOptions,
+    target_context: &TargetProcessContext,
+    push_context: &PushProcessContext,
+    pull_runner: &mut PullRunner,
+    filesystem: &mut Filesystem,
+    timer: &mut Timer,
+    git_runner: &mut GitRunner,
+) -> (ReadbackDeliveryResult, Option<ReadbackDeliveryError>)
+where
+    PullRunner: ThemePullRunner + ?Sized,
+    Filesystem: ReadbackFilesystem + ?Sized,
+    Timer: ReadbackPollTimer + ?Sized,
+    GitRunner: PushGitRunner + ?Sized,
+{
+    let interval_nanos = effective_readback_poll_interval(options.configured_poll_interval_nanos);
+    let timeout_nanos = effective_readback_poll_timeout(options.configured_poll_timeout_nanos);
+    let pull_options = options.pull.clone();
+    let polling =
+        poll_readback_with_timer(target_context, interval_nanos, timeout_nanos, timer, || {
+            verify_theme_pull_with(
+                pull_options.clone(),
+                target_context,
+                pull_runner,
+                filesystem,
+            )
+        });
+    let polling = match polling {
+        Ok(polling) => polling,
+        Err(error) => {
+            let source = ReadbackError::from_safe_process(
+                error.to_string(),
+                error.process_category(),
+                error.exit_code(),
+            );
+            return readback_delivery_failure(
+                ReadbackDeliveryResult::default(),
+                "pull-polling",
+                source,
+            );
+        }
+    };
+
+    let readback = match result_from_target(&options.target, &polling.value) {
+        Ok(readback) => readback,
+        Err(error) => {
+            return readback_delivery_failure(
+                ReadbackDeliveryResult::default(),
+                "result-construction",
+                error,
+            );
+        }
+    };
+    let expected_missing_paths = if options.remote_write {
+        json!(options.pull.expected_missing_paths)
+    } else {
+        Value::Null
+    };
+    let mut result = ReadbackDeliveryResult {
+        summary: "Shopify theme pull readback passed".to_owned(),
+        evidence: json!({
+            "artifact_root_sha256": options.artifact_root_sha256,
+            "expected_missing_paths": expected_missing_paths,
+            "final_remote_cas_status": FinalRemoteCasStatus::NotApplicable.as_str(),
+            "final_remote_sha": "",
+            "readback_attempts": polling.attempts,
+            "readback_expected_deploy_commit": options.readback_expected_deploy_commit,
+            "readback_expected_source": options.readback_expected_source,
+            "readback_poll_interval": go_duration_string(interval_nanos),
+            "readback_poll_timeout": go_duration_string(timeout_nanos),
+            "theme_id": readback.theme_id,
+            "theme_name": readback.theme_name,
+            "verified_paths": readback.verified_paths,
+        }),
+        readback: Some(readback),
+    };
+    if !options.remote_write {
+        return (result, None);
+    }
+
+    let cas = final_remote_cas_with_runner(
+        &FinalRemoteCasOptions {
+            connected_root: options.connected_root,
+            deploy_branch: options.deploy_branch,
+            governed_deploy_commit: options.governed_deploy_commit,
+            context: push_context.clone(),
+        },
+        git_runner,
+    );
+    result.evidence["final_remote_sha"] = json!(cas.final_remote_sha);
+    result.evidence["final_remote_cas_status"] = json!(cas.status.as_str());
+    if let Some(error) = cas.error {
+        return readback_delivery_failure(result, "final-remote-cas", error);
+    }
+    if options.artifact_commit.is_empty() {
+        return readback_delivery_failure(
+            result,
+            "artifact-reachability",
+            ReadbackError::new("connector readback requires artifact lineage identity"),
+        );
+    }
+    result.evidence["artifact_commit"] = json!(options.artifact_commit);
+    result.summary = "Shopify theme readback passed and final remote CAS matched".to_owned();
+    (result, None)
+}
+
+fn readback_delivery_failure(
+    mut result: ReadbackDeliveryResult,
+    phase: &'static str,
+    error: ReadbackError,
+) -> (ReadbackDeliveryResult, Option<ReadbackDeliveryError>) {
+    result.summary = format!("step readback failed during {phase}");
+    let evidence = result
+        .evidence
+        .as_object_mut()
+        .expect("readback delivery evidence is always an object");
+    evidence.insert("failure_phase".to_owned(), json!(phase));
+    evidence.insert(
+        "process_category".to_owned(),
+        json!(error.process_category().as_str()),
+    );
+    if let Some(exit_code) = error.exit_code() {
+        evidence.insert("exit_status".to_owned(), json!(exit_code));
+    }
+    (result, Some(ReadbackDeliveryError::new(phase, error)))
 }
 
 pub fn freeze_governed_readback(
@@ -667,8 +1221,8 @@ pub fn verify_theme_pull_with<Runner, Filesystem>(
     filesystem: &mut Filesystem,
 ) -> Result<Vec<String>, ReadbackError>
 where
-    Runner: ThemePullRunner,
-    Filesystem: ReadbackFilesystem,
+    Runner: ThemePullRunner + ?Sized,
+    Filesystem: ReadbackFilesystem + ?Sized,
 {
     if trim_space(&options.store).is_empty() {
         return Err(ReadbackError::new("store is required"));
@@ -733,8 +1287,8 @@ fn verify_theme_pull_in_root<Runner, Filesystem>(
     mut expected_missing: BTreeSet<String>,
 ) -> Result<Vec<String>, ReadbackError>
 where
-    Runner: ThemePullRunner,
-    Filesystem: ReadbackFilesystem,
+    Runner: ThemePullRunner + ?Sized,
+    Filesystem: ReadbackFilesystem + ?Sized,
 {
     let paths = options
         .paths
@@ -749,7 +1303,7 @@ where
     };
     let process = runner.run_theme_pull(context, &command);
     if let Err(error) = process {
-        return Err(ReadbackError::new(safe_pull_error(error, &paths)));
+        return Err(readback_error_from_pull_process(error, &paths));
     }
 
     let mut verified = Vec::with_capacity(paths.len());
@@ -809,6 +1363,23 @@ where
         )));
     }
     Ok(verified)
+}
+
+fn readback_error_from_pull_process(
+    error: ThemeListProcessError,
+    paths: &[String],
+) -> ReadbackError {
+    let category = match error {
+        ThemeListProcessError::Start => ReadbackProcessCategory::Start,
+        ThemeListProcessError::Exit(_) => ReadbackProcessCategory::Nonzero,
+        ThemeListProcessError::Cancelled => ReadbackProcessCategory::Cancelled,
+        ThemeListProcessError::Wait | ThemeListProcessError::Capture => ReadbackProcessCategory::Io,
+    };
+    let exit_code = match error {
+        ThemeListProcessError::Exit(Some(code)) if code > 0 => Some(code),
+        _ => None,
+    };
+    ReadbackError::from_safe_process(safe_pull_error(error, paths), category, exit_code)
 }
 
 fn safe_pull_error(error: ThemeListProcessError, paths: &[String]) -> String {

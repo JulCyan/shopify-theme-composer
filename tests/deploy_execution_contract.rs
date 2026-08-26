@@ -1214,3 +1214,132 @@ fn system_validation_stops_target_and_declared_branch_mismatches_before_connecte
     assert!(adapter.validate_execution(&target_mismatch).is_err());
     assert!(adapter.runner().calls.is_empty());
 }
+
+#[test]
+fn late_readback_failures_preserve_passed_result_and_select_exact_cannot_claim_vector() {
+    let late_cases = [
+        (
+            "final-remote-cas",
+            "failed",
+            "",
+            vec![
+                "deploy branch final remote CAS is incomplete",
+                "Shopify theme publish has not been executed",
+                "all configured store rollouts have not been completed",
+                "Shopify connected branch is operator-declared and not independently read from Shopify",
+                "OpenSpec-native evidence finalization has not been completed",
+                "runtime path preflight does not bind subsequent directory creation or mutation to the validated root",
+            ],
+        ),
+        (
+            "final-remote-cas",
+            "failed",
+            SHA_B,
+            vec![
+                "deploy branch final remote CAS is incomplete",
+                "Shopify theme publish has not been executed",
+                "all configured store rollouts have not been completed",
+                "Shopify connected branch is operator-declared and not independently read from Shopify",
+                "OpenSpec-native evidence finalization has not been completed",
+                "runtime path preflight does not bind subsequent directory creation or mutation to the validated root",
+            ],
+        ),
+        (
+            "artifact-reachability",
+            "passed",
+            SHA_A,
+            vec![
+                "Shopify Connector readback has not been completed",
+                "Shopify theme publish has not been executed",
+                "all configured store rollouts have not been completed",
+                "Shopify connected branch is operator-declared and not independently read from Shopify",
+                "OpenSpec-native evidence finalization has not been completed",
+                "runtime path preflight does not bind subsequent directory creation or mutation to the validated root",
+            ],
+        ),
+    ];
+
+    for (phase, cas_status, final_sha, expected_cannot_claim) in late_cases {
+        let artifact = artifact_report();
+        let readback = serde_json::json!({
+            "status": "passed",
+            "theme_id": "42",
+            "theme_name": "Target Theme",
+            "role": "unpublished",
+            "connected_branch": "deploy/main/store/default",
+            "preview_url": "https://example.myshopify.com?preview_theme_id=42",
+            "editor_url": "https://example.myshopify.com/admin/themes/42/editor",
+            "verified_paths": ["layout/theme.liquid"],
+        });
+        let evidence = serde_json::json!({
+            "artifact_root_sha256": "c".repeat(64),
+            "expected_missing_paths": [],
+            "final_remote_cas_status": cas_status,
+            "final_remote_sha": final_sha,
+            "readback_attempts": 1,
+            "readback_expected_deploy_commit": SHA_A,
+            "readback_expected_source": "governed_deploy_commit",
+            "readback_poll_interval": "5s",
+            "readback_poll_timeout": "2m0s",
+            "theme_id": "42",
+            "theme_name": "Target Theme",
+            "verified_paths": ["layout/theme.liquid"],
+            "failure_phase": phase,
+            "process_category": "validation",
+            "unknown_observation": "must be projected out",
+        });
+        let mut configured = plan(vec![
+            step(StepId::Artifact, false),
+            step(StepId::Readback, false),
+        ]);
+        configured.readback_paths = vec!["layout/theme.liquid".to_owned()];
+        let mut adapter = FakeAdapter {
+            events: Vec::new(),
+            source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_B.to_owned())]),
+            validation: Some(Ok(())),
+            source_revalidations: VecDeque::new(),
+            artifact_validations: VecDeque::from([Ok(()), Ok(())]),
+            steps: VecDeque::from([
+                (
+                    ExecutionStepResult {
+                        summary: "artifact child passed".to_owned(),
+                        evidence: Some(artifact_evidence(&artifact)),
+                        artifact_report: Some(artifact),
+                        ..ExecutionStepResult::default()
+                    },
+                    None,
+                ),
+                (
+                    ExecutionStepResult {
+                        summary: format!("step readback failed during {phase}"),
+                        evidence: Some(evidence),
+                        readback: Some(readback.clone()),
+                        ..ExecutionStepResult::default()
+                    },
+                    Some(ExecutionError::new("safe late readback failure")),
+                ),
+            ]),
+        };
+
+        let outcome = execute_with_adapter(configured, &mut adapter);
+        assert_eq!(outcome.report.status, ExecutionStatus::Incomplete);
+        assert_eq!(
+            outcome.report.deployment_status,
+            DeploymentStatus::ReadbackVerified
+        );
+        assert_eq!(outcome.report.readback, Some(readback));
+        assert_eq!(outcome.report.steps[1].status, Some(StepStatus::Failed));
+        assert_eq!(
+            outcome.report.steps[1].summary,
+            format!("step readback failed during {phase}")
+        );
+        let projected = outcome.report.steps[1]
+            .evidence
+            .as_ref()
+            .expect("late readback evidence");
+        assert!(projected.get("unknown_observation").is_none());
+        assert_eq!(projected["final_remote_sha"], final_sha);
+        assert_eq!(projected["final_remote_cas_status"], cas_status);
+        assert_eq!(outcome.report.cannot_claim, expected_cannot_claim);
+    }
+}

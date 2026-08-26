@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use shopify_theme_composer::deploy::readback::{
     PullOptions, ReadbackFilesystem, ReadbackMetadata, ShopifyProcessError,
     SystemReadbackFilesystem, ThemePullCommand, ThemePullRunner, clean_readback_path,
-    compare_readback_bytes, result_from_target, shopify_json_source_bytes, verify_theme_pull_with,
+    compare_readback_bytes, go_duration_string, result_from_target, shopify_json_source_bytes,
+    verify_theme_pull_with,
 };
 use shopify_theme_composer::deploy::target::{Target, TargetProcessContext};
 
@@ -781,9 +782,26 @@ fn readback_differential_child_entry() {
             }
         })
         .collect();
+    let durations = [
+        0_i64,
+        1,
+        1_000,
+        1_500,
+        1_000_000,
+        1_500_000,
+        1_000_000_000,
+        1_500_000_000,
+        5_000_000_000,
+        60_000_000_000,
+        90_000_000_000,
+        120_000_000_000,
+        3_600_000_000_000,
+    ]
+    .map(go_duration_string);
     let result = serde_json::json!({
         "paths": path_results,
         "comparisons": comparisons,
+        "durations": durations,
     });
     println!(
         "RUST_READBACK_MATRIX={}",

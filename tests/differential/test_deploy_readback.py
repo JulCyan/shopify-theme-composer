@@ -47,6 +47,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 type neutralResult struct {
@@ -103,10 +104,20 @@ func TestComposerNeutralReadbackMatrix(t *testing.T) {
 		}
 		compareResults = append(compareResults, neutralResult{OK: err == nil, Category: category})
 	}
+	durationValues := []time.Duration{
+		0, 1, 1000, 1500, 1000000, 1500000,
+		1000000000, 1500000000, 5000000000,
+		60000000000, 90000000000, 120000000000, 3600000000000,
+	}
+	durations := make([]string, 0, len(durationValues))
+	for _, duration := range durationValues {
+		durations = append(durations, duration.String())
+	}
 	encoded, err := json.Marshal(struct {
 		Paths []neutralResult `json:"paths"`
 		Comparisons []neutralResult `json:"comparisons"`
-	}{pathResults, compareResults})
+		Durations []string `json:"durations"`
+	}{pathResults, compareResults, durations})
 	if err != nil { t.Fatalf("encode neutral result: %v", err) }
 	fmt.Printf("GO_READBACK_MATRIX=%s\n", encoded)
 }
