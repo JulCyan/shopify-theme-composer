@@ -25,7 +25,7 @@ use crate::composition::materialize::{
 use crate::composition::plan::{
     CompositionPurpose, MaterializedOwner, inspect_composition_for_purpose,
 };
-use crate::composition::tree::{ensure_same_metadata, is_store_data_path};
+use crate::composition::tree::{ALLOWED_ROOTS, ensure_same_metadata};
 use crate::project::resolve_project_store;
 
 use super::supervisor::{Cancellation, SelectedMessage};
@@ -132,12 +132,22 @@ struct WatchEvent {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum OwnerlessClass {
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "typed accepted-store row remains frozen while production recognition is deferred"
+        )
+    )]
     AcceptedStoreJson {
         source_path: String,
     },
-    #[allow(
-        dead_code,
-        reason = "pure frozen disposition remains testable while production classification is authority-blocked"
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "typed app-owned row remains frozen while production recognition is deferred"
+        )
     )]
     AppOwnedPreserve,
     Other,
@@ -156,26 +166,28 @@ enum SourceHookPoint {
     BeforeReplace,
     AfterReplacementPriorMove,
     AfterReplacementInstall,
+    BeforeReplacementPriorCleanup,
     BeforeDelete,
     AfterDeleteMove,
+    BeforeDeleteRecoveryCleanup,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct WatchFailure {
-    category: &'static str,
+    category: String,
     context: String,
 }
 
 impl WatchFailure {
-    fn new(category: &'static str, context: impl Into<String>) -> Self {
+    fn new(category: impl Into<String>, context: impl Into<String>) -> Self {
         Self {
-            category,
+            category: category.into(),
             context: context.into(),
         }
     }
 
-    const fn category(&self) -> &'static str {
-        self.category
+    fn category(&self) -> &str {
+        &self.category
     }
 
     fn context(&self) -> &str {
@@ -213,8 +225,12 @@ trait WatchOperations {
         change: &RuntimeChange,
         owner: Option<&MaterializedOwner>,
     ) -> RuntimeDecision;
-    fn recheck(&mut self, runtime_path: &str, owner: Option<&MaterializedOwner>)
-    -> RuntimeDecision;
+    fn begin_recheck(&mut self) {}
+    fn recheck(
+        &mut self,
+        runtime_path: &str,
+        owner: Option<&MaterializedOwner>,
+    ) -> Result<RuntimeDecision, WatchFailure>;
     fn signature(&mut self) -> Result<Vec<u8>, WatchFailure>;
     fn rebuild(&mut self) -> Result<WatchBuildSuccess, WatchBuildFailure>;
 }
@@ -242,6 +258,12 @@ pub(super) struct PreparedWatch {
     engine: WatchEngine,
     operations: ProductionWatchOperations,
     interval: Duration,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum WatchCompletion {
+    Cancelled,
+    FatalReported,
 }
 
 pub(super) fn prepare_watch(
@@ -277,6 +299,7 @@ pub(super) fn prepare_watch(
         runtime_root: plan.runtime_root.clone(),
         roots,
         last_snapshot: snapshot.clone(),
+        recheck_owner_refresh: RecheckOwnerRefresh::Unresolved,
     };
     let engine = WatchEngine::new(snapshot, plan.runtime_owners.clone(), signature, debounce)
         .with_runtime_root(plan.runtime_root.display().to_string());
@@ -291,7 +314,7 @@ pub(super) fn run_prepared_watch(
     mut prepared: PreparedWatch,
     cancellation: Cancellation,
     messages: mpsc::SyncSender<SelectedMessage>,
-) {
+) -> WatchCompletion {
     let (event_sender, consumed_events) = mpsc::sync_channel(16);
     let output_messages = messages.clone();
     let output_thread = thread::spawn(move || {
@@ -311,7 +334,7 @@ pub(super) fn run_prepared_watch(
             let _ = emit_watch_event(&event_sender, WatchEvent::stop(prepared.engine.rebuilds));
             drop(event_sender);
             let _ = output_thread.join();
-            return;
+            return WatchCompletion::Cancelled;
         }
         match prepared
             .engine
@@ -328,7 +351,7 @@ pub(super) fn run_prepared_watch(
                         ));
                         drop(event_sender);
                         let _ = output_thread.join();
-                        return;
+                        return WatchCompletion::FatalReported;
                     } else {
                         let _ = emit_watch_event(&event_sender, event);
                     }
@@ -338,7 +361,7 @@ pub(super) fn run_prepared_watch(
                 let _ = messages.send(SelectedMessage::FatalWatcher(category));
                 drop(event_sender);
                 let _ = output_thread.join();
-                return;
+                return WatchCompletion::FatalReported;
             }
         }
     }
@@ -399,6 +422,45 @@ struct ProductionWatchOperations {
     runtime_root: PathBuf,
     roots: [PathBuf; 3],
     last_snapshot: RuntimeSnapshot,
+    recheck_owner_refresh: RecheckOwnerRefresh,
+}
+
+enum RecheckOwnerRefresh {
+    Unresolved,
+    Loaded(BTreeMap<String, MaterializedOwner>),
+    Failed,
+}
+
+impl ProductionWatchOperations {
+    fn refreshed_owner(
+        &mut self,
+        runtime_path: &str,
+    ) -> Result<Option<MaterializedOwner>, WatchFailure> {
+        if matches!(self.recheck_owner_refresh, RecheckOwnerRefresh::Unresolved) {
+            self.recheck_owner_refresh = match inspect_composition_for_purpose(
+                &self.project_root,
+                &self.store,
+                CompositionPurpose::Dev,
+            ) {
+                Ok(plan) => RecheckOwnerRefresh::Loaded(
+                    plan.owners()
+                        .iter()
+                        .cloned()
+                        .map(|owner| (owner.runtime_path.clone(), owner))
+                        .collect(),
+                ),
+                Err(error) => {
+                    let failure = WatchFailure::new(error.category(), error.to_string());
+                    self.recheck_owner_refresh = RecheckOwnerRefresh::Failed;
+                    return Err(failure);
+                }
+            };
+        }
+        Ok(match &self.recheck_owner_refresh {
+            RecheckOwnerRefresh::Loaded(owners) => owners.get(runtime_path).cloned(),
+            RecheckOwnerRefresh::Unresolved | RecheckOwnerRefresh::Failed => None,
+        })
+    }
 }
 
 impl WatchOperations for ProductionWatchOperations {
@@ -413,28 +475,27 @@ impl WatchOperations for ProductionWatchOperations {
         change: &RuntimeChange,
         owner: Option<&MaterializedOwner>,
     ) -> RuntimeDecision {
-        let ownerless = if owner.is_none() && is_store_data_path(&change.path) {
-            OwnerlessClass::AcceptedStoreJson {
-                source_path: format!("stores/{}/{}", self.store, change.path),
-            }
-        } else {
-            OwnerlessClass::Other
-        };
-        apply_runtime_change_with_hook(&self.project_root, change, owner, ownerless, &mut |_, _| {})
+        apply_runtime_change_with_hook(
+            &self.project_root,
+            change,
+            owner,
+            OwnerlessClass::Other,
+            &mut |_, _| {},
+        )
+    }
+
+    fn begin_recheck(&mut self) {
+        self.recheck_owner_refresh = RecheckOwnerRefresh::Unresolved;
     }
 
     fn recheck(
         &mut self,
         runtime_path: &str,
         owner: Option<&MaterializedOwner>,
-    ) -> RuntimeDecision {
+    ) -> Result<RuntimeDecision, WatchFailure> {
         let change = match self.last_snapshot.get(runtime_path) {
             Some(after) => RuntimeChange {
-                kind: if owner.is_some() {
-                    ChangeKind::Modify
-                } else {
-                    ChangeKind::Create
-                },
+                kind: ChangeKind::Modify,
                 path: runtime_path.to_owned(),
                 before_sha256: owner.map(|owner| owner.source_sha256.clone()),
                 after: Some(after.clone()),
@@ -446,7 +507,20 @@ impl WatchOperations for ProductionWatchOperations {
                 after: None,
             },
         };
-        self.decide(&change, owner)
+        if owner.is_some() || change.kind == ChangeKind::Delete {
+            return Ok(self.decide(&change, owner));
+        }
+        let Some(refreshed_owner) = self.refreshed_owner(runtime_path)? else {
+            return Ok(self.decide(&change, None));
+        };
+        let mut gate_owner = refreshed_owner.clone();
+        gate_owner.runtime_sync_writable = false;
+        gate_owner.blocked_reason = Some("source_changed_since_materialization".to_owned());
+        let mut decision = self.decide(&change, Some(&gate_owner));
+        if decision.status != DecisionStatus::Blocked {
+            decision.owner = Some(refreshed_owner);
+        }
+        Ok(decision)
     }
 
     fn signature(&mut self) -> Result<Vec<u8>, WatchFailure> {
@@ -587,9 +661,23 @@ impl WatchEngine {
 
         if self.blocked_recheck_pending {
             let paths = self.blocked_paths.iter().cloned().collect::<Vec<_>>();
+            operations.begin_recheck();
             for path in paths {
+                if !self.snapshot.contains_key(&path) {
+                    self.blocked_paths.remove(&path);
+                    continue;
+                }
                 let owner = self.owners.get(&path).cloned();
-                let decision = operations.recheck(&path, owner.as_ref());
+                let decision = match operations.recheck(&path, owner.as_ref()) {
+                    Ok(decision) => decision,
+                    Err(error) => {
+                        events.push(self.error_event(error.context(), false));
+                        continue;
+                    }
+                };
+                if decision.status == DecisionStatus::Blocked {
+                    continue;
+                }
                 self.install_decision(&decision);
                 events.push(self.decision_event(&decision));
             }
@@ -1000,7 +1088,12 @@ where
             .to_str()
             .ok_or_else(|| capture_failure("runtime path is not UTF-8"))?
             .replace(std::path::MAIN_SEPARATOR, "/");
-        if !relative_string.ends_with(".json") {
+        if !valid_runtime_json_path(&relative_string) {
+            if relative_string.to_lowercase().ends_with(".json") {
+                return Err(capture_failure(format!(
+                    "runtime contains unsafe JSON path: {relative_string}"
+                )));
+            }
             continue;
         }
         hook(CaptureHookPoint::AfterFilePreflight, &relative);
@@ -1442,6 +1535,12 @@ struct SourceTemp {
     identity: Identity,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SourceTransactionOutcome {
+    Committed,
+    CommittedCleanupRetained,
+}
+
 fn open_source_parent(
     project_root: &Path,
     source_path: &str,
@@ -1615,7 +1714,7 @@ fn replace_source_transaction<H>(
     intended: &[u8],
     hook: &mut H,
     target_path: &Path,
-) -> Result<(), ()>
+) -> Result<SourceTransactionOutcome, ()>
 where
     H: FnMut(SourceHookPoint, &Path),
 {
@@ -1657,7 +1756,11 @@ where
     if current_recovery.identity != moved.identity || current_recovery.bytes != moved.bytes {
         return Err(());
     }
-    parent.remove_file(&recovery).map_err(|_| ())
+    hook(SourceHookPoint::BeforeReplacementPriorCleanup, target_path);
+    Ok(match parent.remove_file(&recovery) {
+        Ok(()) => SourceTransactionOutcome::Committed,
+        Err(_) => SourceTransactionOutcome::CommittedCleanupRetained,
+    })
 }
 
 fn remove_source_transaction<H>(
@@ -1666,7 +1769,7 @@ fn remove_source_transaction<H>(
     expected: &ObservedSource,
     hook: &mut H,
     target_path: &Path,
-) -> Result<(), ()>
+) -> Result<SourceTransactionOutcome, ()>
 where
     H: FnMut(SourceHookPoint, &Path),
 {
@@ -1684,7 +1787,11 @@ where
     if parent.symlink_metadata(name).is_ok() {
         return Err(());
     }
-    parent.remove_file(&recovery).map_err(|_| ())
+    hook(SourceHookPoint::BeforeDeleteRecoveryCleanup, target_path);
+    Ok(match parent.remove_file(&recovery) {
+        Ok(()) => SourceTransactionOutcome::Committed,
+        Err(_) => SourceTransactionOutcome::CommittedCleanupRetained,
+    })
 }
 
 fn cleanup_temp(parent: &Dir, temp: &SourceTemp) {
@@ -1737,12 +1844,10 @@ fn valid_runtime_json_path(path: &str) -> bool {
     valid_relative_path(path)
         && path.ends_with(".json")
         && path.split('/').count() >= 2
-        && matches!(
-            path.split('/').next(),
-            Some(
-                "assets" | "config" | "layout" | "locales" | "sections" | "snippets" | "templates"
-            )
-        )
+        && path
+            .split('/')
+            .next()
+            .is_some_and(|root| ALLOWED_ROOTS.contains(&root))
 }
 
 fn valid_source_path(path: &str) -> bool {
@@ -2247,13 +2352,13 @@ mod tests {
     use crate::dev::{DevOptions, GoDuration, prepare};
 
     use super::{
-        CaptureHookPoint, ChangeKind, DecisionStatus, OwnerlessClass, RuntimeChange,
-        RuntimeDecision, RuntimeJsonFile, SourceHookPoint, TickDisposition, WatchBuildFailure,
-        WatchBuildSuccess, WatchEngine, WatchEvent, WatchEventType, WatchFailure, WatchOperations,
-        WatchSettings, apply_runtime_change_with_hook, capture_runtime_with_hook, diff_snapshots,
-        emit_runtime_decision, emit_watch_event, json_semantically_equal,
-        metadata_signature_stream, normalize_watch_durations, ownerless_decision, prepare_watch,
-        valid_owner_source_path,
+        CaptureHookPoint, ChangeKind, DecisionStatus, OwnerlessClass, ProductionWatchOperations,
+        RuntimeChange, RuntimeDecision, RuntimeJsonFile, SourceHookPoint, TickDisposition,
+        WatchBuildFailure, WatchBuildSuccess, WatchEngine, WatchEvent, WatchEventType,
+        WatchFailure, WatchOperations, WatchSettings, apply_runtime_change_with_hook,
+        capture_runtime_with_hook, diff_snapshots, emit_runtime_decision, emit_watch_event,
+        json_semantically_equal, metadata_signature_stream, normalize_watch_durations,
+        ownerless_decision, prepare_watch, valid_owner_source_path,
     };
 
     fn write(root: &Path, relative: &str, bytes: &[u8]) -> PathBuf {
@@ -2500,6 +2605,147 @@ IMPORTANT: The contents of this file are auto-generated.
     }
 
     #[test]
+    fn production_unknown_ownerless_create_and_modify_never_write_store_sources() {
+        let mut observed = Vec::new();
+        for (kind, label) in [
+            (ChangeKind::Create, "neutral-create"),
+            (ChangeKind::Modify, "neutral-modify"),
+        ] {
+            let fixture = tempfile::tempdir().expect("create production ownerless fixture");
+            let root = fixture
+                .path()
+                .canonicalize()
+                .expect("canonical fixture root");
+            let runtime = root.join("runtime");
+            fs::create_dir_all(&runtime).expect("create runtime root");
+            let source_root = root.join("src");
+            let store_root = root.join("stores/alpha-store");
+            let overlays_root = root.join("overlays");
+            fs::create_dir_all(&source_root).expect("create source root");
+            fs::create_dir_all(store_root.join("templates")).expect("create store templates");
+            fs::create_dir_all(&overlays_root).expect("create overlays root");
+            let sentinel = write(
+                &store_root,
+                "templates/sentinel.json",
+                br#"{"sentinel":true}"#,
+            );
+            let path = format!("templates/{label}.json");
+            let source = store_root.join(&path);
+            let change = RuntimeChange {
+                kind,
+                path: path.clone(),
+                before_sha256: (kind == ChangeKind::Modify).then(|| "00".repeat(32)),
+                after: Some(RuntimeJsonFile::new(
+                    &path,
+                    format!(r#"{{"case":"{label}"}}"#).into_bytes(),
+                )),
+            };
+            let mut operations = ProductionWatchOperations {
+                project_root: root,
+                store: "alpha-store".to_owned(),
+                runtime_root: runtime,
+                roots: [source_root, store_root, overlays_root],
+                last_snapshot: BTreeMap::new(),
+                recheck_owner_refresh: super::RecheckOwnerRefresh::Unresolved,
+            };
+
+            let decision = operations.decide(&change, None);
+            observed.push((
+                kind,
+                decision.status,
+                decision.reason,
+                decision.source_path,
+                decision.owner,
+                source.exists(),
+                fs::read(&sentinel).expect("read unchanged source sentinel"),
+            ));
+        }
+
+        assert_eq!(
+            observed,
+            [
+                (
+                    ChangeKind::Create,
+                    DecisionStatus::Blocked,
+                    "owner_not_found".to_owned(),
+                    None,
+                    None,
+                    false,
+                    br#"{"sentinel":true}"#.to_vec(),
+                ),
+                (
+                    ChangeKind::Modify,
+                    DecisionStatus::Blocked,
+                    "owner_not_found".to_owned(),
+                    None,
+                    None,
+                    false,
+                    br#"{"sentinel":true}"#.to_vec(),
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn production_ownerless_block_continues_tick_and_delete_remains_noop() {
+        let fixture = tempfile::tempdir().expect("create production ownerless tick fixture");
+        let root = fixture
+            .path()
+            .canonicalize()
+            .expect("canonical fixture root");
+        let runtime = root.join("runtime");
+        let source_root = root.join("src");
+        let store_root = root.join("stores/alpha-store");
+        let overlays_root = root.join("overlays");
+        for directory in [&runtime, &source_root, &store_root, &overlays_root] {
+            fs::create_dir_all(directory).expect("create watch root");
+        }
+        write(
+            &runtime,
+            "templates/neutral-tick.json",
+            br#"{"runtime":true}"#,
+        );
+        let roots = [source_root, store_root.clone(), overlays_root];
+        let signature = metadata_signature_stream(&roots).expect("initial metadata signature");
+        let mut operations = ProductionWatchOperations {
+            project_root: root,
+            store: "alpha-store".to_owned(),
+            runtime_root: runtime.clone(),
+            roots,
+            last_snapshot: BTreeMap::new(),
+            recheck_owner_refresh: super::RecheckOwnerRefresh::Unresolved,
+        };
+        let mut engine = WatchEngine::new(BTreeMap::new(), Vec::new(), signature, Duration::ZERO);
+
+        let TickDisposition::Continue(events) = engine.tick(Duration::ZERO, &mut operations) else {
+            panic!("ownerless block must remain recoverable");
+        };
+
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, WatchEventType::RuntimeJsonBlocked);
+        assert_eq!(events[0].reason.as_deref(), Some("owner_not_found"));
+        assert_eq!(engine.blocked_paths(), ["templates/neutral-tick.json"]);
+        assert!(!engine.pending());
+        assert!(!store_root.join("templates/neutral-tick.json").exists());
+        assert_eq!(
+            fs::read(runtime.join("templates/neutral-tick.json")).expect("runtime remains present"),
+            br#"{"runtime":true}"#,
+        );
+
+        let delete = RuntimeChange {
+            kind: ChangeKind::Delete,
+            path: "templates/neutral-delete.json".to_owned(),
+            before_sha256: Some("00".repeat(32)),
+            after: None,
+        };
+        let delete_decision = operations.decide(&delete, None);
+        assert_eq!(delete_decision.status, DecisionStatus::Noop);
+        assert_eq!(delete_decision.reason, "ownerless_runtime_removed");
+        assert!(delete_decision.owner.is_none());
+        assert!(!store_root.join("templates/neutral-delete.json").exists());
+    }
+
+    #[test]
     fn decision_owner_schema_uses_exact_owner_field_order_and_omits_only_optional_fields() {
         let decision = RuntimeDecision {
             status: DecisionStatus::Applied,
@@ -2534,7 +2780,6 @@ IMPORTANT: The contents of this file are auto-generated.
         let runtime = fixture.path().join("runtime");
         write(&runtime, "templates/product.json", br#"{"stable":true}"#);
         write(&runtime, "templates/ignored.txt", b"ignored");
-        write(&runtime, "templates/ignored.JSON", b"ignored uppercase");
 
         let captured =
             capture_runtime_with_hook(&runtime, &mut |_, _| {}).expect("capture safe runtime");
@@ -2583,6 +2828,40 @@ IMPORTANT: The contents of this file are auto-generated.
             fs::read(external.join("product.json")).unwrap(),
             br#"{"external":true}"#
         );
+    }
+
+    #[test]
+    fn runtime_capture_ignores_regular_nonjson_but_rejects_json_looking_unsafe_paths() {
+        let valid_fixture = tempfile::tempdir().expect("create valid capture fixture");
+        let valid_runtime = valid_fixture.path().join("runtime");
+        write(&valid_runtime, "templates/ignored.txt", b"regular non-JSON");
+        write(
+            &valid_runtime,
+            "blocks/neutral.json",
+            br#"{"allowed":true}"#,
+        );
+        let snapshot = capture_runtime_with_hook(&valid_runtime, &mut |_, _| {})
+            .expect("regular non-JSON is ignored and allowed-root JSON is captured");
+        assert_eq!(
+            snapshot.keys().cloned().collect::<Vec<_>>(),
+            ["blocks/neutral.json"]
+        );
+
+        for relative in [
+            "templates/uppercase.JSON",
+            "templates/.hidden/neutral.json",
+            "top-level.json",
+        ] {
+            let fixture = tempfile::tempdir().expect("create unsafe capture fixture");
+            let runtime = fixture.path().join("runtime");
+            write(&runtime, relative, br#"{"unsafe":true}"#);
+
+            let error = capture_runtime_with_hook(&runtime, &mut |_, _| {})
+                .expect_err("JSON-looking path outside the canonical runtime shape must fail");
+
+            assert_eq!(error.category(), "dev-watch-runtime-capture-unsafe");
+            assert!(error.context().contains("unsafe JSON path"));
+        }
     }
 
     #[test]
@@ -2963,6 +3242,184 @@ IMPORTANT: The contents of this file are auto-generated.
     }
 
     #[test]
+    fn committed_source_replace_is_applied_and_clean_success_removes_the_prior() {
+        for cleanup_failure in [false, true] {
+            let fixture = tempfile::tempdir().expect("create source cleanup fixture");
+            let root = fixture.path();
+            let source_path = "stores/alpha-store/templates/product.json";
+            let source = write(root, source_path, br#"{"before":true}"#);
+            let owner = MaterializedOwner {
+                runtime_path: "templates/product.json".to_owned(),
+                layer: OwnerLayer::Stores,
+                source_path: source_path.to_owned(),
+                source_sha256: super::sha256(br#"{"before":true}"#),
+                source_mode: 0o644,
+                runtime_sync_writable: true,
+                blocked_reason: None,
+            };
+            let change = RuntimeChange {
+                kind: ChangeKind::Modify,
+                path: owner.runtime_path.clone(),
+                before_sha256: Some(owner.source_sha256.clone()),
+                after: Some(RuntimeJsonFile::new(
+                    &owner.runtime_path,
+                    br#"{"after":true}"#.to_vec(),
+                )),
+            };
+            let retained_prior = source.with_file_name("retained-prior.json");
+            let mut cleanup_hook_observed = false;
+            let decision = apply_runtime_change_with_hook(
+                root,
+                &change,
+                Some(&owner),
+                OwnerlessClass::Other,
+                &mut |point, _| {
+                    if point != SourceHookPoint::BeforeReplacementPriorCleanup {
+                        return;
+                    }
+                    cleanup_hook_observed = true;
+                    if cleanup_failure {
+                        let prior = fs::read_dir(source.parent().expect("source parent"))
+                            .expect("scan source parent")
+                            .map(|entry| entry.expect("source entry").path())
+                            .find(|path| {
+                                path.file_name()
+                                    .expect("prior name")
+                                    .to_string_lossy()
+                                    .starts_with(".runtime-json-prior-")
+                            })
+                            .expect("verified prior exists before cleanup");
+                        fs::rename(&prior, &retained_prior).expect("retain actual prior identity");
+                        fs::create_dir(&prior).expect("occupy prior cleanup path with directory");
+                    }
+                },
+            );
+
+            assert!(cleanup_hook_observed, "cleanup boundary must be observable");
+            assert_eq!(decision.status, DecisionStatus::Applied);
+            assert_eq!(decision.reason, "source_updated");
+            assert_eq!(
+                fs::read(&source).expect("read installed source"),
+                br#"{"after":true}"#
+            );
+            let prior_entries = fs::read_dir(source.parent().expect("source parent"))
+                .expect("scan source parent after commit")
+                .map(|entry| entry.expect("source entry").path())
+                .filter(|path| {
+                    path.file_name()
+                        .expect("prior name")
+                        .to_string_lossy()
+                        .starts_with(".runtime-json-prior-")
+                })
+                .collect::<Vec<_>>();
+            if cleanup_failure {
+                assert_eq!(
+                    fs::read(&retained_prior).expect("read retained prior identity"),
+                    br#"{"before":true}"#
+                );
+                assert_eq!(prior_entries.len(), 1, "cleanup occupant is retained");
+                assert!(prior_entries[0].is_dir());
+            } else {
+                assert!(
+                    prior_entries.is_empty(),
+                    "successful replacement must remove every transaction prior"
+                );
+                assert!(!retained_prior.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn committed_source_delete_is_applied_and_clean_success_removes_the_recovery() {
+        for cleanup_failure in [false, true] {
+            let fixture = tempfile::tempdir().expect("create source-delete cleanup fixture");
+            let root = fixture.path();
+            let source_path = "stores/alpha-store/templates/product.json";
+            let source = write(root, source_path, br#"{"before":true}"#);
+            let owner = MaterializedOwner {
+                runtime_path: "templates/product.json".to_owned(),
+                layer: OwnerLayer::Stores,
+                source_path: source_path.to_owned(),
+                source_sha256: super::sha256(br#"{"before":true}"#),
+                source_mode: 0o644,
+                runtime_sync_writable: true,
+                blocked_reason: None,
+            };
+            let change = RuntimeChange {
+                kind: ChangeKind::Delete,
+                path: owner.runtime_path.clone(),
+                before_sha256: Some(owner.source_sha256.clone()),
+                after: None,
+            };
+            let retained_recovery = source.with_file_name("retained-delete.json");
+            let mut cleanup_hook_observed = false;
+            let decision = apply_runtime_change_with_hook(
+                root,
+                &change,
+                Some(&owner),
+                OwnerlessClass::Other,
+                &mut |point, _| {
+                    if point != SourceHookPoint::BeforeDeleteRecoveryCleanup {
+                        return;
+                    }
+                    cleanup_hook_observed = true;
+                    if cleanup_failure {
+                        let recovery = fs::read_dir(source.parent().expect("source parent"))
+                            .expect("scan source parent")
+                            .map(|entry| entry.expect("source entry").path())
+                            .find(|path| {
+                                path.file_name()
+                                    .expect("recovery name")
+                                    .to_string_lossy()
+                                    .starts_with(".runtime-json-delete-")
+                            })
+                            .expect("verified delete recovery exists before cleanup");
+                        fs::rename(&recovery, &retained_recovery)
+                            .expect("retain actual delete recovery identity");
+                        fs::create_dir(&recovery)
+                            .expect("occupy delete cleanup path with directory");
+                    }
+                },
+            );
+
+            assert!(
+                cleanup_hook_observed,
+                "delete cleanup boundary must be observable"
+            );
+            assert_eq!(decision.status, DecisionStatus::Applied);
+            assert_eq!(decision.reason, "source_deleted");
+            assert!(
+                !source.exists(),
+                "committed source delete remains installed"
+            );
+            let recovery_entries = fs::read_dir(source.parent().expect("source parent"))
+                .expect("scan source parent after delete")
+                .map(|entry| entry.expect("source entry").path())
+                .filter(|path| {
+                    path.file_name()
+                        .expect("recovery name")
+                        .to_string_lossy()
+                        .starts_with(".runtime-json-delete-")
+                })
+                .collect::<Vec<_>>();
+            if cleanup_failure {
+                assert_eq!(
+                    fs::read(&retained_recovery).expect("read retained delete recovery"),
+                    br#"{"before":true}"#
+                );
+                assert_eq!(recovery_entries.len(), 1, "cleanup occupant is retained");
+                assert!(recovery_entries[0].is_dir());
+            } else {
+                assert!(
+                    recovery_entries.is_empty(),
+                    "successful delete must remove every transaction recovery"
+                );
+                assert!(!retained_recovery.exists());
+            }
+        }
+    }
+
+    #[test]
     fn source_stage_bytes_and_physical_mode_are_proven_before_publish() {
         for mutation in ["bytes", "mode", "identity-equal", "identity-conflict"] {
             let fixture = tempfile::tempdir().expect("create source-stage authority fixture");
@@ -3235,7 +3692,7 @@ IMPORTANT: The contents of this file are auto-generated.
         operations.captures.push_back(Ok(changed.clone()));
         operations.signatures.push_back(Ok(b"changed".to_vec()));
         operations.rechecks.extend([
-            RuntimeDecision {
+            Ok(RuntimeDecision {
                 status: DecisionStatus::Noop,
                 runtime_path: "templates/a.json".to_owned(),
                 source_path: None,
@@ -3243,8 +3700,8 @@ IMPORTANT: The contents of this file are auto-generated.
                 change_kind: ChangeKind::Create,
                 reason: "app_owned_runtime_preserved".to_owned(),
                 owner: None,
-            },
-            RuntimeDecision {
+            }),
+            Ok(RuntimeDecision {
                 status: DecisionStatus::Blocked,
                 runtime_path: "templates/z.json".to_owned(),
                 source_path: None,
@@ -3252,7 +3709,7 @@ IMPORTANT: The contents of this file are auto-generated.
                 change_kind: ChangeKind::Create,
                 reason: "owner_not_found".to_owned(),
                 owner: None,
-            },
+            }),
         ]);
         engine.tick(Duration::from_millis(10), &mut operations);
         assert_eq!(
@@ -3265,6 +3722,85 @@ IMPORTANT: The contents of this file are auto-generated.
         );
         assert!(!operations.trace.iter().any(|event| event == "rebuild"));
         assert_eq!(engine.blocked_paths(), ["templates/z.json"]);
+    }
+
+    #[test]
+    fn recheck_owner_refresh_error_is_once_per_batch_recoverable_and_keeps_blocks() {
+        let changed = BTreeMap::from([
+            (
+                "templates/a.json".to_owned(),
+                RuntimeJsonFile::new("templates/a.json", br#"{"a":1}"#.to_vec()),
+            ),
+            (
+                "templates/z.json".to_owned(),
+                RuntimeJsonFile::new("templates/z.json", br#"{"z":1}"#.to_vec()),
+            ),
+        ]);
+        let mut operations = RecordingWatchOperations::default();
+        operations.captures.push_back(Ok(changed.clone()));
+        for path in ["templates/a.json", "templates/z.json"] {
+            operations.decisions.push_back(RuntimeDecision {
+                status: DecisionStatus::Blocked,
+                runtime_path: path.to_owned(),
+                source_path: None,
+                source_sha256: None,
+                change_kind: ChangeKind::Create,
+                reason: "owner_not_found".to_owned(),
+                owner: None,
+            });
+        }
+        operations.signatures.push_back(Ok(b"changed".to_vec()));
+        let mut engine = WatchEngine::new(
+            BTreeMap::new(),
+            Vec::new(),
+            b"initial".to_vec(),
+            Duration::from_millis(10),
+        );
+        engine.tick(Duration::ZERO, &mut operations);
+
+        operations.captures.push_back(Ok(changed));
+        operations.signatures.push_back(Ok(b"changed".to_vec()));
+        operations.rechecks.extend([
+            Err(WatchFailure::new(
+                "overlay-manifest-invalid",
+                "synthetic refreshed owner failure",
+            )),
+            Ok(RuntimeDecision {
+                status: DecisionStatus::Blocked,
+                runtime_path: "templates/z.json".to_owned(),
+                source_path: None,
+                source_sha256: None,
+                change_kind: ChangeKind::Modify,
+                reason: "owner_not_found".to_owned(),
+                owner: None,
+            }),
+        ]);
+
+        let TickDisposition::Continue(events) =
+            engine.tick(Duration::from_millis(10), &mut operations)
+        else {
+            panic!("owner refresh failure must not be fatal");
+        };
+
+        assert_eq!(
+            engine.blocked_paths(),
+            ["templates/a.json", "templates/z.json"]
+        );
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, WatchEventType::Error);
+        assert_eq!(
+            events[0].message.as_deref(),
+            Some("synthetic refreshed owner failure")
+        );
+        assert_eq!(
+            operations
+                .trace
+                .iter()
+                .filter(|event| event.starts_with("recheck:"))
+                .collect::<Vec<_>>(),
+            ["recheck:templates/a.json", "recheck:templates/z.json"]
+        );
+        assert!(!operations.trace.iter().any(|event| event == "rebuild"));
     }
 
     #[test]
@@ -3386,6 +3922,162 @@ IMPORTANT: The contents of this file are auto-generated.
     }
 
     #[test]
+    fn json_looking_unsafe_path_is_initial_fatal_and_after_ready_recoverable() {
+        let fixture = PreparedProjectFixture::new();
+        let plan = prepare(fixture.options()).expect("prepare initial runtime");
+        let initial_invalid = write(&fixture.runtime(), "top-level.JSON", br#"{"initial":true}"#);
+        let error = match prepare_watch(
+            &plan,
+            WatchSettings {
+                interval: GoDuration::from_nanos(20_000_000),
+                debounce: GoDuration::from_nanos(30_000_000),
+            },
+        ) {
+            Ok(_) => panic!("JSON-looking unsafe startup path must fail readiness"),
+            Err(error) => error,
+        };
+        assert_eq!(error.category(), "dev-watch-runtime-capture-unsafe");
+
+        fs::remove_file(initial_invalid).expect("remove initial invalid fixture path");
+        let mut prepared = prepare_watch(
+            &plan,
+            WatchSettings {
+                interval: GoDuration::from_nanos(20_000_000),
+                debounce: GoDuration::from_nanos(30_000_000),
+            },
+        )
+        .expect("prepare safe watcher");
+        let previous_snapshot = prepared.engine.snapshot().clone();
+        write(
+            &fixture.runtime(),
+            "templates/.hidden/after.json",
+            br#"{"after":true}"#,
+        );
+
+        let TickDisposition::Continue(events) = prepared
+            .engine
+            .tick(Duration::ZERO, &mut prepared.operations)
+        else {
+            panic!("after-ready unsafe capture must remain recoverable");
+        };
+
+        assert_eq!(prepared.engine.snapshot(), &previous_snapshot);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, WatchEventType::Error);
+        assert!(
+            events[0]
+                .message
+                .as_deref()
+                .is_some_and(|message| message.contains("unsafe JSON path"))
+        );
+        assert!(
+            !fixture
+                .root
+                .join("stores/alpha-store/templates/.hidden/after.json")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn production_recheck_refreshes_missing_owner_authority_from_composition() {
+        let fixture = PreparedProjectFixture::new();
+        let plan = prepare(fixture.options()).expect("prepare initial runtime");
+        let expected_owner = plan
+            .runtime_owners
+            .iter()
+            .find(|owner| owner.runtime_path == "templates/product.json")
+            .cloned()
+            .expect("prepared store owner");
+        let mut prepared = prepare_watch(
+            &plan,
+            WatchSettings {
+                interval: GoDuration::from_nanos(20_000_000),
+                debounce: GoDuration::from_nanos(30_000_000),
+            },
+        )
+        .expect("prepare watcher");
+
+        let decision = prepared
+            .operations
+            .recheck("templates/product.json", None)
+            .expect("refresh missing owner authority");
+
+        assert_eq!(decision.status, DecisionStatus::Noop);
+        assert_eq!(decision.reason, "bytes_equal");
+        assert_eq!(decision.owner, Some(expected_owner));
+    }
+
+    #[test]
+    fn production_recheck_resolves_missing_owners_once_and_never_refreshes_existing_owner() {
+        let fixture = PreparedProjectFixture::new();
+        write(
+            &fixture.root,
+            "src/templates/neutral-second.json",
+            br#"{"second":true}"#,
+        );
+        let plan = prepare(fixture.options()).expect("prepare two-owner runtime");
+        let product_owner = plan
+            .runtime_owners
+            .iter()
+            .find(|owner| owner.runtime_path == "templates/product.json")
+            .cloned()
+            .expect("prepared product owner");
+        let second_owner = plan
+            .runtime_owners
+            .iter()
+            .find(|owner| owner.runtime_path == "templates/neutral-second.json")
+            .cloned()
+            .expect("prepared second owner");
+        let mut prepared = prepare_watch(
+            &plan,
+            WatchSettings {
+                interval: GoDuration::from_nanos(20_000_000),
+                debounce: GoDuration::from_nanos(30_000_000),
+            },
+        )
+        .expect("prepare watcher");
+
+        let first = prepared
+            .operations
+            .recheck("templates/product.json", None)
+            .expect("first missing owner refresh");
+        assert_eq!(first.status, DecisionStatus::Noop);
+        assert_eq!(first.owner, Some(product_owner.clone()));
+
+        fs::write(
+            fixture.root.join("overlays/manifest.json"),
+            b"invalid after first refresh\n",
+        )
+        .expect("invalidate later composition resolution");
+        let second = prepared
+            .operations
+            .recheck("templates/neutral-second.json", None)
+            .expect("reuse owner refresh for second path");
+        assert_eq!(second.status, DecisionStatus::Noop);
+        assert_eq!(second.owner, Some(second_owner));
+
+        prepared.operations.begin_recheck();
+        let existing = prepared
+            .operations
+            .recheck("templates/product.json", Some(&product_owner))
+            .expect("existing owner skips refresh");
+        assert_eq!(existing.status, DecisionStatus::Noop);
+        assert_eq!(existing.owner, Some(product_owner));
+
+        let refresh_error = prepared
+            .operations
+            .recheck("templates/product.json", None)
+            .expect_err("first missing owner observes the invalid refreshed authority");
+        assert_eq!(refresh_error.category(), "overlay-manifest-invalid");
+        let later_missing = prepared
+            .operations
+            .recheck("templates/neutral-second.json", None)
+            .expect("failed owner refresh is not repeated for each sorted path");
+        assert_eq!(later_missing.status, DecisionStatus::Blocked);
+        assert_eq!(later_missing.reason, "owner_not_found");
+    }
+
+    #[test]
     fn production_watch_rebuild_has_absent_review_intent_and_never_rewrites_toml_or_state() {
         let fixture = PreparedProjectFixture::new();
         let plan = prepare(fixture.options()).expect("prepare initial runtime");
@@ -3500,7 +4192,7 @@ IMPORTANT: The contents of this file are auto-generated.
         captures:
             std::collections::VecDeque<Result<BTreeMap<String, RuntimeJsonFile>, WatchFailure>>,
         decisions: std::collections::VecDeque<RuntimeDecision>,
-        rechecks: std::collections::VecDeque<RuntimeDecision>,
+        rechecks: std::collections::VecDeque<Result<RuntimeDecision, WatchFailure>>,
         signatures: std::collections::VecDeque<Result<Vec<u8>, WatchFailure>>,
         rebuilds: std::collections::VecDeque<Result<WatchBuildSuccess, WatchBuildFailure>>,
     }
@@ -3524,7 +4216,7 @@ IMPORTANT: The contents of this file are auto-generated.
             &mut self,
             runtime_path: &str,
             _owner: Option<&MaterializedOwner>,
-        ) -> RuntimeDecision {
+        ) -> Result<RuntimeDecision, WatchFailure> {
             self.trace.push(format!("recheck:{runtime_path}"));
             self.rechecks.pop_front().expect("configured recheck")
         }

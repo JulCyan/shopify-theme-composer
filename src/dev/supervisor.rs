@@ -11,7 +11,7 @@ use signal_hook::iterator::{Handle as SignalHandle, Signals};
 use crate::external::shopify::{DevCommand, spawn_dev};
 
 use super::DevError;
-use super::watch::{PreparedWatch, run_prepared_watch};
+use super::watch::{PreparedWatch, WatchCompletion, run_prepared_watch};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum ChildResult {
@@ -72,6 +72,14 @@ impl Cancellation {
             .expect("watch cancellation mutex poisoned while waiting");
         *cancelled
     }
+
+    fn is_cancelled(&self) -> bool {
+        *self
+            .inner
+            .0
+            .lock()
+            .expect("watch cancellation mutex poisoned")
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -131,6 +139,25 @@ fn receive_first(
     selected.recv()
 }
 
+fn run_watcher_entry<F>(
+    cancellation: &Cancellation,
+    messages: &mpsc::SyncSender<SelectedMessage>,
+    watcher: F,
+) where
+    F: FnOnce() -> WatchCompletion,
+{
+    let completion = std::panic::catch_unwind(std::panic::AssertUnwindSafe(watcher));
+    let category = match completion {
+        Ok(WatchCompletion::Cancelled) if cancellation.is_cancelled() => None,
+        Ok(WatchCompletion::Cancelled) => Some("dev-watch-unexpected-return"),
+        Ok(WatchCompletion::FatalReported) => None,
+        Err(_) => Some("dev-watch-panicked"),
+    };
+    if let Some(category) = category {
+        let _ = messages.try_send(SelectedMessage::FatalWatcher(category.to_owned()));
+    }
+}
+
 pub(super) fn run(command: &DevCommand, prepared: PreparedWatch) -> Result<ChildResult, DevError> {
     let mut signals = Signals::new([SIGINT, SIGTERM]).map_err(|error| {
         DevError::new(
@@ -151,7 +178,11 @@ pub(super) fn run(command: &DevCommand, prepared: PreparedWatch) -> Result<Child
     let watch_cancellation = cancellation.clone();
     let watch_messages = messages.clone();
     let watcher_thread = thread::spawn(move || {
-        run_prepared_watch(prepared, watch_cancellation, watch_messages);
+        let run_cancellation = watch_cancellation.clone();
+        let run_messages = watch_messages.clone();
+        run_watcher_entry(&watch_cancellation, &watch_messages, move || {
+            run_prepared_watch(prepared, run_cancellation, run_messages)
+        });
     });
 
     let mut child = match spawn_dev(command) {
@@ -313,8 +344,8 @@ mod tests {
     use signal_hook::consts::signal::SIGTERM;
 
     use super::{
-        ChildResult, SelectedMessage, SupervisorOperations, SupervisorResult, receive_first,
-        supervise_selected,
+        Cancellation, ChildResult, SelectedMessage, SupervisorOperations, SupervisorResult,
+        WatchCompletion, receive_first, run_watcher_entry, supervise_selected,
     };
 
     #[derive(Default)]
@@ -386,6 +417,65 @@ mod tests {
             receive_first(&selected).expect("receive watcher arrival first"),
             SelectedMessage::FatalWatcher("watch-fatal".to_owned())
         );
+    }
+
+    #[test]
+    fn watcher_entry_reports_each_unexpected_completion_once_but_not_cancellation() {
+        for (panic, expected) in [
+            (false, "dev-watch-unexpected-return"),
+            (true, "dev-watch-panicked"),
+        ] {
+            let cancellation = Cancellation::new();
+            let (messages, selected) = mpsc::sync_channel(1);
+            run_watcher_entry(&cancellation, &messages, || {
+                assert!(!panic, "synthetic watcher panic");
+                WatchCompletion::Cancelled
+            });
+            assert_eq!(
+                selected.recv_timeout(Duration::from_millis(100)),
+                Ok(SelectedMessage::FatalWatcher(expected.to_owned()))
+            );
+            assert_eq!(selected.try_recv(), Err(mpsc::TryRecvError::Empty));
+        }
+
+        let cancellation = Cancellation::new();
+        cancellation.cancel();
+        let (messages, selected) = mpsc::sync_channel(1);
+        run_watcher_entry(&cancellation, &messages, || WatchCompletion::Cancelled);
+        assert_eq!(selected.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+        let cancellation = Cancellation::new();
+        let (messages, selected) = mpsc::sync_channel(1);
+        let explicit_messages = messages.clone();
+        let (first_observed, first_acknowledged) = mpsc::channel();
+        let consumer = thread::spawn(move || {
+            let first = selected
+                .recv_timeout(Duration::from_millis(100))
+                .expect("receive the explicit fatal outcome");
+            first_observed
+                .send(())
+                .expect("acknowledge explicit fatal outcome");
+            let second = selected.recv_timeout(Duration::from_millis(100));
+            (first, second)
+        });
+        run_watcher_entry(&cancellation, &messages, move || {
+            explicit_messages
+                .send(SelectedMessage::FatalWatcher(
+                    "dev-watch-rollback-failed".to_owned(),
+                ))
+                .expect("queue the explicit fatal outcome");
+            first_acknowledged
+                .recv_timeout(Duration::from_millis(100))
+                .expect("wait until the explicit fatal was consumed");
+            WatchCompletion::FatalReported
+        });
+        drop(messages);
+        let (first, second) = consumer.join().expect("join explicit fatal consumer");
+        assert_eq!(
+            first,
+            SelectedMessage::FatalWatcher("dev-watch-rollback-failed".to_owned())
+        );
+        assert_eq!(second, Err(mpsc::RecvTimeoutError::Disconnected));
     }
 
     #[test]
@@ -617,7 +707,7 @@ mod tests {
     }
 
     #[test]
-    fn fatal_path_terms_then_kills_and_reaps_one_bounded_direct_child() {
+    fn unexpected_watcher_return_terms_then_kills_and_reaps_one_bounded_direct_child() {
         let fixture = tempfile::tempdir().expect("create bounded child fixture");
         let ready = fixture.path().join("ready");
         let child = Command::new(std::env::current_exe().expect("current test executable"))
@@ -654,16 +744,19 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
 
-        let result = supervise_selected(
-            SelectedMessage::FatalWatcher("dev-watch-rollback-failed".to_owned()),
-            &mut operations,
-        )
-        .expect("fatal supervisor result");
+        let watcher_cancellation = Cancellation::new();
+        let (messages, selected) = mpsc::sync_channel(1);
+        run_watcher_entry(&watcher_cancellation, &messages, || {
+            WatchCompletion::Cancelled
+        });
+        let unexpected = receive_first(&selected).expect("receive unexpected watcher return");
+        let result =
+            supervise_selected(unexpected, &mut operations).expect("fatal supervisor result");
 
         assert_eq!(
             result,
             SupervisorResult::Fatal {
-                watcher_category: "dev-watch-rollback-failed".to_owned(),
+                watcher_category: "dev-watch-unexpected-return".to_owned(),
                 child: ChildResult::Signaled,
             }
         );
