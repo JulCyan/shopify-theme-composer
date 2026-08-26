@@ -29,6 +29,7 @@ pub enum PushGitKind {
     Ancestor,
     Delta,
     OriginIdentity,
+    ReadbackParents,
     Push,
 }
 

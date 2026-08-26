@@ -884,11 +884,17 @@ fn go_lossy_utf8(bytes: &[u8]) -> String {
 }
 
 fn theme_list_command(shopify_store: &str) -> Command {
-    let mut command = Command::new(SHOPIFY_EXECUTABLE);
+    let mut command = deploy_shopify_command();
     command
         .args(["theme", "list", "--store"])
         .arg(shopify_store)
-        .arg("--json")
+        .arg("--json");
+    command
+}
+
+pub(crate) fn deploy_shopify_command() -> Command {
+    let mut command = Command::new(SHOPIFY_EXECUTABLE);
+    command
         .env(AGENT_INFO_KEY, deploy_agent_info())
         .env(AGENT_IDS_KEY, DEPLOY_AGENT_IDS)
         .stdin(Stdio::null());
@@ -907,6 +913,14 @@ fn run_system_theme_list(
     context: &TargetProcessContext,
     shopify_store: &str,
 ) -> Result<Vec<u8>, ThemeListProcessError> {
+    run_system_shopify_combined(context, theme_list_command(shopify_store))
+}
+
+#[cfg(unix)]
+pub(crate) fn run_system_shopify_combined(
+    context: &TargetProcessContext,
+    mut command: Command,
+) -> Result<Vec<u8>, ThemeListProcessError> {
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -923,7 +937,6 @@ fn run_system_theme_list(
     let stderr_writer = stdout_writer
         .try_clone()
         .map_err(|_| ThemeListProcessError::Capture)?;
-    let mut command = theme_list_command(shopify_store);
     command
         .stdout(Stdio::from(OwnedFd::from(stdout_writer)))
         .stderr(Stdio::from(OwnedFd::from(stderr_writer)));
@@ -1031,12 +1044,18 @@ fn run_system_theme_list(
     context: &TargetProcessContext,
     shopify_store: &str,
 ) -> Result<Vec<u8>, ThemeListProcessError> {
+    run_system_shopify_combined(context, theme_list_command(shopify_store))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn run_system_shopify_combined(
+    context: &TargetProcessContext,
+    mut command: Command,
+) -> Result<Vec<u8>, ThemeListProcessError> {
     if context.is_cancelled() {
         return Err(ThemeListProcessError::Cancelled);
     }
-    let output = theme_list_command(shopify_store)
-        .output()
-        .map_err(|_| ThemeListProcessError::Start)?;
+    let output = command.output().map_err(|_| ThemeListProcessError::Start)?;
     let mut captured = output.stdout;
     captured.extend_from_slice(&output.stderr);
     if output.status.success() {
