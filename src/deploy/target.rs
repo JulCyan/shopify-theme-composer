@@ -1,10 +1,22 @@
 //! Pure deploy target request and resolution contracts.
 
+use std::collections::BTreeMap;
 use std::fmt;
+use std::io::Read as _;
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
 
-use serde::Serialize;
+use serde::de::{IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::value::RawValue;
 
-use super::unicode15::{is_space, simple_lower, simple_upper, trim_space};
+use super::runtime::replace_lone_surrogate_escapes;
+use super::unicode15::{equal_fold_ascii_key, is_space, simple_lower, simple_upper, trim_space};
+
+const SHOPIFY_EXECUTABLE: &str = "shopify";
+const AGENT_INFO_KEY: &str = "SHOPIFY_CLI_AGENT_INFO";
+const AGENT_IDS_KEY: &str = "SHOPIFY_CLI_AGENT_IDS";
+const DEPLOY_AGENT_IDS: &str = "s:shopify-theme-composer|r:deploy-execution";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TargetError {
@@ -90,6 +102,177 @@ pub struct Theme {
     pub processing: bool,
     pub preview_url: String,
     pub editor_url: String,
+}
+
+/// Caller-owned cancellation boundary for short deploy Shopify commands.
+///
+/// The adapter adds no deadline of its own. A cancelled context remains
+/// cancelled and can be shared with later calls that must stop before spawn.
+#[derive(Clone)]
+pub struct TargetProcessContext {
+    inner: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl TargetProcessContext {
+    pub fn background() -> Self {
+        Self {
+            inner: Arc::new((Mutex::new(false), Condvar::new())),
+        }
+    }
+
+    pub fn cancel(&self) {
+        let (state, wake) = &*self.inner;
+        *state.lock().expect("target context mutex poisoned") = true;
+        wake.notify_all();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        *self.inner.0.lock().expect("target context mutex poisoned")
+    }
+
+    fn wait_for_cancellation(&self, completed: &std::sync::atomic::AtomicBool) -> bool {
+        use std::sync::atomic::Ordering;
+
+        let (state, wake) = &*self.inner;
+        let mut cancelled = state.lock().expect("target context mutex poisoned");
+        while !*cancelled && !completed.load(Ordering::SeqCst) {
+            cancelled = wake
+                .wait(cancelled)
+                .expect("target context mutex poisoned while waiting");
+        }
+        *cancelled && !completed.load(Ordering::SeqCst)
+    }
+
+    fn wake_waiters(&self) {
+        self.inner.1.notify_all();
+    }
+}
+
+impl Default for TargetProcessContext {
+    fn default() -> Self {
+        Self::background()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ThemeListProcessError {
+    Start,
+    Exit(Option<i32>),
+    Cancelled,
+    Wait,
+    Capture,
+}
+
+impl ThemeListProcessError {
+    fn safe_message(self) -> String {
+        match self {
+            Self::Start => "shopify-cli-start-failed: unable to start Shopify CLI; verify Shopify CLI is installed and executable, then retry".to_owned(),
+            Self::Exit(Some(code)) if code > 0 => format!(
+                "shopify-cli-exit: Shopify CLI exited with status {code}; inspect Shopify CLI locally and retry"
+            ),
+            Self::Exit(_) => "shopify-cli-exit: Shopify CLI terminated without a positive exit status; inspect Shopify CLI locally and retry".to_owned(),
+            Self::Cancelled => "shopify-cli-cancelled: Shopify CLI theme list was cancelled; retry when the caller is ready".to_owned(),
+            Self::Wait => "shopify-cli-wait-failed: unable to reap the Shopify CLI child; verify the local process environment and retry".to_owned(),
+            Self::Capture => "shopify-cli-capture-failed: unable to capture Shopify CLI output; verify the local process environment and retry".to_owned(),
+        }
+    }
+}
+
+pub trait ThemeListRunner {
+    fn run_theme_list(
+        &mut self,
+        context: &TargetProcessContext,
+        shopify_store: &str,
+    ) -> Result<Vec<u8>, ThemeListProcessError>;
+}
+
+#[derive(Default)]
+pub struct SystemThemeListRunner;
+
+impl ThemeListRunner for SystemThemeListRunner {
+    fn run_theme_list(
+        &mut self,
+        context: &TargetProcessContext,
+        shopify_store: &str,
+    ) -> Result<Vec<u8>, ThemeListProcessError> {
+        run_system_theme_list(context, shopify_store)
+    }
+}
+
+pub fn resolve_shopify_target(
+    requested: &RequestedTarget,
+    context: &TargetProcessContext,
+) -> (Resolution, Option<Target>) {
+    resolve_shopify_target_with_runner(requested, context, &mut SystemThemeListRunner)
+}
+
+pub fn resolve_shopify_target_with_runner<Runner: ThemeListRunner>(
+    requested: &RequestedTarget,
+    context: &TargetProcessContext,
+    runner: &mut Runner,
+) -> (Resolution, Option<Target>) {
+    if trim_space(&requested.shopify_store).is_empty() {
+        return (
+            unresolved(ResolutionStatus::Error, "shopify store is required"),
+            None,
+        );
+    }
+    match runner.run_theme_list(context, &requested.shopify_store) {
+        Ok(output) => resolve_theme_list_output(requested, &output),
+        Err(error) => (
+            Resolution {
+                status: ResolutionStatus::CliUnavailable,
+                binding_matched: false,
+                summary: "shopify theme list failed".to_owned(),
+                error: Some(error.safe_message()),
+            },
+            None,
+        ),
+    }
+}
+
+pub fn resolve_theme_list_output(
+    requested: &RequestedTarget,
+    output: &[u8],
+) -> (Resolution, Option<Target>) {
+    match parse_theme_list_output(output) {
+        Ok(themes) => resolve_listed_theme(requested, &themes),
+        Err(_) => (
+            Resolution {
+                status: ResolutionStatus::Error,
+                binding_matched: false,
+                summary: "parse shopify theme list failed".to_owned(),
+                error: Some(
+                    "target-list-decode-invalid: Shopify CLI did not return a valid theme array; verify Shopify CLI JSON output and retry"
+                        .to_owned(),
+                ),
+            },
+            None,
+        ),
+    }
+}
+
+pub fn parse_theme_list_output(output: &[u8]) -> Result<Vec<Theme>, TargetError> {
+    let start = output
+        .iter()
+        .position(|byte| *byte == b'[')
+        .ok_or_else(|| TargetError::new("theme list array is missing"))?;
+    let end = output
+        .iter()
+        .rposition(|byte| *byte == b']')
+        .filter(|end| *end >= start)
+        .ok_or_else(|| TargetError::new("theme list array is missing"))?;
+    let decoded = go_lossy_utf8(&output[start..=end]);
+    let decoded = replace_lone_surrogate_escapes(&decoded);
+    let mut deserializer = serde_json::Deserializer::from_str(&decoded);
+    let rows = Vec::<Option<ThemeWire>>::deserialize(&mut deserializer)
+        .map_err(|_| TargetError::new("decode theme list array"))?;
+    deserializer
+        .end()
+        .map_err(|_| TargetError::new("decode theme list array trailing content"))?;
+    rows.into_iter()
+        .map(|row| row.unwrap_or_default().into_theme())
+        .collect()
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -419,4 +602,411 @@ fn is_live_role(role: &str) -> bool {
         .map(simple_lower)
         .collect::<String>();
     matches!(normalized.as_str(), "main" | "live")
+}
+
+#[derive(Default)]
+struct ThemeWire {
+    id: Option<Box<RawValue>>,
+    name: String,
+    role: String,
+    processing: bool,
+}
+
+impl ThemeWire {
+    fn into_theme(self) -> Result<Theme, TargetError> {
+        Ok(Theme {
+            id: normalize_theme_id(self.id.as_deref())?,
+            name: self.name,
+            role: self.role,
+            connected_branch: String::new(),
+            processing: self.processing,
+            preview_url: String::new(),
+            editor_url: String::new(),
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for ThemeWire {
+    fn deserialize<DeserializerType>(
+        deserializer: DeserializerType,
+    ) -> Result<Self, DeserializerType::Error>
+    where
+        DeserializerType: Deserializer<'de>,
+    {
+        struct ThemeWireVisitor;
+
+        impl<'de> Visitor<'de> for ThemeWireVisitor {
+            type Value = ThemeWire;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a Shopify theme object")
+            }
+
+            fn visit_map<Access>(self, mut access: Access) -> Result<Self::Value, Access::Error>
+            where
+                Access: MapAccess<'de>,
+            {
+                let mut output = ThemeWire::default();
+                while let Some(key) = access.next_key::<String>()? {
+                    if known_theme_key(&key, "id") {
+                        output.id = access.next_value()?;
+                    } else if known_theme_key(&key, "name") {
+                        if let Some(value) = access.next_value::<Option<String>>()? {
+                            output.name = value;
+                        }
+                    } else if known_theme_key(&key, "role") {
+                        if let Some(value) = access.next_value::<Option<String>>()? {
+                            output.role = value;
+                        }
+                    } else if known_theme_key(&key, "processing") {
+                        if let Some(value) = access.next_value::<Option<bool>>()? {
+                            output.processing = value;
+                        }
+                    } else {
+                        access.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(output)
+            }
+        }
+
+        deserializer.deserialize_map(ThemeWireVisitor)
+    }
+}
+
+fn known_theme_key(actual: &str, expected: &str) -> bool {
+    actual == expected || equal_fold_ascii_key(actual, expected)
+}
+
+fn normalize_theme_id(value: Option<&RawValue>) -> Result<String, TargetError> {
+    let Some(value) = value else {
+        return Ok("<nil>".to_owned());
+    };
+    let raw = raw_json_text(value);
+    let normalized = if raw.starts_with('"') {
+        trim_space(&decode_raw_string(raw)?).to_owned()
+    } else if raw.starts_with('-') || raw.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        format_go_fixed_zero(parse_raw_binary64(raw)?)
+    } else {
+        let mut output = String::new();
+        write_go_generic(value, &mut output)?;
+        trim_space(&output).to_owned()
+    };
+    Ok(normalized)
+}
+
+fn write_go_generic(value: &RawValue, output: &mut String) -> Result<(), TargetError> {
+    let raw = raw_json_text(value);
+    match raw.as_bytes().first().copied() {
+        Some(b'n') if raw == "null" => output.push_str("<nil>"),
+        Some(b't') if raw == "true" => output.push_str("true"),
+        Some(b'f') if raw == "false" => output.push_str("false"),
+        Some(b'"') => output.push_str(&decode_raw_string(raw)?),
+        Some(b'[') => {
+            let values = serde_json::from_str::<Vec<Box<RawValue>>>(raw)
+                .map_err(|_| TargetError::new("decode theme id array"))?;
+            output.push('[');
+            for (index, value) in values.iter().enumerate() {
+                if index != 0 {
+                    output.push(' ');
+                }
+                write_go_generic(value, output)?;
+            }
+            output.push(']');
+        }
+        Some(b'{') => {
+            let values = serde_json::from_str::<BTreeMap<String, Box<RawValue>>>(raw)
+                .map_err(|_| TargetError::new("decode theme id object"))?;
+            output.push_str("map[");
+            for (index, (key, value)) in values.iter().enumerate() {
+                if index != 0 {
+                    output.push(' ');
+                }
+                output.push_str(key);
+                output.push(':');
+                write_go_generic(value, output)?;
+            }
+            output.push(']');
+        }
+        Some(b'-' | b'0'..=b'9') => {
+            output.push_str(&format_go_default_float(parse_raw_binary64(raw)?)?);
+        }
+        _ => return Err(TargetError::new("decode theme id generic value")),
+    }
+    Ok(())
+}
+
+fn raw_json_text(value: &RawValue) -> &str {
+    value
+        .get()
+        .trim_matches(|character| matches!(character, ' ' | '\t' | '\r' | '\n'))
+}
+
+fn decode_raw_string(raw: &str) -> Result<String, TargetError> {
+    serde_json::from_str(raw).map_err(|_| TargetError::new("decode theme id string"))
+}
+
+fn parse_raw_binary64(raw: &str) -> Result<f64, TargetError> {
+    raw.parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite())
+        .ok_or_else(|| TargetError::new("theme id number is outside binary64"))
+}
+
+fn format_go_fixed_zero(value: f64) -> String {
+    if value == 0.0 && value.is_sign_negative() {
+        "-0".to_owned()
+    } else {
+        format!("{value:.0}")
+    }
+}
+
+fn format_go_default_float(value: f64) -> Result<String, TargetError> {
+    if !value.is_finite() {
+        return Err(TargetError::new("theme id number is outside binary64"));
+    }
+    if value == 0.0 {
+        return Ok(value.to_string());
+    }
+    let scientific = format!("{value:e}");
+    let (mantissa, exponent) = scientific
+        .split_once('e')
+        .ok_or_else(|| TargetError::new("format theme id binary64 exponent"))?;
+    let exponent = exponent
+        .parse::<i32>()
+        .map_err(|_| TargetError::new("format theme id binary64 exponent"))?;
+    if !(-4..6).contains(&exponent) {
+        return Ok(format!("{mantissa}e{exponent:+03}"));
+    }
+    let formatted = value.to_string();
+    if !formatted.contains(['e', 'E']) {
+        return Ok(formatted);
+    }
+    expand_float_exponent(&formatted)
+}
+
+fn expand_float_exponent(value: &str) -> Result<String, TargetError> {
+    let (mantissa, exponent) = value
+        .split_once(['e', 'E'])
+        .ok_or_else(|| TargetError::new("format theme id binary64 exponent"))?;
+    let exponent = exponent
+        .parse::<i32>()
+        .map_err(|_| TargetError::new("format theme id binary64 exponent"))?;
+    let negative = mantissa.starts_with('-');
+    let unsigned = mantissa.strip_prefix('-').unwrap_or(mantissa);
+    let decimal = unsigned.find('.').unwrap_or(unsigned.len());
+    let digits = unsigned.replace('.', "");
+    let decimal_position = i64::try_from(decimal)
+        .map_err(|_| TargetError::new("format theme id binary64 decimal position"))?
+        + i64::from(exponent);
+    let mut output = String::new();
+    if negative {
+        output.push('-');
+    }
+    if decimal_position <= 0 {
+        output.push_str("0.");
+        for _ in 0..-decimal_position {
+            output.push('0');
+        }
+        output.push_str(&digits);
+    } else {
+        let decimal_position = usize::try_from(decimal_position)
+            .map_err(|_| TargetError::new("format theme id binary64 decimal position"))?;
+        if decimal_position >= digits.len() {
+            output.push_str(&digits);
+            for _ in digits.len()..decimal_position {
+                output.push('0');
+            }
+        } else {
+            output.push_str(&digits[..decimal_position]);
+            output.push('.');
+            output.push_str(&digits[decimal_position..]);
+        }
+    }
+    Ok(output)
+}
+
+fn go_lossy_utf8(bytes: &[u8]) -> String {
+    let mut remaining = bytes;
+    let mut output = String::new();
+    while !remaining.is_empty() {
+        match std::str::from_utf8(remaining) {
+            Ok(valid) => {
+                output.push_str(valid);
+                break;
+            }
+            Err(error) => {
+                let valid = &remaining[..error.valid_up_to()];
+                output.push_str(std::str::from_utf8(valid).expect("verified UTF-8 prefix"));
+                output.push('\u{fffd}');
+                remaining = &remaining[error.valid_up_to() + 1..];
+            }
+        }
+    }
+    output
+}
+
+fn theme_list_command(shopify_store: &str) -> Command {
+    let mut command = Command::new(SHOPIFY_EXECUTABLE);
+    command
+        .args(["theme", "list", "--store"])
+        .arg(shopify_store)
+        .arg("--json")
+        .env(AGENT_INFO_KEY, deploy_agent_info())
+        .env(AGENT_IDS_KEY, DEPLOY_AGENT_IDS)
+        .stdin(Stdio::null());
+    command
+}
+
+fn deploy_agent_info() -> String {
+    format!(
+        "n:shopify-theme-composer|v:{}|p:none|m:none",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+#[cfg(unix)]
+fn run_system_theme_list(
+    context: &TargetProcessContext,
+    shopify_store: &str,
+) -> Result<Vec<u8>, ThemeListProcessError> {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+
+    use rustix::process::{Pid, Signal, kill_process};
+
+    if context.is_cancelled() {
+        return Err(ThemeListProcessError::Cancelled);
+    }
+
+    let (mut reader, stdout_writer) =
+        UnixStream::pair().map_err(|_| ThemeListProcessError::Capture)?;
+    let stderr_writer = stdout_writer
+        .try_clone()
+        .map_err(|_| ThemeListProcessError::Capture)?;
+    let mut command = theme_list_command(shopify_store);
+    command
+        .stdout(Stdio::from(OwnedFd::from(stdout_writer)))
+        .stderr(Stdio::from(OwnedFd::from(stderr_writer)));
+    let mut child = command.spawn().map_err(|_| ThemeListProcessError::Start)?;
+    drop(command);
+    let Some(pid) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(ThemeListProcessError::Start);
+    };
+
+    let reader = std::thread::spawn(move || {
+        let mut captured = Vec::new();
+        reader.read_to_end(&mut captured).map(|_| captured)
+    });
+
+    enum Event {
+        Completed(Result<ExitStatus, ()>),
+        Cancelled,
+    }
+
+    let (events, selected) = mpsc::channel();
+    let wait_events = events.clone();
+    let waiter = std::thread::spawn(move || {
+        let result = child.wait().map_err(|_| ());
+        let _ = wait_events.send(Event::Completed(result));
+    });
+    let completed = Arc::new(AtomicBool::new(false));
+    let cancel_completed = Arc::clone(&completed);
+    let cancel_context = context.clone();
+    let cancellation = std::thread::spawn(move || {
+        if cancel_context.wait_for_cancellation(&cancel_completed) {
+            let _ = events.send(Event::Cancelled);
+        }
+    });
+
+    let first = selected.recv().map_err(|_| ThemeListProcessError::Wait)?;
+    let (status, cancelled) = match first {
+        Event::Completed(status) => (status, false),
+        Event::Cancelled => {
+            let _ = kill_process(pid, Signal::KILL);
+            let status = loop {
+                if let Event::Completed(status) =
+                    selected.recv().map_err(|_| ThemeListProcessError::Wait)?
+                {
+                    break status;
+                }
+            };
+            (status, true)
+        }
+    };
+    completed.store(true, Ordering::SeqCst);
+    context.wake_waiters();
+    waiter.join().map_err(|_| ThemeListProcessError::Wait)?;
+    cancellation
+        .join()
+        .map_err(|_| ThemeListProcessError::Wait)?;
+    let captured = reader
+        .join()
+        .map_err(|_| ThemeListProcessError::Capture)?
+        .map_err(|_| ThemeListProcessError::Capture)?;
+    let status = status.map_err(|()| ThemeListProcessError::Wait)?;
+    if cancelled {
+        return Err(ThemeListProcessError::Cancelled);
+    }
+    if status.success() {
+        Ok(captured)
+    } else {
+        Err(ThemeListProcessError::Exit(
+            status.code().filter(|code| *code > 0),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod target_list_tests {
+    use super::format_go_default_float;
+
+    #[test]
+    fn generic_binary64_format_uses_the_frozen_go_default_thresholds() {
+        let cases = [
+            (0x8000_0000_0000_0000, "-0"),
+            (0x3ee4_f8b5_88e3_68f1, "1e-05"),
+            (0x3f1a_36e2_eb1c_432d, "0.0001"),
+            (0x3eb0_c6f7_a0b5_ed8d, "1e-06"),
+            (0x40f8_6a00_0000_0000, "100000"),
+            (0x412e_8480_0000_0000, "1e+06"),
+            (0x4132_4f80_0000_0000, "1.2e+06"),
+            (0x4415_af1d_78b5_8c40, "1e+20"),
+            (0x0000_0000_0000_0001, "5e-324"),
+            (0x7fef_ffff_ffff_ffff, "1.7976931348623157e+308"),
+        ];
+        for (bits, expected) in cases {
+            assert_eq!(
+                format_go_default_float(f64::from_bits(bits)).expect("finite binary64"),
+                expected,
+                "bits={bits:016x}"
+            );
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn run_system_theme_list(
+    context: &TargetProcessContext,
+    shopify_store: &str,
+) -> Result<Vec<u8>, ThemeListProcessError> {
+    if context.is_cancelled() {
+        return Err(ThemeListProcessError::Cancelled);
+    }
+    let output = theme_list_command(shopify_store)
+        .output()
+        .map_err(|_| ThemeListProcessError::Start)?;
+    let mut captured = output.stdout;
+    captured.extend_from_slice(&output.stderr);
+    if output.status.success() {
+        Ok(captured)
+    } else {
+        Err(ThemeListProcessError::Exit(
+            output.status.code().filter(|code| *code > 0),
+        ))
+    }
 }
