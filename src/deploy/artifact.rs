@@ -706,7 +706,7 @@ fn validate_report_path_segments(segments: &[&str], store: &str) -> Result<(), D
     Ok(())
 }
 
-fn decode_report(body: &[u8]) -> Result<DeployArtifactReport, DeployError> {
+pub(crate) fn decode_report(body: &[u8]) -> Result<DeployArtifactReport, DeployError> {
     if body.is_empty() || u64::try_from(body.len()).unwrap_or(u64::MAX) > REPORT_LIMIT {
         return Err(DeployError::new("deploy report size is invalid"));
     }
@@ -2970,7 +2970,7 @@ mod tests {
             .expect("write deploy fixture ignore rules");
         run_local_git(&root, &["init", "--quiet"]);
         run_local_git(&root, &["config", "user.name", "Example Author"]);
-        run_local_git(&root, &["config", "user.email", "dev@example.com"]);
+        run_local_git(&root, &["config", "user.email", "dev@example.invalid"]);
         run_local_git(&root, &["add", "."]);
         run_local_git(&root, &["commit", "--quiet", "-m", "test fixture"]);
         (fixture, root)

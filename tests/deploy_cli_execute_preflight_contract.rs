@@ -17,6 +17,8 @@ struct Sandbox {
     root: PathBuf,
     connected: PathBuf,
     tools: PathBuf,
+    git_dir: PathBuf,
+    common_dir: PathBuf,
 }
 
 impl Sandbox {
@@ -27,10 +29,19 @@ impl Sandbox {
             &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/minimal-project"),
             &root,
         );
+        let root = fs::canonicalize(root).expect("canonical project root");
         let connected = directory.path().join("connected root");
         let tools = directory.path().join("tools");
+        let git_dir = directory.path().join("git-dir");
+        let common_dir = directory.path().join("git-common-dir");
         fs::create_dir(&connected).expect("create connected root");
         fs::create_dir(&tools).expect("create fake tool directory");
+        fs::create_dir(&git_dir).expect("create fake Git directory");
+        fs::create_dir(&common_dir).expect("create fake common directory");
+        let connected = fs::canonicalize(connected).expect("canonical connected root");
+        let tools = fs::canonicalize(tools).expect("canonical fake tool directory");
+        let git_dir = fs::canonicalize(git_dir).expect("canonical fake Git directory");
+        let common_dir = fs::canonicalize(common_dir).expect("canonical fake common directory");
         write_executable(
             &tools.join("git"),
             r#"#!/bin/sh
@@ -83,6 +94,16 @@ case "$call" in
     printf '%s' 'ls-remote-success-stderr-is-discarded' >&2
     ;;
   32) printf '%s\n' "$FAKE_SOURCE_HEAD" ;;
+  33) : ;;
+  34) printf 'refs/heads/%s\n' "$FAKE_SOURCE_BRANCH" ;;
+  35) printf '%s\n' "$FAKE_PROJECT_ROOT" ;;
+  36) printf '%s\n' "$FAKE_GIT_DIR" ;;
+  37) printf '%s\n' "$FAKE_COMMON_DIR" ;;
+  38) printf '%s\n' 'sha1' ;;
+  39) printf '%s\n' "$FAKE_SOURCE_HEAD" ;;
+  40) : ;;
+  41) printf 'refs/heads/%s\n' "$FAKE_SOURCE_BRANCH" ;;
+  42) printf '%s\n' "$FAKE_SOURCE_HEAD" ;;
   *) printf '%s\n' 'unexpected fake Git invocation' >&2; exit 97 ;;
 esac
 "#,
@@ -111,6 +132,8 @@ printf '[{"id":"42","name":"Target Theme","role":"%s"}]\n' "$FAKE_THEME_ROLE"
             root,
             connected,
             tools,
+            git_dir,
+            common_dir,
         }
     }
 
@@ -138,6 +161,9 @@ printf '[{"id":"42","name":"Target Theme","role":"%s"}]\n' "$FAKE_THEME_ROLE"
             .env("FAKE_DEPLOY_BRANCH", DEPLOY_BRANCH)
             .env("FAKE_CONNECTED_HEAD", CONNECTED_HEAD)
             .env("FAKE_ORIGIN_URL", ORIGIN_URL)
+            .env("FAKE_PROJECT_ROOT", &self.root)
+            .env("FAKE_GIT_DIR", &self.git_dir)
+            .env("FAKE_COMMON_DIR", &self.common_dir)
             .env("FAKE_THEME_ROLE", "unpublished");
         command
     }
@@ -272,7 +298,7 @@ fn non_live_late_plan_validation_runs_one_list_and_all_five_connected_git_calls(
 }
 
 #[test]
-fn valid_preflight_runs_local_sync_then_truthfully_reports_artifact_gap_and_zero_write() {
+fn valid_preflight_runs_sync_and_artifact_then_stops_at_lineage_without_remote_write() {
     let sandbox = Sandbox::new();
     let output = sandbox
         .configured_command("prepared")
@@ -280,7 +306,7 @@ fn valid_preflight_runs_local_sync_then_truthfully_reports_artifact_gap_and_zero
         .expect("run prepared execute path");
     assert_failed(&output);
     let git = sandbox.git_calls();
-    assert_eq!(git.len(), 32);
+    assert_eq!(git.len(), 42);
     assert!(git.iter().flatten().all(|value| value != "push"));
     let shopify = sandbox.shopify_calls();
     assert_eq!(
@@ -307,8 +333,9 @@ fn valid_preflight_runs_local_sync_then_truthfully_reports_artifact_gap_and_zero
     assert_eq!(report["plan"]["connected_head_before"], CONNECTED_HEAD);
     let steps = report["steps"].as_array().expect("report steps");
     assert_eq!(steps[0]["status"], "passed");
-    assert_eq!(steps[1]["status"], "failed");
-    assert!(steps[2..].iter().all(|step| step["status"] == "skipped"));
+    assert_eq!(steps[1]["status"], "passed");
+    assert_eq!(steps[2]["status"], "failed");
+    assert!(steps[3..].iter().all(|step| step["status"] == "skipped"));
     let encoded = serde_json::to_string(&report).expect("encode report for leak assertion");
     assert!(!encoded.contains(ORIGIN_URL));
     assert!(!encoded.contains("head-success-stderr-is-discarded"));

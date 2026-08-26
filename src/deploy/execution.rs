@@ -2,15 +2,20 @@
 
 use std::ffi::OsString;
 use std::fmt;
+use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use serde::Serialize;
 
+use super::artifact::{DeployArtifactReport, validate_report as validate_deploy_artifact_report};
 use super::connected::{
     ConnectedGitCall, ConnectedGitFamily, ConnectedGitRunner, ConnectedProcessError,
     ConnectedRemoteIdentity, SystemConnectedGitRunner, validate_connected_execution_with_runner,
 };
 use super::plan::{Plan, Step, StepId, StepStatus, ThemeCheckMode};
+use super::runtime::Run;
 use super::sync::{SyncGitRunner, synchronize_deploy_branch_with_runner};
 use super::target::ResolutionStatus;
 use super::unicode15::trim_space;
@@ -107,6 +112,7 @@ impl std::error::Error for ExecutionError {}
 pub struct ExecutionStepResult {
     pub summary: String,
     pub evidence: Option<serde_json::Value>,
+    pub artifact_report: Option<DeployArtifactReport>,
     pub connected_head_before: Option<String>,
     pub remote_deploy_ref: Option<String>,
     pub deploy_ref: Option<String>,
@@ -125,34 +131,116 @@ pub trait ExecutionAdapter {
         step: &Step,
         plan: &Plan,
     ) -> (ExecutionStepResult, Option<ExecutionError>);
+
+    fn validate_artifact_report(
+        &mut self,
+        plan: &Plan,
+        report: &DeployArtifactReport,
+    ) -> Result<(), ExecutionError> {
+        validate_artifact_report_for_plan(plan, report)
+    }
 }
 
-pub struct SystemExecutionAdapter<Runner = SystemConnectedGitRunner> {
-    root: PathBuf,
-    runner: Runner,
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExecutionProcessCall {
+    pub command: Vec<OsString>,
+    pub cwd: Option<PathBuf>,
 }
 
-impl SystemExecutionAdapter<SystemConnectedGitRunner> {
-    pub fn new(root: PathBuf) -> Self {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExecutionProcessError {
+    Start,
+    Nonzero(Option<i32>),
+    Wait,
+    Capture,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExecutionProcessOutput {
+    pub bytes: Vec<u8>,
+    pub error: Option<ExecutionProcessError>,
+}
+
+impl ExecutionProcessOutput {
+    pub fn success(bytes: impl Into<Vec<u8>>) -> Self {
         Self {
-            root,
-            runner: SystemConnectedGitRunner,
+            bytes: bytes.into(),
+            error: None,
+        }
+    }
+
+    pub fn failed(error: ExecutionProcessError, bytes: impl Into<Vec<u8>>) -> Self {
+        Self {
+            bytes: bytes.into(),
+            error: Some(error),
         }
     }
 }
 
-impl<Runner> SystemExecutionAdapter<Runner> {
+pub trait ExecutionProcessRunner {
+    fn run(&mut self, call: ExecutionProcessCall) -> ExecutionProcessOutput;
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemExecutionProcessRunner;
+
+impl ExecutionProcessRunner for SystemExecutionProcessRunner {
+    fn run(&mut self, call: ExecutionProcessCall) -> ExecutionProcessOutput {
+        run_system_execution_process(call)
+    }
+}
+
+pub struct SystemExecutionAdapter<
+    Runner = SystemConnectedGitRunner,
+    ProcessRunner = SystemExecutionProcessRunner,
+> {
+    root: PathBuf,
+    runner: Runner,
+    process_runner: ProcessRunner,
+}
+
+impl SystemExecutionAdapter<SystemConnectedGitRunner, SystemExecutionProcessRunner> {
+    pub fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            runner: SystemConnectedGitRunner,
+            process_runner: SystemExecutionProcessRunner,
+        }
+    }
+}
+
+impl<Runner> SystemExecutionAdapter<Runner, SystemExecutionProcessRunner> {
     pub fn with_runner(root: PathBuf, runner: Runner) -> Self {
-        Self { root, runner }
+        Self {
+            root,
+            runner,
+            process_runner: SystemExecutionProcessRunner,
+        }
+    }
+}
+
+impl<Runner, ProcessRunner> SystemExecutionAdapter<Runner, ProcessRunner> {
+    pub fn with_runners(root: PathBuf, runner: Runner, process_runner: ProcessRunner) -> Self {
+        Self {
+            root,
+            runner,
+            process_runner,
+        }
     }
 
     pub const fn runner(&self) -> &Runner {
         &self.runner
     }
+
+    pub const fn process_runner(&self) -> &ProcessRunner {
+        &self.process_runner
+    }
 }
 
-impl<Runner: ConnectedGitRunner + SyncGitRunner> ExecutionAdapter
-    for SystemExecutionAdapter<Runner>
+impl<Runner, ProcessRunner> ExecutionAdapter for SystemExecutionAdapter<Runner, ProcessRunner>
+where
+    Runner: ConnectedGitRunner + SyncGitRunner,
+    ProcessRunner: ExecutionProcessRunner,
 {
     fn source_commit(&mut self) -> Result<String, ExecutionError> {
         let root = if self.root.as_os_str().is_empty() {
@@ -214,6 +302,9 @@ impl<Runner: ConnectedGitRunner + SyncGitRunner> ExecutionAdapter
         step: &Step,
         plan: &Plan,
     ) -> (ExecutionStepResult, Option<ExecutionError>) {
+        if step.id == StepId::Artifact {
+            return run_artifact_step(&mut self.process_runner, &self.root, step, plan);
+        }
         if step.id == StepId::DeployBranchSync {
             let source_root = if self.root.as_os_str().is_empty() {
                 Path::new(".")
@@ -259,6 +350,239 @@ impl<Runner: ConnectedGitRunner + SyncGitRunner> ExecutionAdapter
             Some(ExecutionError::new(
                 "deploy-step-execution-unavailable: this deploy step is not implemented yet; no remote write was attempted",
             )),
+        )
+    }
+}
+
+fn run_artifact_step<Runner: ExecutionProcessRunner>(
+    runner: &mut Runner,
+    adapter_root: &Path,
+    step: &Step,
+    plan: &Plan,
+) -> (ExecutionStepResult, Option<ExecutionError>) {
+    let output = runner.run(ExecutionProcessCall {
+        command: step.command.iter().map(OsString::from).collect(),
+        cwd: (!adapter_root.as_os_str().is_empty()).then(|| adapter_root.to_path_buf()),
+    });
+    if let Some(process_error) = output.error {
+        let (category, exit_status) = match process_error {
+            ExecutionProcessError::Start => ("start", None),
+            ExecutionProcessError::Nonzero(status) => ("nonzero", status),
+            ExecutionProcessError::Wait | ExecutionProcessError::Capture => ("io", None),
+        };
+        return artifact_step_failure(
+            "command",
+            category,
+            exit_status,
+            "artifact child process failed",
+        );
+    }
+
+    let report = match load_artifact_runtime_report(plan) {
+        Ok(report) => report,
+        Err(failure) => {
+            return artifact_step_failure(failure.phase, failure.category, None, failure.context);
+        }
+    };
+    (
+        ExecutionStepResult {
+            summary: "Deploy artifact governance validated".to_owned(),
+            evidence: Some(artifact_evidence(&report)),
+            artifact_report: Some(report),
+            ..ExecutionStepResult::default()
+        },
+        None,
+    )
+}
+
+struct ArtifactStepFailure {
+    phase: &'static str,
+    category: &'static str,
+    context: &'static str,
+}
+
+fn load_artifact_runtime_report(plan: &Plan) -> Result<DeployArtifactReport, ArtifactStepFailure> {
+    let runtime =
+        Run::load(&plan.project_root, "deploy-plan", &plan.store, &plan.run_id).map_err(|_| {
+            ArtifactStepFailure {
+                phase: "runtime-report-load",
+                category: "validation",
+                context: "load deploy-plan runtime report",
+            }
+        })?;
+    if runtime.status() != "succeeded"
+        || runtime.source_worktree_dirty()
+        || runtime.source_detached()
+    {
+        return Err(ArtifactStepFailure {
+            phase: "runtime-report-load",
+            category: "validation",
+            context: "deploy-plan runtime is not terminal clean attached evidence",
+        });
+    }
+    runtime
+        .validate_artifacts()
+        .map_err(|_| ArtifactStepFailure {
+            phase: "runtime-report-load",
+            category: "validation",
+            context: "validate deploy-plan runtime artifacts",
+        })?;
+    let report_artifact = runtime
+        .artifacts()
+        .iter()
+        .find(|artifact| artifact.path() == "reports/deploy-plan.json")
+        .ok_or(ArtifactStepFailure {
+            phase: "runtime-report-load",
+            category: "validation",
+            context: "deploy-plan runtime report artifact is missing",
+        })?;
+    if report_artifact.role() != "report"
+        || report_artifact.evidence_eligibility() != "feature-evidence"
+        || report_artifact.sensitivity() != "passed"
+        || report_artifact.content_type() != "application/json"
+    {
+        return Err(ArtifactStepFailure {
+            phase: "runtime-report-load",
+            category: "validation",
+            context: "deploy-plan runtime report artifact metadata is invalid",
+        });
+    }
+    let body = fs::read(runtime.path().join("reports/deploy-plan.json")).map_err(|_| {
+        ArtifactStepFailure {
+            phase: "runtime-report-load",
+            category: "io",
+            context: "read deploy-plan runtime report",
+        }
+    })?;
+    let report = super::artifact::decode_report(&body).map_err(|_| ArtifactStepFailure {
+        phase: "report-decode",
+        category: "decode",
+        context: "decode deploy-plan runtime report",
+    })?;
+    validate_artifact_report_for_plan(plan, &report).map_err(|_| ArtifactStepFailure {
+        phase: "governance-validation",
+        category: "validation",
+        context: "validate deploy artifact governance",
+    })?;
+    Ok(report)
+}
+
+fn artifact_step_failure(
+    phase: &'static str,
+    category: &'static str,
+    exit_status: Option<i32>,
+    context: &'static str,
+) -> (ExecutionStepResult, Option<ExecutionError>) {
+    let mut evidence = serde_json::Map::new();
+    if let Some(exit_status) = exit_status.filter(|status| *status > 0) {
+        evidence.insert(
+            "exit_status".to_owned(),
+            serde_json::Value::Number(exit_status.into()),
+        );
+    }
+    evidence.insert(
+        "failure_phase".to_owned(),
+        serde_json::Value::String(phase.to_owned()),
+    );
+    evidence.insert(
+        "process_category".to_owned(),
+        serde_json::Value::String(category.to_owned()),
+    );
+    (
+        ExecutionStepResult {
+            summary: format!("step artifact failed during {phase}"),
+            evidence: Some(serde_json::Value::Object(evidence)),
+            ..ExecutionStepResult::default()
+        },
+        Some(ExecutionError::with_exit_code(context, exit_status)),
+    )
+}
+
+#[cfg(unix)]
+fn run_system_execution_process(call: ExecutionProcessCall) -> ExecutionProcessOutput {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    let Some((program, arguments)) = call.command.split_first() else {
+        return ExecutionProcessOutput::failed(ExecutionProcessError::Start, Vec::new());
+    };
+    let (mut reader, stdout_writer) = match UnixStream::pair() {
+        Ok(pair) => pair,
+        Err(_) => {
+            return ExecutionProcessOutput::failed(ExecutionProcessError::Capture, Vec::new());
+        }
+    };
+    let stderr_writer = match stdout_writer.try_clone() {
+        Ok(writer) => writer,
+        Err(_) => {
+            return ExecutionProcessOutput::failed(ExecutionProcessError::Capture, Vec::new());
+        }
+    };
+    let mut command = Command::new(program);
+    command.args(arguments).stdin(Stdio::null());
+    if let Some(cwd) = call.cwd {
+        command.current_dir(cwd);
+    }
+    command
+        .stdout(Stdio::from(OwnedFd::from(stdout_writer)))
+        .stderr(Stdio::from(OwnedFd::from(stderr_writer)));
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(_) => {
+            return ExecutionProcessOutput::failed(ExecutionProcessError::Start, Vec::new());
+        }
+    };
+    drop(command);
+    let capture = std::thread::spawn(move || {
+        let mut captured = Vec::new();
+        reader.read_to_end(&mut captured).map(|_| captured)
+    });
+    let status = match child.wait() {
+        Ok(status) => status,
+        Err(_) => {
+            return ExecutionProcessOutput::failed(ExecutionProcessError::Wait, Vec::new());
+        }
+    };
+    let bytes = match capture.join() {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) | Err(_) => {
+            return ExecutionProcessOutput::failed(ExecutionProcessError::Capture, Vec::new());
+        }
+    };
+    if status.success() {
+        ExecutionProcessOutput::success(bytes)
+    } else {
+        ExecutionProcessOutput::failed(
+            ExecutionProcessError::Nonzero(status.code().filter(|code| *code > 0)),
+            bytes,
+        )
+    }
+}
+
+#[cfg(not(unix))]
+fn run_system_execution_process(call: ExecutionProcessCall) -> ExecutionProcessOutput {
+    let Some((program, arguments)) = call.command.split_first() else {
+        return ExecutionProcessOutput::failed(ExecutionProcessError::Start, Vec::new());
+    };
+    let mut command = Command::new(program);
+    command.args(arguments).stdin(Stdio::null());
+    if let Some(cwd) = call.cwd {
+        command.current_dir(cwd);
+    }
+    let output = match command.output() {
+        Ok(output) => output,
+        Err(_) => {
+            return ExecutionProcessOutput::failed(ExecutionProcessError::Start, Vec::new());
+        }
+    };
+    let mut bytes = output.stdout;
+    bytes.extend(output.stderr);
+    if output.status.success() {
+        ExecutionProcessOutput::success(bytes)
+    } else {
+        ExecutionProcessOutput::failed(
+            ExecutionProcessError::Nonzero(output.status.code().filter(|code| *code > 0)),
+            bytes,
         )
     }
 }
@@ -331,7 +655,7 @@ pub fn execute_with_adapter<Adapter: ExecutionAdapter>(
 
     for index in 0..plan.steps.len() {
         let step = plan.steps[index].clone();
-        let (result, error) = adapter.run_step(&step, &plan);
+        let (mut result, error) = adapter.run_step(&step, &plan);
         if let Some(error) = error {
             report.status = if step.remote_write
                 || report.pushed_ref.is_some()
@@ -411,6 +735,34 @@ pub fn execute_with_adapter<Adapter: ExecutionAdapter>(
             report.plan.steps.clone_from(&plan.steps);
         }
 
+        if step.id == StepId::Artifact {
+            let returned_evidence = project_artifact_evidence(result.evidence.as_ref());
+            let Some(artifact_report) = result.artifact_report.as_ref() else {
+                return artifact_post_result_failure(
+                    report,
+                    index,
+                    adapter,
+                    &source_before,
+                    returned_evidence,
+                    "structured-result",
+                    ExecutionError::new("artifact step returned no structured deploy governance"),
+                );
+            };
+            if let Err(error) = adapter.validate_artifact_report(&plan, artifact_report) {
+                return artifact_post_result_failure(
+                    report,
+                    index,
+                    adapter,
+                    &source_before,
+                    returned_evidence,
+                    "governance-validation",
+                    error,
+                );
+            }
+            result.summary = "Deploy artifact governance validated".to_owned();
+            result.evidence = Some(artifact_evidence(artifact_report));
+        }
+
         report.steps[index].status = Some(StepStatus::Passed);
         report.steps[index].summary = result.summary;
         report.steps[index].evidence = result.evidence;
@@ -448,6 +800,129 @@ pub fn execute_with_adapter<Adapter: ExecutionAdapter>(
     ExecutionOutcome {
         report,
         error: None,
+    }
+}
+
+fn validate_artifact_report_for_plan(
+    plan: &Plan,
+    report: &DeployArtifactReport,
+) -> Result<(), ExecutionError> {
+    if report.store != plan.store {
+        return Err(ExecutionError::new(
+            "artifact report store does not match the execution plan",
+        ));
+    }
+    let plan_output = absolute_clean_path(Path::new(&plan.dist_root), Path::new("."))?;
+    let report_output = if Path::new(&report.output_root).is_absolute() {
+        absolute_clean_path(Path::new(&report.output_root), Path::new("."))?
+    } else {
+        absolute_clean_path(Path::new(&report.output_root), &plan.project_root)?
+    };
+    if report_output != plan_output {
+        return Err(ExecutionError::new(
+            "artifact report output does not match the execution plan",
+        ));
+    }
+    if report.remote_write {
+        return Err(ExecutionError::new(
+            "artifact report unexpectedly performed a remote write",
+        ));
+    }
+    if plan.project_root.as_os_str().is_empty() {
+        return Err(ExecutionError::new(
+            "plan project root is required for artifact governance",
+        ));
+    }
+    validate_deploy_artifact_report(&plan.project_root, report)
+        .map_err(|_| ExecutionError::new("artifact governance revalidation failed"))
+}
+
+fn absolute_clean_path(path: &Path, relative_base: &Path) -> Result<PathBuf, ExecutionError> {
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        let base = if relative_base.is_absolute() {
+            relative_base.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(|_| ExecutionError::new("resolve artifact path"))?
+                .join(relative_base)
+        };
+        base.join(path)
+    };
+    let mut clean = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Prefix(prefix) => clean.push(prefix.as_os_str()),
+            std::path::Component::RootDir => clean.push(Path::new("/")),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                clean.pop();
+            }
+            std::path::Component::Normal(segment) => clean.push(segment),
+        }
+    }
+    Ok(clean)
+}
+
+fn artifact_evidence(report: &DeployArtifactReport) -> serde_json::Value {
+    serde_json::json!({
+        "artifact_published": report.artifact_published,
+        "artifact_root_sha256": report.artifact_root_sha256,
+        "deliverable": report.overlay_governance.deliverable,
+        "evaluation_ref": report.overlay_governance.evaluation_ref,
+        "evaluation_sha256": report.overlay_governance.evaluation_sha256,
+    })
+}
+
+fn project_artifact_evidence(evidence: Option<&serde_json::Value>) -> serde_json::Value {
+    const KEYS: [&str; 5] = [
+        "artifact_published",
+        "artifact_root_sha256",
+        "deliverable",
+        "evaluation_ref",
+        "evaluation_sha256",
+    ];
+    let source = evidence.and_then(serde_json::Value::as_object);
+    let mut projected = serde_json::Map::new();
+    for key in KEYS {
+        if let Some(value) = source.and_then(|source| source.get(key)) {
+            projected.insert(key.to_owned(), value.clone());
+        }
+    }
+    serde_json::Value::Object(projected)
+}
+
+fn artifact_post_result_failure<Adapter: ExecutionAdapter>(
+    mut report: ExecutionReport,
+    index: usize,
+    adapter: &mut Adapter,
+    source_before: &str,
+    mut evidence: serde_json::Value,
+    phase: &'static str,
+    error: ExecutionError,
+) -> ExecutionOutcome {
+    let summary = format!("step artifact failed during {phase}");
+    if let Some(evidence) = evidence.as_object_mut() {
+        evidence.insert(
+            "failure_phase".to_owned(),
+            serde_json::Value::String(phase.to_owned()),
+        );
+        evidence.insert(
+            "process_category".to_owned(),
+            serde_json::Value::String("validation".to_owned()),
+        );
+    }
+    report.status = ExecutionStatus::Failed;
+    report.stop_reason = Some(format!("artifact failed during {phase}: {error}"));
+    report.steps[index].status = Some(StepStatus::Failed);
+    report.steps[index].summary = summary;
+    report.steps[index].evidence = Some(evidence);
+    mark_all(&mut report.steps[index + 1..], StepStatus::Skipped);
+    report.source_commit_after = source_after(adapter, source_before);
+    ExecutionOutcome {
+        report,
+        error: Some(error),
     }
 }
 

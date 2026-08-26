@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 
+use shopify_theme_composer::deploy::artifact::DeployArtifactReport;
 use shopify_theme_composer::deploy::connected::{
     ConnectedGitCall, ConnectedGitFamily, ConnectedGitRunner, ConnectedProcessError,
 };
@@ -22,6 +23,7 @@ struct FakeAdapter {
     events: Vec<String>,
     source_commits: VecDeque<Result<String, ExecutionError>>,
     validation: Option<Result<(), ExecutionError>>,
+    artifact_validations: VecDeque<Result<(), ExecutionError>>,
     steps: VecDeque<(ExecutionStepResult, Option<ExecutionError>)>,
 }
 
@@ -48,6 +50,42 @@ impl ExecutionAdapter for FakeAdapter {
         self.events.push(format!("step:{}", step.id));
         self.steps.pop_front().expect("one step result")
     }
+
+    fn validate_artifact_report(
+        &mut self,
+        _plan: &Plan,
+        _report: &DeployArtifactReport,
+    ) -> Result<(), ExecutionError> {
+        self.events.push("validate-artifact-report".to_owned());
+        self.artifact_validations
+            .pop_front()
+            .expect("one artifact validation result")
+    }
+}
+
+fn artifact_report() -> DeployArtifactReport {
+    let mut report: DeployArtifactReport =
+        serde_json::from_str("{}").expect("empty artifact report projection");
+    report.store = "alpha-store".to_owned();
+    report.output_root = "/synthetic/project/dist/alpha-store".to_owned();
+    report.artifact_published = true;
+    report.artifact_root_sha256 = "c".repeat(64);
+    report.overlay_governance.deliverable = true;
+    report.overlay_governance.evaluation_ref =
+        ".runtime/deploy-plan/alpha-store/execution-contract/evaluations/evaluation.json"
+            .to_owned();
+    report.overlay_governance.evaluation_sha256 = "d".repeat(64);
+    report
+}
+
+fn artifact_evidence(report: &DeployArtifactReport) -> serde_json::Value {
+    serde_json::json!({
+        "artifact_published": report.artifact_published,
+        "artifact_root_sha256": report.artifact_root_sha256,
+        "deliverable": report.overlay_governance.deliverable,
+        "evaluation_ref": report.overlay_governance.evaluation_ref,
+        "evaluation_sha256": report.overlay_governance.evaluation_sha256,
+    })
 }
 
 fn plan(steps: Vec<Step>) -> Plan {
@@ -177,6 +215,7 @@ fn validation_failure_uses_safe_source_projection_skips_every_step_and_reads_sou
             "connected validation failed",
             Some(23),
         ))),
+        artifact_validations: VecDeque::new(),
         steps: VecDeque::new(),
     };
     let outcome = execute_with_adapter(
@@ -221,6 +260,7 @@ fn unresolved_target_stops_after_validation_without_the_source_after_call() {
         events: Vec::new(),
         source_commits: VecDeque::from([Ok(SHA_A.to_owned())]),
         validation: Some(Ok(())),
+        artifact_validations: VecDeque::new(),
         steps: VecDeque::new(),
     };
     let outcome = execute_with_adapter(unresolved, &mut adapter);
@@ -244,6 +284,7 @@ fn ordinary_step_failure_preserves_result_evidence_summary_exit_and_serial_stop_
         events: Vec::new(),
         source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_B.to_owned())]),
         validation: Some(Ok(())),
+        artifact_validations: VecDeque::new(),
         steps: VecDeque::from([(
             ExecutionStepResult {
                 summary: "step deploy-branch-sync failed during pull".to_owned(),
@@ -303,6 +344,7 @@ fn successful_steps_without_commit_push_readback_evidence_remain_incomplete() {
         events: Vec::new(),
         source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_A.to_owned())]),
         validation: Some(Ok(())),
+        artifact_validations: VecDeque::new(),
         steps: VecDeque::from([(
             ExecutionStepResult {
                 summary: "local sync completed".to_owned(),
@@ -331,6 +373,7 @@ fn sync_result_requires_complete_canonical_l0_d0_m0_before_next_step() {
         events: Vec::new(),
         source_commits: VecDeque::from([Ok(SHA_A.to_owned())]),
         validation: Some(Ok(())),
+        artifact_validations: VecDeque::new(),
         steps: VecDeque::from([(
             ExecutionStepResult {
                 summary: "partial sync result".to_owned(),
@@ -390,6 +433,7 @@ fn successful_sync_rewrites_lineage_parent_and_readback_base_in_plan_and_report(
         events: Vec::new(),
         source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_A.to_owned())]),
         validation: Some(Ok(())),
+        artifact_validations: VecDeque::new(),
         steps: VecDeque::from([
             (
                 ExecutionStepResult {
@@ -434,6 +478,180 @@ fn successful_sync_rewrites_lineage_parent_and_readback_base_in_plan_and_report(
     assert_eq!(outcome.report.plan.remote_deploy_ref, SHA_A);
 }
 
+#[test]
+fn artifact_missing_structured_result_preserves_only_allowlisted_result_evidence() {
+    let report = artifact_report();
+    let mut returned_evidence = artifact_evidence(&report);
+    returned_evidence
+        .as_object_mut()
+        .expect("artifact evidence object")
+        .insert(
+            "untrusted_output".to_owned(),
+            serde_json::Value::String("synthetic-secret-sentinel".to_owned()),
+        );
+    let mut adapter = FakeAdapter {
+        events: Vec::new(),
+        source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_B.to_owned())]),
+        validation: Some(Ok(())),
+        artifact_validations: VecDeque::new(),
+        steps: VecDeque::from([(
+            ExecutionStepResult {
+                summary: "untrusted child summary".to_owned(),
+                evidence: Some(returned_evidence),
+                artifact_report: None,
+                ..ExecutionStepResult::default()
+            },
+            None,
+        )]),
+    };
+
+    let outcome = execute_with_adapter(
+        plan(vec![
+            step(StepId::Artifact, false),
+            step(StepId::ArtifactLineageMerge, false),
+        ]),
+        &mut adapter,
+    );
+
+    assert_eq!(
+        adapter.events,
+        [
+            "source-commit",
+            "validate-execution",
+            "step:artifact",
+            "source-commit",
+        ]
+    );
+    assert_eq!(outcome.report.status, ExecutionStatus::Failed);
+    assert_eq!(outcome.report.steps[0].status, Some(StepStatus::Failed));
+    assert_eq!(outcome.report.steps[1].status, Some(StepStatus::Skipped));
+    assert_eq!(
+        outcome.report.steps[0].summary,
+        "step artifact failed during structured-result"
+    );
+    let mut expected = artifact_evidence(&report);
+    let expected = expected.as_object_mut().expect("artifact evidence object");
+    expected.insert(
+        "failure_phase".to_owned(),
+        serde_json::Value::String("structured-result".to_owned()),
+    );
+    expected.insert(
+        "process_category".to_owned(),
+        serde_json::Value::String("validation".to_owned()),
+    );
+    assert_eq!(
+        outcome.report.steps[0].evidence,
+        Some(serde_json::Value::Object(expected.clone()))
+    );
+    assert_eq!(outcome.report.source_commit_after, SHA_B);
+    let encoded = encode_struct(&outcome.report).expect("encode report");
+    assert!(!encoded.contains("synthetic-secret-sentinel"));
+    assert!(!encoded.contains("untrusted child summary"));
+}
+
+#[test]
+fn artifact_second_governance_failure_keeps_typed_prefix_and_stops_serially() {
+    let report = artifact_report();
+    let mut adapter = FakeAdapter {
+        events: Vec::new(),
+        source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_B.to_owned())]),
+        validation: Some(Ok(())),
+        artifact_validations: VecDeque::from([Err(ExecutionError::new(
+            "artifact governance changed after child completion",
+        ))]),
+        steps: VecDeque::from([(
+            ExecutionStepResult {
+                summary: "Deploy artifact governance validated".to_owned(),
+                evidence: Some(artifact_evidence(&report)),
+                artifact_report: Some(report.clone()),
+                ..ExecutionStepResult::default()
+            },
+            None,
+        )]),
+    };
+
+    let outcome = execute_with_adapter(
+        plan(vec![
+            step(StepId::Artifact, false),
+            step(StepId::ArtifactLineageMerge, false),
+        ]),
+        &mut adapter,
+    );
+
+    assert_eq!(
+        adapter.events,
+        [
+            "source-commit",
+            "validate-execution",
+            "step:artifact",
+            "validate-artifact-report",
+            "source-commit",
+        ]
+    );
+    assert_eq!(
+        outcome.report.steps[0].summary,
+        "step artifact failed during governance-validation"
+    );
+    let evidence = outcome.report.steps[0]
+        .evidence
+        .as_ref()
+        .and_then(serde_json::Value::as_object)
+        .expect("artifact failure evidence");
+    assert_eq!(evidence.len(), 7);
+    assert_eq!(
+        evidence
+            .get("failure_phase")
+            .and_then(|value| value.as_str()),
+        Some("governance-validation")
+    );
+    assert_eq!(
+        evidence
+            .get("process_category")
+            .and_then(|value| value.as_str()),
+        Some("validation")
+    );
+    assert_eq!(outcome.report.source_commit_after, SHA_B);
+}
+
+#[test]
+fn artifact_success_derives_exact_evidence_from_typed_report() {
+    let report = artifact_report();
+    let mut adapter = FakeAdapter {
+        events: Vec::new(),
+        source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_B.to_owned())]),
+        validation: Some(Ok(())),
+        artifact_validations: VecDeque::from([Ok(())]),
+        steps: VecDeque::from([(
+            ExecutionStepResult {
+                summary: "untrusted success summary".to_owned(),
+                evidence: Some(serde_json::json!({
+                    "artifact_published": false,
+                    "output": "synthetic-secret-sentinel",
+                })),
+                artifact_report: Some(report.clone()),
+                ..ExecutionStepResult::default()
+            },
+            None,
+        )]),
+    };
+
+    let outcome = execute_with_adapter(plan(vec![step(StepId::Artifact, false)]), &mut adapter);
+
+    assert_eq!(outcome.report.steps[0].status, Some(StepStatus::Passed));
+    assert_eq!(
+        outcome.report.steps[0].summary,
+        "Deploy artifact governance validated"
+    );
+    assert_eq!(
+        outcome.report.steps[0].evidence,
+        Some(artifact_evidence(&report))
+    );
+    assert_eq!(outcome.report.source_commit_after, SHA_B);
+    let encoded = encode_struct(&outcome.report).expect("encode report");
+    assert!(!encoded.contains("synthetic-secret-sentinel"));
+    assert!(!encoded.contains("untrusted success summary"));
+}
+
 struct GitRunner {
     calls: Vec<ConnectedGitCall>,
     outputs: VecDeque<Result<Vec<u8>, ConnectedProcessError>>,
@@ -458,8 +676,7 @@ impl SyncGitRunner for GitRunner {
 }
 
 #[test]
-fn system_execution_adapter_runs_connected_sync_updates_plan_then_stops_at_unimplemented_artifact()
-{
+fn system_execution_adapter_runs_connected_sync_then_stops_on_artifact_start_failure() {
     let temporary = tempfile::tempdir().expect("create system execution fixture");
     let project = temporary.path().join("project");
     let connected = temporary.path().join("connected");
@@ -539,12 +756,16 @@ fn system_execution_adapter_runs_connected_sync_updates_plan_then_stops_at_unimp
     assert_eq!(outcome.report.plan.remote_deploy_ref, SHA_A);
     assert_eq!(outcome.report.plan.deploy_ref, SHA_A);
     assert_eq!(outcome.report.deployment_status, DeploymentStatus::Failed);
-    assert!(
-        outcome
-            .error
-            .expect("unimplemented artifact step")
-            .to_string()
-            .contains("no remote write was attempted")
+    assert_eq!(
+        outcome.report.steps[1].evidence,
+        Some(serde_json::json!({
+            "failure_phase": "command",
+            "process_category": "start",
+        }))
+    );
+    assert_eq!(
+        outcome.error.expect("artifact start failure").to_string(),
+        "artifact child process failed"
     );
     let encoded = encode_struct(&outcome.report).expect("encode safe execution report");
     assert!(!encoded.contains("Already up to date"));
