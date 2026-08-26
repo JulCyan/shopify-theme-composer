@@ -4,6 +4,7 @@ use std::fs;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
 use std::os::unix::fs::PermissionsExt as _;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Output, Stdio};
 use std::sync::mpsc;
@@ -11,6 +12,76 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const BINARY: &str = env!("CARGO_BIN_EXE_shopify-theme-composer");
+
+struct ReapedCliChild {
+    child: Option<Child>,
+}
+
+impl ReapedCliChild {
+    fn new(child: Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn child_mut(&mut self) -> &mut Child {
+        self.child.as_mut().expect("direct fake child is owned")
+    }
+
+    fn pid(&self) -> rustix::process::Pid {
+        rustix::process::Pid::from_child(self.child.as_ref().expect("direct fake child is owned"))
+    }
+
+    fn wait_with_output(mut self) -> std::io::Result<Output> {
+        self.child
+            .take()
+            .expect("normal wait owns direct fake child")
+            .wait_with_output()
+    }
+}
+
+impl Drop for ReapedCliChild {
+    fn drop(&mut self) {
+        let Some(child) = self.child.as_mut() else {
+            return;
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    let _ = child.wait();
+                    return;
+                }
+                Ok(None) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+fn assert_direct_child_was_reaped(pid: rustix::process::Pid) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::NOHANG) {
+            Err(error) if error == rustix::io::Errno::CHILD => return,
+            Ok(Some((_pid, status))) => {
+                panic!("panic observer, not the owner, reaped direct child {pid:?}: {status:?}")
+            }
+            Ok(None) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "direct child {pid:?} remained live after panic teardown"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("query direct child {pid:?} after panic teardown: {error}"),
+        }
+    }
+}
 
 struct DevReleaseGuard {
     stdin: Option<ChildStdin>,
@@ -496,9 +567,11 @@ fn initial_unsafe_runtime_after_allocation_fails_readiness_with_zero_dev_child()
     let fixture = LiveProjectFixture::new();
     fixture.install_existing_runtime();
     fixture.seed_state();
-    let mut child = fixture.spawn("initial-unsafe-wait", &unique_arguments(0, true));
-    let mut release = DevReleaseGuard::new(child.stdin.take().expect("piped CLI stdin"));
-    fixture.wait_for_list_start(&mut child);
+    let mut child =
+        ReapedCliChild::new(fixture.spawn("initial-unsafe-wait", &unique_arguments(0, true)));
+    let mut release =
+        DevReleaseGuard::new(child.child_mut().stdin.take().expect("piped CLI stdin"));
+    fixture.wait_for_list_start(child.child_mut());
 
     let external = fixture.root.join("synthetic-initial-unsafe.json");
     fs::write(&external, br#"{"external":true}"#).expect("write external sentinel");
@@ -551,9 +624,10 @@ fn after_ready_unsafe_runtime_capture_is_recoverable_and_direct_child_is_reaped(
         "--watch-debounce".to_owned(),
         "20ms".to_owned(),
     ];
-    let mut child = fixture.spawn("watch-wait", &arguments);
-    let mut release = DevReleaseGuard::new(child.stdin.take().expect("piped CLI stdin"));
-    let stderr = child.stderr.take().expect("piped CLI stderr");
+    let mut child = ReapedCliChild::new(fixture.spawn("watch-wait", &arguments));
+    let mut release =
+        DevReleaseGuard::new(child.child_mut().stdin.take().expect("piped CLI stdin"));
+    let stderr = child.child_mut().stderr.take().expect("piped CLI stderr");
     let (stderr_lines, observed_lines) = mpsc::channel();
     let stderr_reader = thread::spawn(move || {
         for line in BufReader::new(stderr).lines() {
@@ -565,7 +639,7 @@ fn after_ready_unsafe_runtime_capture_is_recoverable_and_direct_child_is_reaped(
             }
         }
     });
-    fixture.wait_for_dev_start(&mut child);
+    fixture.wait_for_dev_start(child.child_mut());
 
     let external = fixture.root.join("synthetic-unsafe.json");
     fs::write(&external, br#"{"external":true}"#).expect("write external sentinel");
@@ -590,7 +664,7 @@ fn after_ready_unsafe_runtime_capture_is_recoverable_and_direct_child_is_reaped(
         }
     }
     assert_eq!(
-        child.try_wait().expect("query running CLI"),
+        child.child_mut().try_wait().expect("query running CLI"),
         None,
         "recoverable watcher capture error must not terminate the direct child"
     );
@@ -620,6 +694,36 @@ fn after_ready_unsafe_runtime_capture_is_recoverable_and_direct_child_is_reaped(
             .join("stores/alpha-store/templates/unsafe.json")
             .exists()
     );
+}
+
+#[test]
+fn panic_before_explicit_wait_releases_and_reaps_the_owned_direct_child() {
+    let fixture = LiveProjectFixture::new();
+    fixture.install_existing_runtime();
+    let arguments = vec![
+        "--theme".to_owned(),
+        "explicit-theme".to_owned(),
+        "--port".to_owned(),
+        "0".to_owned(),
+        "--watch=true".to_owned(),
+        "--watch-interval".to_owned(),
+        "20ms".to_owned(),
+        "--watch-debounce".to_owned(),
+        "20ms".to_owned(),
+    ];
+    let mut direct_pid = None;
+
+    let unwind = catch_unwind(AssertUnwindSafe(|| {
+        let mut child = ReapedCliChild::new(fixture.spawn("watch-wait", &arguments));
+        direct_pid = Some(child.pid());
+        let _release =
+            DevReleaseGuard::new(child.child_mut().stdin.take().expect("piped CLI stdin"));
+        fixture.wait_for_dev_start(child.child_mut());
+        panic!("synthetic panic before the normal wait_with_output path");
+    }));
+
+    assert!(unwind.is_err(), "synthetic panic must be observed");
+    assert_direct_child_was_reaped(direct_pid.expect("record direct child PID before panic"));
 }
 
 #[test]
