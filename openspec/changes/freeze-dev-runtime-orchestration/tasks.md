@@ -66,9 +66,9 @@
 
 ## 9. Hermetic black-box 与 optional differential
 
-- [ ] 9.1 Rust focused/full与Python stdlib black-box逐byte消费tracked fixtures，fake Git/Shopify记录argv/cwd/env/fd/event/file/exit，覆盖全部11 requirements与deliberate divergences。
-- [ ] 9.2 Teardown证明所有fake direct children reaped，unexpected Shopify/delete/network/remote actions为0；不安装或读取真实Shopify auth。
-- [ ] 9.3 Differential仅接受caller-provided audited executable：unset skip、invalid fail、只normalize TempDir root；不得证明oracle provenance或remote状态。
+- [x] 9.1 Rust focused/full与Python stdlib black-box逐byte消费tracked fixtures，fake Git/Shopify记录argv/cwd/env/fd/event/file/exit，覆盖全部11 requirements与deliberate divergences。
+- [x] 9.2 Teardown证明所有fake direct children reaped，unexpected Shopify/delete/network/remote actions为0；不安装或读取真实Shopify auth。
+- [x] 9.3 Differential仅接受caller-provided audited executable：unset skip、invalid fail、只normalize TempDir root；不得证明oracle provenance或remote状态。
 
 ## 10. Final gap review 与 archive
 
