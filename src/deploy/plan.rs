@@ -5,6 +5,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
 
+pub use super::source_gate::{HeadIdentityKind, SourceBranchGate, SourceBranchGateStatus};
 use super::target::{RequestedTarget, Resolution, ResolutionStatus, Target};
 use super::unicode15::{simple_lower, trim_space};
 
@@ -66,36 +67,6 @@ impl ThemeCheckMode {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum SourceBranchGateStatus {
-    Passed,
-    WrongBranch,
-    Dirty,
-    Diverged,
-    NeedsMainSync,
-    Error,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct SourceBranchGate {
-    pub expected_branch: String,
-    pub current_branch: String,
-    pub origin_ref: String,
-    pub head: String,
-    pub origin_head: String,
-    pub head_matches_origin: bool,
-    pub worktree_clean: bool,
-    pub ahead_count: i64,
-    pub behind_count: i64,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub main_origin_ref: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub main_head: String,
-    pub main_ancestor: bool,
-    pub status: SourceBranchGateStatus,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "kebab-case")]
 pub enum StepId {
     DeployBranchSync,
     Artifact,
@@ -103,6 +74,25 @@ pub enum StepId {
     ThemeCheck,
     Push,
     Readback,
+}
+
+impl StepId {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DeployBranchSync => "deploy-branch-sync",
+            Self::Artifact => "artifact",
+            Self::ArtifactLineageMerge => "artifact-lineage-merge",
+            Self::ThemeCheck => "theme-check",
+            Self::Push => "push",
+            Self::Readback => "readback",
+        }
+    }
+}
+
+impl fmt::Display for StepId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -234,11 +224,7 @@ impl fmt::Debug for Plan {
 
 impl Plan {
     pub fn to_json(&self) -> Result<String, PlanError> {
-        let serialized = serde_json::to_string_pretty(self)
-            .map_err(|_| PlanError::new("serialize deploy plan"))?;
-        let mut serialized = go_escape_json_html(&serialized);
-        serialized.push('\n');
-        Ok(serialized)
+        super::encoding::encode_struct(self).map_err(|_| PlanError::new("serialize deploy plan"))
     }
 }
 
@@ -730,7 +716,7 @@ fn validate_source_branch_gate(
     if gate.status != SourceBranchGateStatus::Passed {
         return Err(PlanError::new("source branch gate did not pass"));
     }
-    if gate.current_branch != expected {
+    if !gate.current_branch_matched || gate.current_branch.as_deref() != Some(expected) {
         return Err(PlanError::new(
             "source branch gate current branch does not match the expected branch",
         ));
@@ -746,14 +732,11 @@ fn validate_source_branch_gate(
     if gate.ahead_count != 0 || gate.behind_count != 0 {
         return Err(PlanError::new("source branch gate is diverged"));
     }
-    if scoped_source(expected) && (!gate.main_ancestor || !full_sha(&gate.main_head)) {
+    if scoped_source(expected)
+        && (gate.main_ancestor != Some(true) || gate.main_head_canonical != Some(true))
+    {
         return Err(PlanError::new(
             "NEEDS_MAIN_SYNC: scoped source does not contain the required main ancestor",
-        ));
-    }
-    if !full_sha(&gate.head) || !full_sha(&gate.origin_head) {
-        return Err(PlanError::new(
-            "source branch gate identity is noncanonical",
         ));
     }
     Ok(())
@@ -816,19 +799,4 @@ fn safe_display_character(character: char) -> bool {
             character,
             '_' | '@' | '%' | '+' | '=' | ':' | ',' | '.' | '/' | '-'
         )
-}
-
-fn go_escape_json_html(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len());
-    for character in value.chars() {
-        match character {
-            '<' => escaped.push_str("\\u003c"),
-            '>' => escaped.push_str("\\u003e"),
-            '&' => escaped.push_str("\\u0026"),
-            '\u{2028}' => escaped.push_str("\\u2028"),
-            '\u{2029}' => escaped.push_str("\\u2029"),
-            _ => escaped.push(character),
-        }
-    }
-    escaped
 }

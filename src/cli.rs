@@ -11,6 +11,7 @@ use crate::composition::materialize::{MaterializationError, MaterializationOutco
 use crate::composition::plan::{
     CompositionPurpose, inspect_composition_for_purpose, inspect_composition_with_review_intent,
 };
+use crate::deploy::orchestrate::{render_dry_human, run_deploy_arguments};
 #[cfg(not(unix))]
 use crate::dev::DevError;
 #[cfg(unix)]
@@ -39,14 +40,24 @@ enum CompositionCommand {
     Build(BuildArguments),
     /// Prepare the local Shopify development runtime.
     Dev(DevArguments),
+    /// Plan or execute the governed deploy workflow.
+    Deploy,
+    /// Materialize the deploy artifact used by the high-level workflow.
+    DeployPlan,
+    /// Create the governed local Git lineage used by the high-level workflow.
+    DeployLineageMerge,
 }
 
+#[cfg(test)]
 impl CompositionCommand {
     fn purpose(&self) -> CompositionPurpose {
         match self {
             Self::Check(_) => CompositionPurpose::Check,
             Self::Build(_) => CompositionPurpose::Build,
             Self::Dev(_) => CompositionPurpose::Dev,
+            Self::Deploy | Self::DeployPlan | Self::DeployLineageMerge => {
+                unreachable!("deploy-family commands do not use composition CLI dispatch")
+            }
         }
     }
 }
@@ -93,7 +104,21 @@ where
     O: Write,
     E: Write,
 {
-    let arguments = truncate_dev_arguments(arguments.into_iter().collect::<Vec<_>>());
+    let arguments = arguments.into_iter().collect::<Vec<_>>();
+    if arguments
+        .get(1)
+        .is_some_and(|argument| argument == "deploy")
+    {
+        let deploy_arguments = arguments.iter().skip(2).cloned().collect::<Vec<_>>();
+        if deploy_arguments
+            .first()
+            .is_some_and(|argument| argument == "--help" || argument == "-h")
+        {
+            return deploy_help(stderr);
+        }
+        return run_deploy(deploy_arguments, stdout, stderr);
+    }
+    let arguments = truncate_dev_arguments(arguments);
 
     match Cli::try_parse_from(&arguments) {
         Ok(Cli {
@@ -141,12 +166,71 @@ where
     O: Write,
     E: Write,
 {
-    let purpose = command.purpose();
     match command {
-        CompositionCommand::Check(arguments) => run_check(arguments, purpose, stdout, stderr),
-        CompositionCommand::Build(arguments) => run_build(arguments, purpose, stdout, stderr),
+        CompositionCommand::Check(arguments) => {
+            run_check(arguments, CompositionPurpose::Check, stdout, stderr)
+        }
+        CompositionCommand::Build(arguments) => {
+            run_build(arguments, CompositionPurpose::Build, stdout, stderr)
+        }
         CompositionCommand::Dev(arguments) => run_dev(arguments, stdout, stderr),
+        CompositionCommand::Deploy
+        | CompositionCommand::DeployPlan
+        | CompositionCommand::DeployLineageMerge => {
+            let _ = writeln!(
+                stderr,
+                "error: deploy-family command dispatch is unavailable"
+            );
+            1
+        }
     }
+}
+
+fn run_deploy(arguments: Vec<OsString>, stdout: &mut impl Write, stderr: &mut impl Write) -> i32 {
+    match run_deploy_arguments(arguments) {
+        Ok(output) => {
+            let rendered = if output.json_requested {
+                output.machine_json.as_str()
+            } else {
+                // Keep the owned human rendering alive through the write below.
+                let human = render_dry_human(&output);
+                if let Err(error) = stdout
+                    .write_all(human.as_bytes())
+                    .and_then(|()| stdout.flush())
+                {
+                    let _ = writeln!(stderr, "error: deploy-output-failed: {error}");
+                    return 1;
+                }
+                if let Some(error) = output.finalization_error {
+                    let _ = writeln!(stderr, "error: {error}");
+                    return error.exit_code();
+                }
+                return 0;
+            };
+            if let Err(error) = stdout
+                .write_all(rendered.as_bytes())
+                .and_then(|()| stdout.flush())
+            {
+                let _ = writeln!(stderr, "error: deploy-output-failed: {error}");
+                return 1;
+            }
+            if let Some(error) = output.finalization_error {
+                let _ = writeln!(stderr, "error: {error}");
+                return error.exit_code();
+            }
+            0
+        }
+        Err(error) => {
+            let _ = writeln!(stderr, "error: {error}");
+            error.exit_code()
+        }
+    }
+}
+
+fn deploy_help(stderr: &mut impl Write) -> i32 {
+    let help = "error: flag: help requested\nUsage: shopify-theme-composer deploy [OPTIONS]\n\nOptions:\n  --root <ROOT>\n  --store <STORE>\n  --source-class <SOURCE_CLASS>\n  --feature-slug <FEATURE_SLUG>\n  --deploy-branch <DEPLOY_BRANCH>\n  --dist <DIST>\n  --connected-root <CONNECTED_ROOT>\n  --theme-check-mode <THEME_CHECK_MODE>\n  --theme-check-config <THEME_CHECK_CONFIG>\n  --target-theme-id <TARGET_THEME_ID>\n  --target-theme-name <TARGET_THEME_NAME>\n  --target-connected-branch <TARGET_CONNECTED_BRANCH>\n  --ops-purpose <OPS_PURPOSE>\n  --confirm-live <CONFIRM_LIVE>\n  --run-id <RUN_ID>\n  --dry-run\n  --yes\n  --json\n";
+    let _ = stderr.write_all(help.as_bytes());
+    1
 }
 
 fn run_dev(arguments: DevArguments, stdout: &mut impl Write, stderr: &mut impl Write) -> i32 {

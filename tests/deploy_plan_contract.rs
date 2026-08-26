@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use serde::Serialize;
 use shopify_theme_composer::deploy::encoding::{RuntimeTrace, encode_with_runtime};
 use shopify_theme_composer::deploy::plan::{
-    INITIAL_CANNOT_CLAIM, PlanOptions, SourceBranchGate, SourceBranchGateStatus, StepId,
-    ThemeCheckMode, build_plan_with_executable, format_command, readback_command,
+    HeadIdentityKind, INITIAL_CANNOT_CLAIM, PlanOptions, SourceBranchGate, SourceBranchGateStatus,
+    StepId, ThemeCheckMode, build_plan_with_executable, format_command, readback_command,
 };
 use shopify_theme_composer::deploy::target::{
     RequestedTarget, Resolution, ResolutionStatus, Target,
@@ -29,17 +29,20 @@ fn requested_target() -> RequestedTarget {
 fn passed_gate() -> SourceBranchGate {
     SourceBranchGate {
         expected_branch: "dev".to_owned(),
-        current_branch: "dev".to_owned(),
+        current_branch: Some("dev".to_owned()),
+        current_branch_matched: true,
         origin_ref: "origin/dev".to_owned(),
-        head: SHA_A.to_owned(),
-        origin_head: SHA_A.to_owned(),
+        head: Some(SHA_A.to_owned()),
+        origin_head: Some(SHA_A.to_owned()),
+        head_identity_kind: HeadIdentityKind::CanonicalPair,
         head_matches_origin: true,
         worktree_clean: true,
         ahead_count: 0,
         behind_count: 0,
-        main_origin_ref: String::new(),
-        main_head: String::new(),
-        main_ancestor: false,
+        main_origin_ref: None,
+        main_head: None,
+        main_head_canonical: None,
+        main_ancestor: None,
         status: SourceBranchGateStatus::Passed,
     }
 }
@@ -389,7 +392,7 @@ fn live_and_frozen_ref_gates_preserve_source_behavior() {
     live.feature_slug_source = "default-feature-slug".to_owned();
     live.source_branch_gate = Some(SourceBranchGate {
         expected_branch: "main".to_owned(),
-        current_branch: "main".to_owned(),
+        current_branch: Some("main".to_owned()),
         origin_ref: "origin/main".to_owned(),
         ..passed_gate()
     });
@@ -433,6 +436,24 @@ fn absolute_dist_and_connected_paths_preserve_dot_segments_but_relative_paths_cl
         .expect("relative plan");
     assert_eq!(relative.dist_root, "/project/output/theme");
     assert_eq!(relative.connected_root, "/project/work/connected");
+}
+
+#[test]
+fn ordinary_plan_accepts_equal_noncanonical_memory_identity_only_as_safe_projection() {
+    let mut options = base_options(ThemeCheckMode::None);
+    let gate = options.source_branch_gate.as_mut().expect("gate");
+    gate.head = None;
+    gate.origin_head = None;
+    gate.head_identity_kind = HeadIdentityKind::NoncanonicalPair;
+    gate.head_matches_origin = true;
+
+    let plan = build_plan_with_executable(options, "/opt/bin/shopify-theme-composer")
+        .expect("source-compatible dev plan");
+
+    let json = plan.to_json().expect("plan JSON");
+    assert!(json.contains("\"head_identity_kind\": \"noncanonical-pair\""));
+    assert!(!json.contains("\"head\""));
+    assert!(!json.contains("\"origin_head\""));
 }
 
 #[derive(Serialize)]

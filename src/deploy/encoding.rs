@@ -61,6 +61,24 @@ pub fn encode_with_runtime(
     Ok(output)
 }
 
+pub fn encode_struct(input: &impl Serialize) -> Result<String, EncodingError> {
+    let encoded = serde_json::to_string_pretty(input)
+        .map_err(|_| EncodingError::new("serialize structured JSON artifact"))?;
+    let mut output = String::with_capacity(encoded.len() + 1);
+    for character in encoded.chars() {
+        match character {
+            '<' => output.push_str("\\u003c"),
+            '>' => output.push_str("\\u003e"),
+            '&' => output.push_str("\\u0026"),
+            '\u{2028}' => output.push_str("\\u2028"),
+            '\u{2029}' => output.push_str("\\u2029"),
+            _ => output.push(character),
+        }
+    }
+    output.push('\n');
+    Ok(output)
+}
+
 fn generic_object(
     input: &impl Serialize,
     context: &str,

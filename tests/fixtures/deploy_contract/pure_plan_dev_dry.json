@@ -6,14 +6,15 @@
   "source_branch_gate": {
     "expected_branch": "dev",
     "current_branch": "dev",
+    "current_branch_matched": true,
     "origin_ref": "origin/dev",
     "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "origin_head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "head_identity_kind": "canonical-pair",
     "head_matches_origin": true,
     "worktree_clean": true,
     "ahead_count": 0,
     "behind_count": 0,
-    "main_ancestor": false,
     "status": "passed"
   },
   "deploy_branch": "deploy/dev/store/default",
