@@ -10,13 +10,12 @@ use crate::project::resolve_project_store;
 
 use super::connected::SystemConnectedGitRunner;
 use super::encoding::{RuntimeTrace, encode_struct, encode_with_runtime};
+use super::execution::{SystemExecutionAdapter, execute_with_adapter};
 use super::options::{
     SourceClass, derive_scoped_feature_slug_with_git, parse_deploy_arguments, resolve_source_scope,
     validate_pre_registry,
 };
-use super::plan::{
-    Plan, PlanOptions, Step, StepStatus, ThemeCheckMode, build_plan, format_command,
-};
+use super::plan::{Plan, PlanOptions, ThemeCheckMode, build_plan, format_command};
 use super::preflight::{ExecutionPreflightOptions, prepare_execution_with_runners};
 use super::runtime::{
     ArtifactOptions, ArtifactRole, ContentType, EvidenceEligibility, Run, RunStatus, Sensitivity,
@@ -323,7 +322,11 @@ pub fn run_deploy_arguments(arguments: Vec<OsString>) -> Result<DeployOutput, De
     };
 
     if remote_write {
-        return Err(finish_execution_gap(&mut runtime, &selected.store.id, plan));
+        return Err(finish_execution_attempt(
+            &mut runtime,
+            &selected.store.id,
+            plan,
+        ));
     }
 
     let (trace, finalization_error) = finish_runtime(
@@ -361,54 +364,25 @@ pub fn render_dry_human(output: &DeployOutput) -> String {
     rendered
 }
 
-#[derive(Serialize)]
-struct ExecutionGapReport {
-    schema_version: i32,
-    stage: &'static str,
-    status: &'static str,
-    deployment_status: &'static str,
-    theme_check_status: &'static str,
-    plan: Plan,
-    source_commit_before: String,
-    source_commit_after: String,
-    steps: Vec<Step>,
-    stop_reason: String,
-    cannot_claim: Vec<String>,
-}
-
-fn finish_execution_gap(runtime: &mut Run, store: &str, plan: Plan) -> DeployError {
-    let operation_error = DeployError::new(
-        "deploy-execution-unavailable: deploy step execution is not implemented yet; no remote write was attempted",
-    );
-    let source_commit = runtime.source_commit().to_owned();
-    let mut steps = plan.steps.clone();
-    for step in &mut steps {
-        step.status = Some(StepStatus::Skipped);
-    }
-    let cannot_claim = plan.cannot_claim.clone();
-    let report = ExecutionGapReport {
-        schema_version: 1,
-        stage: "Shopify Theme Composer deploy execution",
-        status: "failed",
-        deployment_status: "not_started",
-        theme_check_status: if plan.theme_check_mode == ThemeCheckMode::None {
-            "not_requested"
-        } else {
-            "pending"
-        },
-        plan,
-        source_commit_before: source_commit.clone(),
-        source_commit_after: source_commit,
-        steps,
-        stop_reason: operation_error.to_string(),
-        cannot_claim: cannot_claim.clone(),
-    };
+fn finish_execution_attempt(runtime: &mut Run, store: &str, plan: Plan) -> DeployError {
+    let mut adapter = SystemExecutionAdapter::new(plan.project_root.clone());
+    let outcome = execute_with_adapter(plan, &mut adapter);
+    let operation_error = outcome
+        .error
+        .as_ref()
+        .map(|error| DeployError::with_exit_code(error.to_string(), Some(error.exit_code())))
+        .unwrap_or_else(|| {
+            DeployError::new(
+                "deploy-execution-state-invalid: execution returned no error without complete delivery handling",
+            )
+        });
+    let cannot_claim = outcome.report.cannot_claim.clone();
     let (_, finalization_error) = finish_runtime(
         runtime,
         CAPABILITY,
         store,
         REPORT_NAME,
-        &report,
+        &outcome.report,
         Some(&operation_error),
         cannot_claim,
     );

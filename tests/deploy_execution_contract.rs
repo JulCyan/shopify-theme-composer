@@ -1,0 +1,579 @@
+use std::collections::VecDeque;
+use std::path::PathBuf;
+
+use shopify_theme_composer::deploy::connected::{
+    ConnectedGitCall, ConnectedGitFamily, ConnectedGitRunner, ConnectedProcessError,
+};
+use shopify_theme_composer::deploy::encoding::encode_struct;
+use shopify_theme_composer::deploy::execution::{
+    DeploymentStatus, ExecutionAdapter, ExecutionError, ExecutionStatus, ExecutionStepResult,
+    SystemExecutionAdapter, ThemeCheckStatus, execute_with_adapter, new_execution_report,
+};
+use shopify_theme_composer::deploy::plan::{Plan, Step, StepId, StepStatus, ThemeCheckMode};
+use shopify_theme_composer::deploy::sync::{SyncGitCall, SyncGitOutput, SyncGitRunner};
+use shopify_theme_composer::deploy::target::{
+    RequestedTarget, Resolution, ResolutionStatus, Target,
+};
+
+const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+struct FakeAdapter {
+    events: Vec<String>,
+    source_commits: VecDeque<Result<String, ExecutionError>>,
+    validation: Option<Result<(), ExecutionError>>,
+    steps: VecDeque<(ExecutionStepResult, Option<ExecutionError>)>,
+}
+
+impl ExecutionAdapter for FakeAdapter {
+    fn source_commit(&mut self) -> Result<String, ExecutionError> {
+        self.events.push("source-commit".to_owned());
+        self.source_commits
+            .pop_front()
+            .expect("one source commit result")
+    }
+
+    fn validate_execution(&mut self, _plan: &Plan) -> Result<(), ExecutionError> {
+        self.events.push("validate-execution".to_owned());
+        self.validation
+            .take()
+            .expect("one execution validation result")
+    }
+
+    fn run_step(
+        &mut self,
+        step: &Step,
+        _plan: &Plan,
+    ) -> (ExecutionStepResult, Option<ExecutionError>) {
+        self.events.push(format!("step:{}", step.id));
+        self.steps.pop_front().expect("one step result")
+    }
+}
+
+fn plan(steps: Vec<Step>) -> Plan {
+    let requested = RequestedTarget {
+        store: "alpha-store".to_owned(),
+        store_label: "Alpha Store".to_owned(),
+        shopify_store: "example.myshopify.com".to_owned(),
+        source_class: "main".to_owned(),
+        expected_name: String::new(),
+        target_theme_id: "42".to_owned(),
+        target_theme_name: String::new(),
+        expected_role: String::new(),
+        expected_connected_branch: "deploy/main/store/default".to_owned(),
+    };
+    Plan {
+        project_root: PathBuf::from("/synthetic/project"),
+        store: "alpha-store".to_owned(),
+        source_class: "main".to_owned(),
+        feature_slug: "default".to_owned(),
+        feature_slug_source: "default-feature-slug".to_owned(),
+        source_branch_gate: None,
+        deploy_branch: "deploy/main/store/default".to_owned(),
+        dist_root: "/synthetic/project/dist/alpha-store".to_owned(),
+        connected_root: "/synthetic/connected".to_owned(),
+        connected_origin: "ssh://synthetic@example.invalid/theme.git".to_owned(),
+        connected_push_urls: vec!["ssh://synthetic@example.invalid/theme.git".to_owned()],
+        theme_check_mode: ThemeCheckMode::None,
+        theme_check_config_path: "/synthetic/project/config/theme-check.deploy.yml".to_owned(),
+        requested_target: requested.clone(),
+        target_resolution: Resolution {
+            status: ResolutionStatus::Resolved,
+            binding_matched: false,
+            summary:
+                "target resolved from Shopify theme list; connected branch declared from request"
+                    .to_owned(),
+            error: None,
+        },
+        target: Some(Target {
+            store: requested.store.clone(),
+            store_label: requested.store_label.clone(),
+            shopify_store: requested.shopify_store.clone(),
+            theme_id: "42".to_owned(),
+            theme_name: "Target Theme".to_owned(),
+            expected_name: String::new(),
+            role: "unpublished".to_owned(),
+            connected_branch: requested.expected_connected_branch.clone(),
+            binding_matched: false,
+            preview_url: "https://example.myshopify.com?preview_theme_id=42".to_owned(),
+            editor_url: "https://example.myshopify.com/admin/themes/42/editor".to_owned(),
+        }),
+        binding_matched: false,
+        readback_paths: Vec::new(),
+        steps,
+        remote_write: true,
+        requires_confirm: true,
+        live_write: false,
+        publish_invoked: false,
+        cannot_claim: vec!["remote evidence is incomplete".to_owned()],
+        deploy_ref: SHA_A.to_owned(),
+        remote_deploy_ref: SHA_A.to_owned(),
+        connected_head_before: String::new(),
+        run_id: "execution-contract".to_owned(),
+    }
+}
+
+fn step(id: StepId, remote_write: bool) -> Step {
+    Step {
+        id,
+        command: vec!["synthetic-command".to_owned(), id.to_string()],
+        remote_write,
+        required: true,
+        summary: "planned summary".to_owned(),
+        status: None,
+        evidence: None,
+    }
+}
+
+#[test]
+fn new_report_has_exact_struct_order_initial_status_and_pending_step_projection() {
+    let report = new_execution_report(
+        plan(vec![
+            step(StepId::DeployBranchSync, false),
+            step(StepId::Push, true),
+        ]),
+        SHA_A,
+    );
+    assert_eq!(report.status, ExecutionStatus::Incomplete);
+    assert_eq!(report.deployment_status, DeploymentStatus::NotStarted);
+    assert_eq!(report.theme_check_status, ThemeCheckStatus::NotRequested);
+    assert!(
+        report
+            .steps
+            .iter()
+            .all(|step| step.status == Some(StepStatus::Pending))
+    );
+    let encoded = encode_struct(&report).expect("encode execution report");
+    let keys = [
+        "\n  \"schema_version\"",
+        "\n  \"stage\"",
+        "\n  \"status\"",
+        "\n  \"deployment_status\"",
+        "\n  \"theme_check_status\"",
+        "\n  \"plan\"",
+        "\n  \"source_commit_before\"",
+        "\n  \"source_commit_after\"",
+        "\n  \"steps\"",
+        "\n  \"cannot_claim\"",
+    ];
+    let offsets = keys
+        .iter()
+        .map(|key| encoded.find(key).expect("report field"))
+        .collect::<Vec<_>>();
+    assert!(offsets.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(!encoded.contains("connected_origin"));
+    assert!(!encoded.contains("synthetic@example.invalid"));
+}
+
+#[test]
+fn validation_failure_uses_safe_source_projection_skips_every_step_and_reads_source_after() {
+    let mut adapter = FakeAdapter {
+        events: Vec::new(),
+        source_commits: VecDeque::from([
+            Err(ExecutionError::new("source observation unavailable")),
+            Ok(SHA_B.to_owned()),
+        ]),
+        validation: Some(Err(ExecutionError::with_exit_code(
+            "connected validation failed",
+            Some(23),
+        ))),
+        steps: VecDeque::new(),
+    };
+    let outcome = execute_with_adapter(
+        plan(vec![
+            step(StepId::DeployBranchSync, false),
+            step(StepId::Artifact, false),
+        ]),
+        &mut adapter,
+    );
+
+    assert_eq!(outcome.error.expect("validation error").exit_code(), 23);
+    assert_eq!(
+        adapter.events,
+        ["source-commit", "validate-execution", "source-commit"]
+    );
+    assert_eq!(
+        outcome.report.source_commit_before,
+        "<unavailable-or-noncanonical>"
+    );
+    assert_eq!(outcome.report.source_commit_after, SHA_B);
+    assert_eq!(outcome.report.status, ExecutionStatus::Failed);
+    assert_eq!(
+        outcome.report.deployment_status,
+        DeploymentStatus::NotStarted
+    );
+    assert!(
+        outcome
+            .report
+            .steps
+            .iter()
+            .all(|step| step.status == Some(StepStatus::Skipped))
+    );
+}
+
+#[test]
+fn unresolved_target_stops_after_validation_without_the_source_after_call() {
+    let mut unresolved = plan(vec![step(StepId::DeployBranchSync, false)]);
+    unresolved.target = None;
+    unresolved.target_resolution.status = ResolutionStatus::TargetMissing;
+    unresolved.target_resolution.summary = "target theme was not found".to_owned();
+    let mut adapter = FakeAdapter {
+        events: Vec::new(),
+        source_commits: VecDeque::from([Ok(SHA_A.to_owned())]),
+        validation: Some(Ok(())),
+        steps: VecDeque::new(),
+    };
+    let outcome = execute_with_adapter(unresolved, &mut adapter);
+
+    assert_eq!(adapter.events, ["source-commit", "validate-execution"]);
+    assert_eq!(outcome.report.source_commit_before, SHA_A);
+    assert_eq!(outcome.report.source_commit_after, SHA_A);
+    assert_eq!(outcome.report.status, ExecutionStatus::Failed);
+    assert!(
+        outcome
+            .report
+            .stop_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("target resolution failed"))
+    );
+}
+
+#[test]
+fn ordinary_step_failure_preserves_result_evidence_summary_exit_and_serial_stop_order() {
+    let mut adapter = FakeAdapter {
+        events: Vec::new(),
+        source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_B.to_owned())]),
+        validation: Some(Ok(())),
+        steps: VecDeque::from([(
+            ExecutionStepResult {
+                summary: "step deploy-branch-sync failed during pull".to_owned(),
+                evidence: Some(serde_json::json!({
+                    "failure_phase": "pull",
+                    "process_category": "nonzero",
+                    "exit_status": 17
+                })),
+                ..ExecutionStepResult::default()
+            },
+            Some(ExecutionError::with_exit_code(
+                "native sync failed",
+                Some(17),
+            )),
+        )]),
+    };
+    let outcome = execute_with_adapter(
+        plan(vec![
+            step(StepId::DeployBranchSync, false),
+            step(StepId::Artifact, false),
+        ]),
+        &mut adapter,
+    );
+
+    assert_eq!(
+        adapter.events,
+        [
+            "source-commit",
+            "validate-execution",
+            "step:deploy-branch-sync",
+            "source-commit",
+        ]
+    );
+    assert_eq!(outcome.error.expect("step error").exit_code(), 17);
+    assert_eq!(outcome.report.status, ExecutionStatus::Failed);
+    assert_eq!(outcome.report.deployment_status, DeploymentStatus::Failed);
+    assert_eq!(outcome.report.steps[0].status, Some(StepStatus::Failed));
+    assert_eq!(outcome.report.steps[1].status, Some(StepStatus::Skipped));
+    assert_eq!(
+        outcome.report.steps[0].summary,
+        "step deploy-branch-sync failed during pull"
+    );
+    assert_eq!(
+        outcome.report.steps[0].evidence,
+        Some(serde_json::json!({
+            "failure_phase": "pull",
+            "process_category": "nonzero",
+            "exit_status": 17
+        }))
+    );
+    assert_eq!(outcome.report.source_commit_after, SHA_B);
+}
+
+#[test]
+fn successful_steps_without_commit_push_readback_evidence_remain_incomplete() {
+    let mut adapter = FakeAdapter {
+        events: Vec::new(),
+        source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_A.to_owned())]),
+        validation: Some(Ok(())),
+        steps: VecDeque::from([(
+            ExecutionStepResult {
+                summary: "local sync completed".to_owned(),
+                ..ExecutionStepResult::default()
+            },
+            None,
+        )]),
+    };
+    let outcome = execute_with_adapter(
+        plan(vec![step(StepId::DeployBranchSync, false)]),
+        &mut adapter,
+    );
+
+    assert_eq!(outcome.report.steps[0].status, Some(StepStatus::Passed));
+    assert_eq!(outcome.report.status, ExecutionStatus::Incomplete);
+    assert_eq!(
+        outcome.report.stop_reason.as_deref(),
+        Some("deploy execution completed without full commit/push/readback evidence")
+    );
+    assert!(outcome.error.is_some());
+}
+
+#[test]
+fn sync_result_requires_complete_canonical_l0_d0_m0_before_next_step() {
+    let mut adapter = FakeAdapter {
+        events: Vec::new(),
+        source_commits: VecDeque::from([Ok(SHA_A.to_owned())]),
+        validation: Some(Ok(())),
+        steps: VecDeque::from([(
+            ExecutionStepResult {
+                summary: "partial sync result".to_owned(),
+                connected_head_before: Some(SHA_A.to_owned()),
+                remote_deploy_ref: None,
+                deploy_ref: Some(SHA_B.to_owned()),
+                ..ExecutionStepResult::default()
+            },
+            None,
+        )]),
+    };
+
+    let outcome = execute_with_adapter(
+        plan(vec![
+            step(StepId::DeployBranchSync, false),
+            step(StepId::Artifact, false),
+        ]),
+        &mut adapter,
+    );
+
+    assert_eq!(
+        adapter.events,
+        [
+            "source-commit",
+            "validate-execution",
+            "step:deploy-branch-sync",
+        ]
+    );
+    assert_eq!(outcome.report.status, ExecutionStatus::Failed);
+    assert_eq!(outcome.report.steps[0].status, Some(StepStatus::Failed));
+    assert_eq!(outcome.report.steps[1].status, Some(StepStatus::Skipped));
+    assert_eq!(
+        outcome.report.stop_reason.as_deref(),
+        Some("deploy branch sync returned incomplete L0/D0/M0 identities")
+    );
+    assert_eq!(
+        outcome.report.steps[0].evidence,
+        Some(serde_json::json!({
+            "failure_phase": "result-identity",
+            "process_category": "validation"
+        }))
+    );
+}
+
+#[test]
+fn successful_sync_rewrites_lineage_parent_and_readback_base_in_plan_and_report() {
+    let mut lineage = step(StepId::ArtifactLineageMerge, false);
+    lineage.command = vec![
+        "shopify-theme-composer".to_owned(),
+        "deploy-lineage".to_owned(),
+        "--expected-parent".to_owned(),
+        "stale-parent".to_owned(),
+        "--readback-base".to_owned(),
+        "stale-base".to_owned(),
+    ];
+    let mut adapter = FakeAdapter {
+        events: Vec::new(),
+        source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_A.to_owned())]),
+        validation: Some(Ok(())),
+        steps: VecDeque::from([
+            (
+                ExecutionStepResult {
+                    summary: "Connected deploy branch synchronization completed (merge)".to_owned(),
+                    connected_head_before: Some(SHA_A.to_owned()),
+                    remote_deploy_ref: Some(SHA_A.to_owned()),
+                    deploy_ref: Some(SHA_B.to_owned()),
+                    ..ExecutionStepResult::default()
+                },
+                None,
+            ),
+            (
+                ExecutionStepResult {
+                    summary: "step artifact-lineage-merge failed during command".to_owned(),
+                    evidence: Some(serde_json::json!({
+                        "failure_phase": "command",
+                        "process_category": "validation"
+                    })),
+                    ..ExecutionStepResult::default()
+                },
+                Some(ExecutionError::new("synthetic lineage stop")),
+            ),
+        ]),
+    };
+
+    let outcome = execute_with_adapter(
+        plan(vec![step(StepId::DeployBranchSync, false), lineage]),
+        &mut adapter,
+    );
+
+    let expected = [
+        "shopify-theme-composer",
+        "deploy-lineage",
+        "--expected-parent",
+        SHA_B,
+        "--readback-base",
+        SHA_A,
+    ];
+    assert_eq!(outcome.report.plan.steps[1].command, expected);
+    assert_eq!(outcome.report.steps[1].command, expected);
+    assert_eq!(outcome.report.plan.deploy_ref, SHA_B);
+    assert_eq!(outcome.report.plan.remote_deploy_ref, SHA_A);
+}
+
+struct GitRunner {
+    calls: Vec<ConnectedGitCall>,
+    outputs: VecDeque<Result<Vec<u8>, ConnectedProcessError>>,
+    sync_calls: Vec<SyncGitCall>,
+    sync_outputs: VecDeque<SyncGitOutput>,
+}
+
+impl ConnectedGitRunner for GitRunner {
+    fn run(&mut self, call: ConnectedGitCall) -> Result<Vec<u8>, ConnectedProcessError> {
+        self.calls.push(call);
+        self.outputs.pop_front().expect("one fake Git output")
+    }
+}
+
+impl SyncGitRunner for GitRunner {
+    fn run(&mut self, call: SyncGitCall) -> SyncGitOutput {
+        self.sync_calls.push(call);
+        self.sync_outputs
+            .pop_front()
+            .expect("one fake sync Git output")
+    }
+}
+
+#[test]
+fn system_execution_adapter_runs_connected_sync_updates_plan_then_stops_at_unimplemented_artifact()
+{
+    let temporary = tempfile::tempdir().expect("create system execution fixture");
+    let project = temporary.path().join("project");
+    let connected = temporary.path().join("connected");
+    std::fs::create_dir(&project).expect("create project root");
+    std::fs::create_dir(&connected).expect("create connected root");
+    let mut configured = plan(vec![
+        step(StepId::DeployBranchSync, false),
+        step(StepId::Artifact, false),
+    ]);
+    configured.project_root = project.clone();
+    configured.connected_root = connected.to_string_lossy().into_owned();
+    let url = configured.connected_origin.clone();
+    let runner = GitRunner {
+        calls: Vec::new(),
+        outputs: VecDeque::from([
+            Ok(format!("\u{205f}{SHA_A}\u{3000}").into_bytes()),
+            Ok(configured.deploy_branch.as_bytes().to_vec()),
+            Ok(Vec::new()),
+            Ok(url.as_bytes().to_vec()),
+            Ok(url.as_bytes().to_vec()),
+            Ok(SHA_B.as_bytes().to_vec()),
+        ]),
+        sync_calls: Vec::new(),
+        sync_outputs: VecDeque::from([
+            SyncGitOutput::success(SHA_A.as_bytes()),
+            SyncGitOutput::success(b"Already up to date.\n".as_slice()),
+            SyncGitOutput::success(SHA_A.as_bytes()),
+            SyncGitOutput::success(SHA_A.as_bytes()),
+            SyncGitOutput::success(Vec::new()),
+            SyncGitOutput::success(Vec::new()),
+            SyncGitOutput::success(configured.deploy_branch.as_bytes()),
+            SyncGitOutput::success(Vec::new()),
+            SyncGitOutput::success(Vec::new()),
+            SyncGitOutput::success(SHA_A.as_bytes()),
+            SyncGitOutput::success(Vec::new()),
+            SyncGitOutput::success(
+                format!("{SHA_A}\trefs/heads/{}\n", configured.deploy_branch).into_bytes(),
+            ),
+        ]),
+    };
+    let mut adapter = SystemExecutionAdapter::with_runner(project.clone(), runner);
+
+    let outcome = execute_with_adapter(configured, &mut adapter);
+    let calls = &adapter.runner().calls;
+    assert_eq!(calls.len(), 6);
+    assert_eq!(calls[0].root, project);
+    assert_eq!(calls[0].family, ConnectedGitFamily::StdoutOutput);
+    assert_eq!(
+        calls[0]
+            .arguments
+            .iter()
+            .map(|value| value.to_string_lossy())
+            .collect::<Vec<_>>(),
+        ["rev-parse", "HEAD"]
+    );
+    assert_eq!(
+        calls.iter().map(|call| call.family).collect::<Vec<_>>(),
+        [
+            ConnectedGitFamily::StdoutOutput,
+            ConnectedGitFamily::CombinedOutput,
+            ConnectedGitFamily::CombinedOutput,
+            ConnectedGitFamily::CombinedOutput,
+            ConnectedGitFamily::CombinedOutput,
+            ConnectedGitFamily::StdoutOutput,
+        ]
+    );
+    assert_eq!(outcome.report.source_commit_before, SHA_A);
+    assert_eq!(outcome.report.source_commit_after, SHA_B);
+    assert_eq!(outcome.report.steps[0].status, Some(StepStatus::Passed));
+    assert_eq!(outcome.report.steps[1].status, Some(StepStatus::Failed));
+    assert_eq!(
+        outcome.report.steps[1].summary,
+        "step artifact failed during command"
+    );
+    assert_eq!(adapter.runner().sync_calls.len(), 12);
+    assert_eq!(outcome.report.plan.connected_head_before, SHA_A);
+    assert_eq!(outcome.report.plan.remote_deploy_ref, SHA_A);
+    assert_eq!(outcome.report.plan.deploy_ref, SHA_A);
+    assert_eq!(outcome.report.deployment_status, DeploymentStatus::Failed);
+    assert!(
+        outcome
+            .error
+            .expect("unimplemented artifact step")
+            .to_string()
+            .contains("no remote write was attempted")
+    );
+    let encoded = encode_struct(&outcome.report).expect("encode safe execution report");
+    assert!(!encoded.contains("Already up to date"));
+}
+
+#[test]
+fn system_validation_stops_target_and_declared_branch_mismatches_before_connected_git() {
+    let temporary = tempfile::tempdir().expect("create system execution fixture");
+    let runner = GitRunner {
+        calls: Vec::new(),
+        outputs: VecDeque::new(),
+        sync_calls: Vec::new(),
+        sync_outputs: VecDeque::new(),
+    };
+    let mut adapter = SystemExecutionAdapter::with_runner(temporary.path().to_owned(), runner);
+
+    let mut unresolved = plan(Vec::new());
+    unresolved.target = None;
+    assert!(adapter.validate_execution(&unresolved).is_err());
+    let mut request_mismatch = plan(Vec::new());
+    request_mismatch.requested_target.expected_connected_branch =
+        "deploy/main/store/other".to_owned();
+    assert!(adapter.validate_execution(&request_mismatch).is_err());
+    let mut target_mismatch = plan(Vec::new());
+    target_mismatch
+        .target
+        .as_mut()
+        .expect("target")
+        .connected_branch = "deploy/main/store/other".to_owned();
+    assert!(adapter.validate_execution(&target_mismatch).is_err());
+    assert!(adapter.runner().calls.is_empty());
+}

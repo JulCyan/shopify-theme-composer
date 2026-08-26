@@ -62,6 +62,27 @@ case "$call" in
     printf '%s\n' "$FAKE_CONNECTED_HEAD"
     printf '%s' 'head-success-stderr-is-discarded' >&2
     ;;
+  15) printf '%s\n' "$FAKE_SOURCE_HEAD" ;;
+  16) printf '%s\n' "$FAKE_DEPLOY_BRANCH" ;;
+  17) : ;;
+  18) printf '%s' "$FAKE_ORIGIN_URL" ;;
+  19) printf '%s\n' "$FAKE_ORIGIN_URL" ;;
+  20) printf '%s\n' "$FAKE_CONNECTED_HEAD" ;;
+  21) : ;;
+  22) printf '%s\n' "$FAKE_CONNECTED_HEAD" ;;
+  23) printf '%s\n' "$FAKE_CONNECTED_HEAD" ;;
+  24) : ;;
+  25) : ;;
+  26) printf '%s\n' "$FAKE_DEPLOY_BRANCH" ;;
+  27) : ;;
+  28) printf '%s\n' 'source fetch diagnostic' ;;
+  29) printf '%s\n' "$FAKE_CONNECTED_HEAD" ;;
+  30) : ;;
+  31)
+    printf '%s\trefs/heads/%s\n' "$FAKE_CONNECTED_HEAD" "$FAKE_DEPLOY_BRANCH"
+    printf '%s' 'ls-remote-success-stderr-is-discarded' >&2
+    ;;
+  32) printf '%s\n' "$FAKE_SOURCE_HEAD" ;;
   *) printf '%s\n' 'unexpected fake Git invocation' >&2; exit 97 ;;
 esac
 "#,
@@ -251,14 +272,16 @@ fn non_live_late_plan_validation_runs_one_list_and_all_five_connected_git_calls(
 }
 
 #[test]
-fn valid_preflight_freezes_remote_plan_but_truthfully_reports_executor_gap_and_zero_write() {
+fn valid_preflight_runs_local_sync_then_truthfully_reports_artifact_gap_and_zero_write() {
     let sandbox = Sandbox::new();
     let output = sandbox
         .configured_command("prepared")
         .output()
         .expect("run prepared execute path");
     assert_failed(&output);
-    assert_eq!(sandbox.git_calls().len(), 14);
+    let git = sandbox.git_calls();
+    assert_eq!(git.len(), 32);
+    assert!(git.iter().flatten().all(|value| value != "push"));
     let shopify = sandbox.shopify_calls();
     assert_eq!(
         shopify,
@@ -276,20 +299,20 @@ fn valid_preflight_freezes_remote_plan_but_truthfully_reports_executor_gap_and_z
     let report = sandbox.report("prepared");
     assert_eq!(report["stage"], "Shopify Theme Composer deploy execution");
     assert_eq!(report["status"], "failed");
-    assert_eq!(report["deployment_status"], "not_started");
+    assert_eq!(report["deployment_status"], "failed");
     assert_eq!(report["plan"]["remote_write"], true);
     assert_eq!(report["plan"]["target"]["theme_id"], "42");
     assert_eq!(report["plan"]["deploy_ref"], CONNECTED_HEAD);
-    assert!(
-        report["steps"]
-            .as_array()
-            .expect("report steps")
-            .iter()
-            .all(|step| step["status"] == "skipped")
-    );
+    assert_eq!(report["plan"]["remote_deploy_ref"], CONNECTED_HEAD);
+    assert_eq!(report["plan"]["connected_head_before"], CONNECTED_HEAD);
+    let steps = report["steps"].as_array().expect("report steps");
+    assert_eq!(steps[0]["status"], "passed");
+    assert_eq!(steps[1]["status"], "failed");
+    assert!(steps[2..].iter().all(|step| step["status"] == "skipped"));
     let encoded = serde_json::to_string(&report).expect("encode report for leak assertion");
     assert!(!encoded.contains(ORIGIN_URL));
     assert!(!encoded.contains("head-success-stderr-is-discarded"));
+    assert!(!encoded.contains("ls-remote-success-stderr-is-discarded"));
     assert!(encoded.contains("no remote write was attempted"));
 }
 
