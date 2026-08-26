@@ -1,0 +1,313 @@
+#![cfg(unix)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const BINARY: &str = env!("CARGO_BIN_EXE_shopify-theme-composer");
+const SOURCE_HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const CONNECTED_HEAD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const SOURCE_BRANCH: &str = "main";
+const DEPLOY_BRANCH: &str = "deploy/main/store/default";
+const ORIGIN_URL: &str = "ssh://synthetic@example.invalid/theme.git";
+
+struct Sandbox {
+    _directory: tempfile::TempDir,
+    root: PathBuf,
+    connected: PathBuf,
+    tools: PathBuf,
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        let directory = tempfile::tempdir().expect("create execute CLI sandbox");
+        let root = directory.path().join("project");
+        copy_tree(
+            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/minimal-project"),
+            &root,
+        );
+        let connected = directory.path().join("connected root");
+        let tools = directory.path().join("tools");
+        fs::create_dir(&connected).expect("create connected root");
+        fs::create_dir(&tools).expect("create fake tool directory");
+        write_executable(
+            &tools.join("git"),
+            r#"#!/bin/sh
+set -u
+tool_dir=${0%/*}
+call=$(command cat "$tool_dir/git-count")
+call=$((call + 1))
+printf '%s\n' "$call" > "$tool_dir/git-count"
+{
+  printf 'CALL\t%s' "$call"
+  for argument in "$@"; do printf '\t%s' "$argument"; done
+  printf '\n'
+} >> "$tool_dir/git-log"
+case "$call" in
+  1) printf '%s\n' "$FAKE_SOURCE_HEAD" ;;
+  2) : ;;
+  3) printf 'refs/heads/%s\n' "$FAKE_SOURCE_BRANCH" ;;
+  4) printf '%s\n' "$FAKE_SOURCE_BRANCH" ;;
+  5) printf '%s\n' 'ignored fetch diagnostic' ;;
+  6) printf '%s\n' "$FAKE_SOURCE_HEAD" ;;
+  7) printf '%s\n' "$FAKE_SOURCE_HEAD" ;;
+  8) : ;;
+  9) printf '%s\n' '0 0' ;;
+  10) printf '%s' "$FAKE_ORIGIN_URL" ;;
+  11) printf '%s\n' "$FAKE_ORIGIN_URL" ;;
+  12) printf '%s\n' "$FAKE_DEPLOY_BRANCH" ;;
+  13) : ;;
+  14)
+    printf '%s\n' "$FAKE_CONNECTED_HEAD"
+    printf '%s' 'head-success-stderr-is-discarded' >&2
+    ;;
+  *) printf '%s\n' 'unexpected fake Git invocation' >&2; exit 97 ;;
+esac
+"#,
+        );
+        fs::write(tools.join("git-count"), b"0\n").expect("initialize Git count");
+        fs::write(tools.join("git-log"), b"").expect("initialize Git log");
+        write_executable(
+            &tools.join("shopify"),
+            r#"#!/bin/sh
+set -u
+tool_dir=${0%/*}
+{
+  printf 'CALL'
+  for argument in "$@"; do printf '\t%s' "$argument"; done
+  printf '\n'
+} >> "$tool_dir/shopify-log"
+if [ "$1:$2:$3:$5" != 'theme:list:--store:--json' ]; then
+  printf '%s\n' 'unexpected Shopify invocation' >&2
+  exit 98
+fi
+printf '[{"id":"42","name":"Target Theme","role":"%s"}]\n' "$FAKE_THEME_ROLE"
+"#,
+        );
+        Self {
+            _directory: directory,
+            root,
+            connected,
+            tools,
+        }
+    }
+
+    fn command(&self, run_id: &str) -> Command {
+        let mut path = self.tools.as_os_str().to_owned();
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        let mut command = Command::new(BINARY);
+        command
+            .args([
+                "deploy",
+                "--root",
+                self.root.to_str().expect("UTF-8 project root"),
+                "--store",
+                "alpha-store",
+                "--source-class",
+                SOURCE_BRANCH,
+                "--yes",
+                "--run-id",
+                run_id,
+            ])
+            .env("PATH", path)
+            .env("FAKE_SOURCE_HEAD", SOURCE_HEAD)
+            .env("FAKE_SOURCE_BRANCH", SOURCE_BRANCH)
+            .env("FAKE_DEPLOY_BRANCH", DEPLOY_BRANCH)
+            .env("FAKE_CONNECTED_HEAD", CONNECTED_HEAD)
+            .env("FAKE_ORIGIN_URL", ORIGIN_URL)
+            .env("FAKE_THEME_ROLE", "unpublished");
+        command
+    }
+
+    fn configured_command(&self, run_id: &str) -> Command {
+        let mut command = self.command(run_id);
+        command.args([
+            "--target-theme-id",
+            "42",
+            "--target-connected-branch",
+            DEPLOY_BRANCH,
+            "--connected-root",
+            self.connected.to_str().expect("UTF-8 connected root"),
+        ]);
+        command
+    }
+
+    fn report(&self, run_id: &str) -> serde_json::Value {
+        let path = self
+            .root
+            .join(".runtime/deploy/alpha-store")
+            .join(run_id)
+            .join("reports/deploy.json");
+        serde_json::from_slice(&fs::read(path).expect("read execute report"))
+            .expect("decode execute report")
+    }
+
+    fn git_calls(&self) -> Vec<Vec<String>> {
+        fs::read_to_string(self.tools.join("git-log"))
+            .expect("read Git log")
+            .lines()
+            .map(|line| line.split('\t').map(str::to_owned).collect())
+            .collect()
+    }
+
+    fn shopify_calls(&self) -> Vec<Vec<String>> {
+        fs::read_to_string(self.tools.join("shopify-log"))
+            .map(|body| {
+                body.lines()
+                    .map(|line| line.split('\t').map(str::to_owned).collect())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+fn assert_failed(output: &Output) {
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn missing_selector_and_explicit_branch_stop_before_shopify_and_connected_git() {
+    for (run_id, add_selector, expected_phase) in [
+        ("missing-selector", false, "target-identity-validation"),
+        (
+            "missing-connected-branch",
+            true,
+            "target-connected-branch-validation",
+        ),
+    ] {
+        let sandbox = Sandbox::new();
+        let mut command = sandbox.command(run_id);
+        if add_selector {
+            command.args(["--target-theme-id", "42"]);
+        }
+        let output = command.output().expect("run execute early gate");
+        assert_failed(&output);
+        assert_eq!(sandbox.git_calls().len(), 9);
+        assert!(sandbox.shopify_calls().is_empty());
+        assert_eq!(sandbox.report(run_id)["phase"], expected_phase);
+    }
+}
+
+#[test]
+fn blank_connected_root_and_live_gate_run_list_but_zero_connected_git() {
+    let sandbox = Sandbox::new();
+    let output = sandbox
+        .command("blank-connected-root")
+        .args([
+            "--target-theme-id",
+            "42",
+            "--target-connected-branch",
+            DEPLOY_BRANCH,
+        ])
+        .output()
+        .expect("run blank connected root gate");
+    assert_failed(&output);
+    assert_eq!(sandbox.git_calls().len(), 9);
+    assert_eq!(sandbox.shopify_calls().len(), 1);
+    assert_eq!(
+        sandbox.report("blank-connected-root")["phase"],
+        "connected-repository-identity"
+    );
+
+    let sandbox = Sandbox::new();
+    let output = sandbox
+        .configured_command("live-invalid-mode")
+        .args(["--confirm-live", "42", "--theme-check-mode", "post"])
+        .env("FAKE_THEME_ROLE", "main")
+        .output()
+        .expect("run Live mode gate");
+    assert_failed(&output);
+    assert_eq!(sandbox.git_calls().len(), 9);
+    assert_eq!(sandbox.shopify_calls().len(), 1);
+    assert_eq!(
+        sandbox.report("live-invalid-mode")["phase"],
+        "live-theme-check-gate"
+    );
+}
+
+#[test]
+fn non_live_late_plan_validation_runs_one_list_and_all_five_connected_git_calls() {
+    for (run_id, extra) in [
+        ("invalid-mode", vec!["--theme-check-mode", "invalid"]),
+        (
+            "relative-config",
+            vec!["--theme-check-config", "relative.yml"],
+        ),
+    ] {
+        let sandbox = Sandbox::new();
+        let output = sandbox
+            .configured_command(run_id)
+            .args(extra)
+            .output()
+            .expect("run late Plan validation");
+        assert_failed(&output);
+        assert_eq!(sandbox.git_calls().len(), 14);
+        assert_eq!(sandbox.shopify_calls().len(), 1);
+        assert_eq!(sandbox.report(run_id)["phase"], "plan-validation");
+    }
+}
+
+#[test]
+fn valid_preflight_freezes_remote_plan_but_truthfully_reports_executor_gap_and_zero_write() {
+    let sandbox = Sandbox::new();
+    let output = sandbox
+        .configured_command("prepared")
+        .output()
+        .expect("run prepared execute path");
+    assert_failed(&output);
+    assert_eq!(sandbox.git_calls().len(), 14);
+    let shopify = sandbox.shopify_calls();
+    assert_eq!(
+        shopify,
+        [[
+            "CALL",
+            "theme",
+            "list",
+            "--store",
+            "example.myshopify.com",
+            "--json",
+        ]]
+    );
+    assert!(shopify.iter().flatten().all(|value| value != "publish"));
+
+    let report = sandbox.report("prepared");
+    assert_eq!(report["stage"], "Shopify Theme Composer deploy execution");
+    assert_eq!(report["status"], "failed");
+    assert_eq!(report["deployment_status"], "not_started");
+    assert_eq!(report["plan"]["remote_write"], true);
+    assert_eq!(report["plan"]["target"]["theme_id"], "42");
+    assert_eq!(report["plan"]["deploy_ref"], CONNECTED_HEAD);
+    assert!(
+        report["steps"]
+            .as_array()
+            .expect("report steps")
+            .iter()
+            .all(|step| step["status"] == "skipped")
+    );
+    let encoded = serde_json::to_string(&report).expect("encode report for leak assertion");
+    assert!(!encoded.contains(ORIGIN_URL));
+    assert!(!encoded.contains("head-success-stderr-is-discarded"));
+    assert!(encoded.contains("no remote write was attempted"));
+}
+
+fn write_executable(path: &Path, body: &str) {
+    fs::write(path, body).expect("write fake executable");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+        .expect("make fake executable runnable");
+}
+
+fn copy_tree(source: &Path, destination: &Path) {
+    fs::create_dir_all(destination).expect("create fixture destination");
+    for entry in fs::read_dir(source).expect("read fixture") {
+        let entry = entry.expect("read fixture entry");
+        let target = destination.join(entry.file_name());
+        if entry.file_type().expect("fixture type").is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).expect("copy fixture file");
+        }
+    }
+}

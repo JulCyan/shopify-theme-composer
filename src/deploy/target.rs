@@ -231,6 +231,43 @@ pub fn resolve_shopify_target_with_runner<Runner: ThemeListRunner>(
     }
 }
 
+pub fn revalidate_shopify_target(
+    requested: &RequestedTarget,
+    frozen: &Target,
+    context: &TargetProcessContext,
+) -> Result<(), TargetError> {
+    revalidate_shopify_target_with_runner(requested, frozen, context, &mut SystemThemeListRunner)
+}
+
+pub fn revalidate_shopify_target_with_runner<Runner: ThemeListRunner>(
+    requested: &RequestedTarget,
+    frozen: &Target,
+    context: &TargetProcessContext,
+    runner: &mut Runner,
+) -> Result<(), TargetError> {
+    let (resolution, current) = resolve_shopify_target_with_runner(requested, context, runner);
+    if resolution.status != ResolutionStatus::Resolved {
+        return Err(TargetError::new(format!(
+            "Shopify target revalidation failed: {}; verify the target and retry",
+            resolution.summary
+        )));
+    }
+    let Some(current) = current else {
+        return Err(TargetError::new(
+            "Shopify target revalidation failed: resolved target is missing; verify the target and retry",
+        ));
+    };
+    if current.theme_id != frozen.theme_id
+        || current.role != frozen.role
+        || current.connected_branch != frozen.connected_branch
+    {
+        return Err(TargetError::new(
+            "Shopify target changed after planning; inspect the current target and retry",
+        ));
+    }
+    Ok(())
+}
+
 pub fn resolve_theme_list_output(
     requested: &RequestedTarget,
     output: &[u8],
@@ -596,7 +633,7 @@ fn title_words(value: &str) -> String {
         .join(" ")
 }
 
-fn is_live_role(role: &str) -> bool {
+pub fn is_live_role(role: &str) -> bool {
     let normalized = trim_space(role)
         .chars()
         .map(simple_lower)

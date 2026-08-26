@@ -2,6 +2,7 @@ use shopify_theme_composer::deploy::target::{
     RequestOptions, ResolutionStatus, TargetProcessContext, ThemeListProcessError, ThemeListRunner,
     new_requested_target, parse_theme_list_output, resolve_shopify_target,
     resolve_shopify_target_with_runner, resolve_theme_list_output,
+    revalidate_shopify_target_with_runner,
 };
 
 fn requested_target() -> shopify_theme_composer::deploy::target::RequestedTarget {
@@ -233,6 +234,64 @@ fn successful_runner_output_flows_to_selector_without_structured_process_fields(
             "connected branch declared from request\"}"
         )
     );
+}
+
+#[test]
+fn push_preflight_revalidation_ignores_name_but_rejects_id_role_or_declared_branch_drift() {
+    let request = requested_target();
+    let (_, frozen) = resolve_theme_list_output(
+        &request,
+        br#"[{"id":"42","name":"Frozen Name","role":"unpublished"}]"#,
+    );
+    let frozen = frozen.expect("freeze initial target");
+
+    let mut renamed = FakeRunner {
+        calls: Vec::new(),
+        result: Some(FakeResult::Output(
+            br#"[{"id":"42","name":"Renamed Theme","role":"unpublished"}]"#.to_vec(),
+        )),
+    };
+    revalidate_shopify_target_with_runner(
+        &request,
+        &frozen,
+        &TargetProcessContext::background(),
+        &mut renamed,
+    )
+    .expect("theme name is not part of push-preflight identity");
+
+    let cases = [
+        (
+            frozen.clone(),
+            br#"[{"id":"43","name":"Renamed Theme","role":"unpublished"}]"#.as_slice(),
+        ),
+        (
+            frozen.clone(),
+            br#"[{"id":"42","name":"Renamed Theme","role":"development"}]"#.as_slice(),
+        ),
+        (
+            {
+                let mut drifted = frozen.clone();
+                drifted.connected_branch = "deploy/config/store/other".to_owned();
+                drifted
+            },
+            br#"[{"id":"42","name":"Renamed Theme","role":"unpublished"}]"#.as_slice(),
+        ),
+    ];
+    for (frozen, output) in cases {
+        let mut runner = FakeRunner {
+            calls: Vec::new(),
+            result: Some(FakeResult::Output(output.to_vec())),
+        };
+        let error = revalidate_shopify_target_with_runner(
+            &request,
+            &frozen,
+            &TargetProcessContext::background(),
+            &mut runner,
+        )
+        .expect_err("target drift must stop before push");
+        assert!(error.to_string().contains("Shopify target"));
+        assert_eq!(runner.calls, ["example.myshopify.com"]);
+    }
 }
 
 #[test]
