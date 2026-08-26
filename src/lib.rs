@@ -2,6 +2,7 @@
 
 pub mod cli;
 pub mod composition;
+pub mod deploy;
 pub mod dev;
 pub mod evidence;
 pub mod external;
