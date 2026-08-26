@@ -8,8 +8,8 @@ use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use serde::Serialize;
-use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::composition::tree::{TreeKind, freeze_tree};
@@ -20,7 +20,7 @@ use super::options::{
     DeployOptionError, ParsedFlagToken, bool_value, parse_flag_token, scalar_value, string_value,
 };
 use super::orchestrate::{DeployError, display_error, finish_runtime, join_optional_error};
-use super::runtime::Run;
+use super::runtime::{Run, replace_lone_surrogate_escapes};
 use super::source::{BeginRunOptions, begin_runtime, with_runtime_path_limitation};
 use super::unicode15::{equal_fold_ascii_key, is_space, trim_space};
 
@@ -297,6 +297,209 @@ impl LineageReport {
             error: None,
         }
     }
+}
+
+impl<'de> Deserialize<'de> for LineageReport {
+    fn deserialize<DeserializerType>(
+        deserializer: DeserializerType,
+    ) -> Result<Self, DeserializerType::Error>
+    where
+        DeserializerType: Deserializer<'de>,
+    {
+        struct LineageReportVisitor;
+
+        impl<'de> Visitor<'de> for LineageReportVisitor {
+            type Value = LineageReport;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a deploy lineage report object")
+            }
+
+            fn visit_map<Access>(self, mut access: Access) -> Result<Self::Value, Access::Error>
+            where
+                Access: MapAccess<'de>,
+            {
+                let mut report = LineageReport {
+                    stage: String::new(),
+                    store: String::new(),
+                    dist_root: String::new(),
+                    connected_root: String::new(),
+                    expected_branch: String::new(),
+                    current_branch: String::new(),
+                    parent_commit: String::new(),
+                    readback_base: String::new(),
+                    artifact_commit: None,
+                    artifact_root_sha256: String::new(),
+                    source_commit: String::new(),
+                    outcome: None,
+                    lineage_commit: None,
+                    deploy_commit: None,
+                    merge_command: None,
+                    conflict_paths: None,
+                    conflict_paths_withheld: None,
+                    readback_paths: None,
+                    readback_paths_withheld: None,
+                    continue_command: None,
+                    abort_command: None,
+                    remote_write: false,
+                    cannot_claim: None,
+                    error: None,
+                };
+                while let Some(key) = access.next_key::<String>()? {
+                    if equal_fold_ascii_key(&key, "stage") {
+                        assign_null_noop(&mut report.stage, &mut access)?;
+                    } else if equal_fold_ascii_key(&key, "store") {
+                        assign_null_noop(&mut report.store, &mut access)?;
+                    } else if equal_fold_ascii_key(&key, "dist_root") {
+                        assign_null_noop(&mut report.dist_root, &mut access)?;
+                    } else if equal_fold_ascii_key(&key, "connected_root") {
+                        assign_null_noop(&mut report.connected_root, &mut access)?;
+                    } else if equal_fold_ascii_key(&key, "expected_branch") {
+                        assign_null_noop(&mut report.expected_branch, &mut access)?;
+                    } else if equal_fold_ascii_key(&key, "current_branch") {
+                        assign_null_noop(&mut report.current_branch, &mut access)?;
+                    } else if equal_fold_ascii_key(&key, "parent_commit") {
+                        assign_null_noop(&mut report.parent_commit, &mut access)?;
+                    } else if equal_fold_ascii_key(&key, "readback_base") {
+                        assign_null_noop(&mut report.readback_base, &mut access)?;
+                    } else if equal_fold_ascii_key(&key, "artifact_commit") {
+                        assign_optional_string_null_noop(&mut report.artifact_commit, &mut access)?;
+                    } else if equal_fold_ascii_key(&key, "artifact_root_sha256") {
+                        assign_null_noop(&mut report.artifact_root_sha256, &mut access)?;
+                    } else if equal_fold_ascii_key(&key, "source_commit") {
+                        assign_null_noop(&mut report.source_commit, &mut access)?;
+                    } else if equal_fold_ascii_key(&key, "outcome") {
+                        if let Some(value) = access.next_value::<NullNoop<String>>()?.0 {
+                            report.outcome = Some(match value.as_str() {
+                                "merged" => LineageOutcome::Merged,
+                                "reused" => LineageOutcome::Reused,
+                                _ => return Err(de::Error::custom("lineage outcome is invalid")),
+                            });
+                        }
+                    } else if equal_fold_ascii_key(&key, "lineage_commit") {
+                        assign_optional_string_null_noop(&mut report.lineage_commit, &mut access)?;
+                    } else if equal_fold_ascii_key(&key, "deploy_commit") {
+                        assign_optional_string_null_noop(&mut report.deploy_commit, &mut access)?;
+                    } else if equal_fold_ascii_key(&key, "merge_command") {
+                        report.merge_command = access.next_value::<Option<Vec<String>>>()?;
+                    } else if equal_fold_ascii_key(&key, "conflict_paths") {
+                        report.conflict_paths = access.next_value::<Option<Vec<String>>>()?;
+                    } else if equal_fold_ascii_key(&key, "conflict_paths_withheld") {
+                        assign_optional_bool_null_noop(
+                            &mut report.conflict_paths_withheld,
+                            &mut access,
+                        )?;
+                    } else if equal_fold_ascii_key(&key, "readback_paths") {
+                        report.readback_paths = access.next_value::<Option<Vec<String>>>()?;
+                    } else if equal_fold_ascii_key(&key, "readback_paths_withheld") {
+                        assign_optional_bool_null_noop(
+                            &mut report.readback_paths_withheld,
+                            &mut access,
+                        )?;
+                    } else if equal_fold_ascii_key(&key, "continue_command") {
+                        report.continue_command = access.next_value::<Option<Vec<String>>>()?;
+                    } else if equal_fold_ascii_key(&key, "abort_command") {
+                        report.abort_command = access.next_value::<Option<Vec<String>>>()?;
+                    } else if equal_fold_ascii_key(&key, "remote_write") {
+                        assign_null_noop(&mut report.remote_write, &mut access)?;
+                    } else if equal_fold_ascii_key(&key, "cannot_claim") {
+                        report.cannot_claim = access.next_value::<Option<Vec<String>>>()?;
+                    } else if equal_fold_ascii_key(&key, "error") {
+                        assign_optional_string_null_noop(&mut report.error, &mut access)?;
+                    } else {
+                        return Err(de::Error::unknown_field(
+                            &key,
+                            &[
+                                "stage",
+                                "store",
+                                "dist_root",
+                                "connected_root",
+                                "expected_branch",
+                                "current_branch",
+                                "parent_commit",
+                                "readback_base",
+                                "artifact_commit",
+                                "artifact_root_sha256",
+                                "source_commit",
+                                "outcome",
+                                "lineage_commit",
+                                "deploy_commit",
+                                "merge_command",
+                                "conflict_paths",
+                                "conflict_paths_withheld",
+                                "readback_paths",
+                                "readback_paths_withheld",
+                                "continue_command",
+                                "abort_command",
+                                "remote_write",
+                                "cannot_claim",
+                                "error",
+                            ],
+                        ));
+                    }
+                }
+                Ok(report)
+            }
+        }
+
+        deserializer.deserialize_map(LineageReportVisitor)
+    }
+}
+
+struct NullNoop<Value>(Option<Value>);
+
+impl<'de, Value> Deserialize<'de> for NullNoop<Value>
+where
+    Value: Deserialize<'de>,
+{
+    fn deserialize<DeserializerType>(
+        deserializer: DeserializerType,
+    ) -> Result<Self, DeserializerType::Error>
+    where
+        DeserializerType: Deserializer<'de>,
+    {
+        Option::<Value>::deserialize(deserializer).map(Self)
+    }
+}
+
+fn assign_null_noop<'de, Value, Access>(
+    target: &mut Value,
+    access: &mut Access,
+) -> Result<(), Access::Error>
+where
+    Value: Deserialize<'de>,
+    Access: MapAccess<'de>,
+{
+    if let Some(value) = access.next_value::<NullNoop<Value>>()?.0 {
+        *target = value;
+    }
+    Ok(())
+}
+
+fn assign_optional_string_null_noop<'de, Access>(
+    target: &mut Option<String>,
+    access: &mut Access,
+) -> Result<(), Access::Error>
+where
+    Access: MapAccess<'de>,
+{
+    if let Some(value) = access.next_value::<NullNoop<String>>()?.0 {
+        *target = Some(value);
+    }
+    Ok(())
+}
+
+fn assign_optional_bool_null_noop<'de, Access>(
+    target: &mut Option<bool>,
+    access: &mut Access,
+) -> Result<(), Access::Error>
+where
+    Access: MapAccess<'de>,
+{
+    if let Some(value) = access.next_value::<NullNoop<bool>>()?.0 {
+        *target = Some(value);
+    }
+    Ok(())
 }
 
 fn safe_store_projection(value: &str) -> String {
@@ -884,6 +1087,23 @@ fn run_git_combined<Runner: GitRunner>(
         .map_err(|error| DeployError::with_exit_code(error.to_string(), error.exit_code))
 }
 
+fn run_git_workflow_combined<Runner: GitRunner>(
+    session: &mut GitSession<Runner>,
+    root: &Path,
+    arguments: impl IntoIterator<Item = OsString>,
+) -> Result<Vec<u8>, DeployError> {
+    session
+        .runner
+        .run(GitCall {
+            root: root.to_path_buf(),
+            arguments: arguments.into_iter().collect(),
+            environment: session.parent_environment.clone(),
+            stdin: None,
+            family: GitFamily::CombinedOutput,
+        })
+        .map_err(|error| DeployError::with_exit_code(error.to_string(), error.exit_code))
+}
+
 fn parent_environment() -> Vec<OsString> {
     std::env::vars_os()
         .map(|(key, value)| join_environment_entry(&key, &value))
@@ -1344,6 +1564,287 @@ pub struct DeployMerge {
     pub branch: String,
     pub source: String,
     pub bootstrap: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LineageConsumerOptions {
+    pub root: PathBuf,
+    pub connected_root: PathBuf,
+    pub store: String,
+    pub run_id: String,
+    pub dist_root: PathBuf,
+    pub expected_branch: String,
+    pub expected_parent: String,
+    pub readback_base: String,
+    pub source_commit: String,
+    pub artifact_root_sha256: String,
+}
+
+pub trait LineageGovernanceBoundary {
+    fn inspect_deploy_merge(
+        &mut self,
+        root: &Path,
+        commit: &str,
+    ) -> Result<Option<DeployMerge>, DeployError>;
+
+    fn commit_parents(&mut self, root: &Path, commit: &str) -> Result<Vec<String>, DeployError>;
+
+    fn first_parent_history(&mut self, root: &Path, head: &str)
+    -> Result<Vec<String>, DeployError>;
+}
+
+pub fn read_lineage_runtime_report(
+    root: &Path,
+    store: &str,
+    run_id: &str,
+) -> Result<LineageReport, DeployError> {
+    read_lineage_runtime_report_with_hook(root, store, run_id, |_| {})
+}
+
+fn read_lineage_runtime_report_with_hook(
+    root: &Path,
+    store: &str,
+    run_id: &str,
+    after_artifact_validation: impl FnOnce(&Path),
+) -> Result<LineageReport, DeployError> {
+    let run = Run::load(root, CAPABILITY, store, run_id).map_err(display_error)?;
+    if run.status() != "succeeded" || run.source_worktree_dirty() || run.source_detached() {
+        return Err(DeployError::new(
+            "deploy lineage runtime is not succeeded, clean, and attached",
+        ));
+    }
+    run.validate_artifacts().map_err(display_error)?;
+
+    let report_path = format!("reports/{REPORT_NAME}");
+    let report = run
+        .artifacts()
+        .iter()
+        .find(|artifact| artifact.path() == report_path)
+        .ok_or_else(|| DeployError::new("deploy lineage runtime report is not registered"))?;
+    if report.role() != "report"
+        || report.evidence_eligibility() != "feature-evidence"
+        || report.sensitivity() != "passed"
+        || report.content_type() != "application/json"
+        || !full_sha256(report.sha256())
+        || report.size_bytes() < 0
+    {
+        return Err(DeployError::new(
+            "deploy lineage runtime report metadata is invalid",
+        ));
+    }
+    let final_report_path = run.path().join(&report_path);
+    after_artifact_validation(&final_report_path);
+    let bytes = fs::read(final_report_path)
+        .map_err(|_| DeployError::new("read deploy lineage runtime report"))?;
+    decode_lineage_report(&bytes)
+}
+
+fn decode_lineage_report(bytes: &[u8]) -> Result<LineageReport, DeployError> {
+    let decoded = String::from_utf8_lossy(bytes);
+    let decoded = replace_lone_surrogate_escapes(&decoded);
+    let mut deserializer = serde_json::Deserializer::from_str(&decoded);
+    let report = LineageReport::deserialize(&mut deserializer)
+        .map_err(|_| DeployError::new("decode deploy lineage runtime report"))?;
+    deserializer
+        .end()
+        .map_err(|_| DeployError::new("decode deploy lineage runtime report"))?;
+    Ok(report)
+}
+
+pub fn consume_lineage_runtime_report(
+    options: &LineageConsumerOptions,
+) -> Result<LineageReport, DeployError> {
+    let report = read_lineage_runtime_report(&options.root, &options.store, &options.run_id)?;
+    let mut boundary = SystemLineageGovernanceBoundary::default();
+    validate_lineage_report(options, report, &mut boundary)
+}
+
+pub fn validate_lineage_report(
+    options: &LineageConsumerOptions,
+    report: LineageReport,
+    boundary: &mut impl LineageGovernanceBoundary,
+) -> Result<LineageReport, DeployError> {
+    validate_lineage_consumer_options(options)?;
+    let expected_dist = rooted_absolute(&options.root, &options.dist_root)
+        .map_err(|_| DeployError::new("resolve expected lineage dist root"))?;
+    let reported_dist = rooted_absolute(&options.root, Path::new(&report.dist_root))
+        .map_err(|_| DeployError::new("resolve reported lineage dist root"))?;
+    if report.store != options.store
+        || reported_dist != expected_dist
+        || report.current_branch != options.expected_branch
+        || report.remote_write
+        || report.artifact_root_sha256 != options.artifact_root_sha256
+        || report.parent_commit != options.expected_parent
+        || report.readback_base != options.readback_base
+        || report.source_commit != options.source_commit
+    {
+        return Err(DeployError::new(
+            "deploy lineage report does not match the frozen workflow authority",
+        ));
+    }
+
+    let artifact_commit = report
+        .artifact_commit
+        .as_deref()
+        .filter(|value| full_sha(value))
+        .ok_or_else(|| DeployError::new("deploy lineage artifact commit is invalid"))?;
+    let lineage_commit = report
+        .lineage_commit
+        .as_deref()
+        .filter(|value| full_sha(value))
+        .ok_or_else(|| DeployError::new("deploy lineage commit is invalid"))?;
+    let deploy_commit = report
+        .deploy_commit
+        .as_deref()
+        .filter(|value| full_sha(value))
+        .ok_or_else(|| DeployError::new("deploy lineage deploy commit is invalid"))?;
+    let outcome = report
+        .outcome
+        .ok_or_else(|| DeployError::new("deploy lineage outcome is absent"))?;
+
+    let inspected = boundary
+        .inspect_deploy_merge(&options.connected_root, lineage_commit)?
+        .ok_or_else(|| DeployError::new("deploy lineage commit is not governed"))?;
+    if inspected.commit != lineage_commit
+        || inspected.artifact.commit != artifact_commit
+        || inspected.artifact.store != options.store
+        || inspected.artifact.source != options.source_commit
+        || inspected.artifact.root_sha256 != options.artifact_root_sha256
+        || inspected.store != options.store
+        || inspected.branch != options.expected_branch
+        || inspected.source != options.source_commit
+        || inspected.bootstrap
+    {
+        return Err(DeployError::new(
+            "governed deploy lineage does not match the frozen workflow authority",
+        ));
+    }
+    let parents = boundary.commit_parents(&options.connected_root, lineage_commit)?;
+    if parents
+        != [
+            inspected.first_parent.clone(),
+            inspected.artifact.commit.clone(),
+        ]
+    {
+        return Err(DeployError::new(
+            "governed deploy lineage parent identities are invalid",
+        ));
+    }
+
+    match outcome {
+        LineageOutcome::Merged => {
+            if deploy_commit != lineage_commit || inspected.first_parent != options.expected_parent
+            {
+                return Err(DeployError::new(
+                    "merged deploy lineage does not match its frozen parent",
+                ));
+            }
+        }
+        LineageOutcome::Reused => {
+            if deploy_commit != options.expected_parent {
+                return Err(DeployError::new(
+                    "reused deploy lineage does not preserve the frozen deploy parent",
+                ));
+            }
+            let history = boundary.first_parent_history(&options.connected_root, deploy_commit)?;
+            if !history.iter().any(|commit| commit == lineage_commit) {
+                return Err(DeployError::new(
+                    "reused deploy lineage is absent from deploy first-parent history",
+                ));
+            }
+        }
+    }
+
+    let paths = report
+        .readback_paths
+        .as_ref()
+        .filter(|paths| !paths.is_empty())
+        .ok_or_else(|| DeployError::new("deploy lineage readback paths are empty"))?;
+    if report.readback_paths_withheld == Some(true)
+        || paths
+            .iter()
+            .any(|path| project_safe_theme_path(path.as_bytes()).as_deref() != Some(path.as_str()))
+    {
+        return Err(DeployError::new(
+            "deploy lineage readback path authority is unsafe or incomplete",
+        ));
+    }
+    Ok(report)
+}
+
+fn validate_lineage_consumer_options(options: &LineageConsumerOptions) -> Result<(), DeployError> {
+    if !safe_segment(&options.store)
+        || trim_space(&options.expected_branch).is_empty()
+        || !full_sha(&options.expected_parent)
+        || !full_sha(&options.readback_base)
+        || !full_sha(&options.source_commit)
+        || !full_sha256(&options.artifact_root_sha256)
+    {
+        return Err(DeployError::new(
+            "deploy lineage consumer authority is invalid",
+        ));
+    }
+    Ok(())
+}
+
+struct SystemLineageGovernanceBoundary {
+    session: GitSession<SystemGitRunner>,
+}
+
+impl Default for SystemLineageGovernanceBoundary {
+    fn default() -> Self {
+        Self {
+            session: GitSession::new(SystemGitRunner, parent_environment()),
+        }
+    }
+}
+
+impl LineageGovernanceBoundary for SystemLineageGovernanceBoundary {
+    fn inspect_deploy_merge(
+        &mut self,
+        root: &Path,
+        commit: &str,
+    ) -> Result<Option<DeployMerge>, DeployError> {
+        let mut inspector = Inspector::new(root, &mut self.session);
+        let (lineage, _declared) = inspector.inspect_deploy_merge(commit)?;
+        Ok(lineage)
+    }
+
+    fn commit_parents(&mut self, root: &Path, commit: &str) -> Result<Vec<String>, DeployError> {
+        commit_parents(&mut self.session, root, commit)
+    }
+
+    fn first_parent_history(
+        &mut self,
+        root: &Path,
+        head: &str,
+    ) -> Result<Vec<String>, DeployError> {
+        if !full_sha(head) {
+            return Err(DeployError::new(
+                "deploy first-parent history identity is invalid",
+            ));
+        }
+        let output = run_git_workflow_combined(
+            &mut self.session,
+            root,
+            [
+                OsString::from("rev-list"),
+                OsString::from("--first-parent"),
+                OsString::from(head),
+            ],
+        )?;
+        let output = trim_go_output(&output);
+        let commits = unicode_fields(&output)
+            .into_iter()
+            .map(ToOwned::to_owned)
+            .collect::<Vec<_>>();
+        if commits.iter().any(|commit| !full_sha(commit)) {
+            return Err(DeployError::new(
+                "deploy first-parent history identity is invalid",
+            ));
+        }
+        Ok(commits)
+    }
 }
 
 #[derive(Clone)]
@@ -2938,6 +3439,82 @@ mod inspector_contract_tests {
             "templates/item.jſon".as_bytes()
         ));
         assert!(!raw_extension_equal_fold_json(b"templates/item.js0n"));
+    }
+
+    #[test]
+    fn lineage_report_decoder_uses_go_key_fold_duplicate_null_and_replacement_semantics() {
+        let folded = decode_lineage_report(
+            "{\"ſtage\":\"first\",\"stage\":null,\"stage\":\"last\",\"remote_write\":true,\"remote_write\":null,\"readback_paths\":[\"layout/theme.liquid\"],\"readback_paths\":null}"
+                .as_bytes(),
+        )
+        .expect("decode folded duplicate report fields");
+        assert_eq!(folded.stage, "last");
+        assert!(folded.remote_write);
+        assert!(folded.readback_paths.is_none());
+
+        let mut invalid_utf8 = b"{\"stage\":\"before ".to_vec();
+        invalid_utf8.push(0xff);
+        invalid_utf8.extend_from_slice(b" after\",\"error\":\"\\ud800\"}");
+        let replaced = decode_lineage_report(&invalid_utf8).expect("decode Go replacement strings");
+        assert_eq!(replaced.stage, "before \u{fffd} after");
+        assert_eq!(replaced.error.as_deref(), Some("\u{fffd}"));
+
+        for invalid in [
+            br#"{"unknown":true}"#.as_slice(),
+            br#"{"stage":1,"stage":"valid"}"#.as_slice(),
+            br#"{"stage":"valid","stage":1}"#.as_slice(),
+            br#"{"stage":"valid"} {"stage":"second"}"#.as_slice(),
+        ] {
+            assert!(decode_lineage_report(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn runtime_report_final_read_is_not_identity_bound_to_prior_artifact_validation() {
+        use crate::deploy::runtime::{
+            ArtifactOptions, ArtifactRole, ContentType, EvidenceEligibility, RunOptions, RunStatus,
+            Sensitivity,
+        };
+
+        let fixture = tempfile::tempdir().expect("create runtime report race fixture");
+        fs::write(
+            fixture.path().join("stores-config.yaml"),
+            "meta:\n  version: 1\ndefaults:\n  sourcePath: src\n  runtimePath: .runtime/theme\n  distPath: dist\nstores:\n  - id: alpha-store\n    label: Alpha Store\n    shopifyStore: example.myshopify.com\n    enabled: true\n    golden: true\n    overlayPath: stores/alpha-store\n    rolloutStatus: baseline-imported\n",
+        )
+        .expect("write synthetic registry");
+        let mut run = Run::create(RunOptions {
+            root: fixture.path().to_path_buf(),
+            capability: CAPABILITY.to_owned(),
+            store_id: "alpha-store".to_owned(),
+            run_id: "identity-window".to_owned(),
+            source_commit: SOURCE.to_owned(),
+            source_worktree_dirty: false,
+            source_detached: false,
+            remote_write: false,
+        })
+        .expect("create lineage runtime");
+        run.write_artifact(
+            "reports/deploy-lineage.json",
+            ArtifactOptions {
+                role: ArtifactRole::Report,
+                evidence_eligibility: EvidenceEligibility::FeatureEvidence,
+                sensitivity: Sensitivity::Passed,
+                content_type: ContentType::ApplicationJson,
+            },
+            br#"{"stage":"registered"}"#,
+        )
+        .expect("write registered report");
+        run.finish(RunStatus::Succeeded, Vec::new(), None)
+            .expect("finish lineage runtime");
+
+        let loaded = read_lineage_runtime_report_with_hook(
+            fixture.path(),
+            "alpha-store",
+            "identity-window",
+            |path| fs::write(path, br#"{"stage":"replacement"}"#).expect("replace final report"),
+        )
+        .expect("final plain read observes replacement bytes");
+        assert_eq!(loaded.stage, "replacement");
     }
 
     #[test]
