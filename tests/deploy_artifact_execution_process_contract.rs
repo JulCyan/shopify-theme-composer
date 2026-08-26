@@ -3,11 +3,13 @@
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use sha2::{Digest, Sha256};
+use shopify_theme_composer::composition::tree::{TreeKind, freeze_tree};
 use shopify_theme_composer::deploy::connected::{
     ConnectedGitCall, ConnectedGitRunner, ConnectedProcessError,
 };
@@ -17,6 +19,9 @@ use shopify_theme_composer::deploy::execution::{
     SystemExecutionProcessRunner,
 };
 use shopify_theme_composer::deploy::plan::{Plan, Step, StepId, ThemeCheckMode};
+use shopify_theme_composer::deploy::source_gate::{
+    HeadIdentityKind, SourceBranchGate, SourceBranchGateStatus,
+};
 use shopify_theme_composer::deploy::sync::{SyncGitCall, SyncGitOutput, SyncGitRunner};
 use shopify_theme_composer::deploy::target::{
     RequestedTarget, Resolution, ResolutionStatus, Target,
@@ -253,6 +258,178 @@ fn artifact_internal_failures_use_exact_phase_and_empty_domain_evidence() {
     );
 }
 
+#[test]
+fn lineage_command_uses_same_generic_boundary_and_withholds_nonzero_output() {
+    let run_id = "lineage-command-failure";
+    let (_temporary, root, plan) = produced_artifact_fixture(run_id);
+    let lineage = lineage_step(&plan);
+    let process = RecordingProcessRunner {
+        calls: Vec::new(),
+        outputs: VecDeque::from([
+            ExecutionProcessOutput::success(b"ignored artifact child output\n".to_vec()),
+            ExecutionProcessOutput::failed(
+                ExecutionProcessError::Nonzero(Some(23)),
+                b"synthetic-lineage-credential-sentinel\n".to_vec(),
+            ),
+        ]),
+    };
+    let mut adapter = SystemExecutionAdapter::with_runners(root.clone(), NoGitRunner, process);
+    let (artifact_result, artifact_error) = adapter.run_step(&plan.steps[0], &plan);
+    assert_eq!(artifact_error, None);
+    assert!(artifact_result.artifact_report.is_some());
+
+    let (result, error) = adapter.run_step(&lineage, &plan);
+
+    let error = error.expect("lineage child failure");
+    assert_eq!(error.exit_code(), 23);
+    assert_eq!(
+        result.summary,
+        "step artifact-lineage-merge failed during command"
+    );
+    assert_eq!(
+        result.evidence,
+        Some(serde_json::json!({
+            "exit_status": 23,
+            "failure_phase": "command",
+            "process_category": "nonzero",
+        }))
+    );
+    assert!(
+        !error
+            .to_string()
+            .contains("synthetic-lineage-credential-sentinel")
+    );
+    assert_eq!(adapter.process_runner().calls.len(), 2);
+    assert_eq!(adapter.process_runner().calls[1].cwd, Some(root));
+    assert_eq!(
+        adapter.process_runner().calls[1]
+            .command
+            .iter()
+            .map(|argument| argument.to_string_lossy())
+            .collect::<Vec<_>>(),
+        lineage.command
+    );
+}
+
+#[test]
+fn lineage_success_consumes_runtime_and_revalidates_governed_commits() {
+    let run_id = "lineage-execution-success";
+    let (_temporary, root, plan, lineage) = produced_lineage_fixture(run_id);
+    let process = RecordingProcessRunner {
+        calls: Vec::new(),
+        outputs: VecDeque::from([
+            ExecutionProcessOutput::success(b"ignored artifact child output\n".to_vec()),
+            ExecutionProcessOutput::success(b"ignored lineage child output\n".to_vec()),
+        ]),
+    };
+    let mut adapter = SystemExecutionAdapter::with_runners(root.clone(), NoGitRunner, process);
+    let (artifact_result, artifact_error) = adapter.run_step(&plan.steps[0], &plan);
+    assert_eq!(artifact_error, None);
+    assert!(artifact_result.artifact_report.is_some());
+
+    let (result, error) = adapter.run_step(&lineage, &plan);
+
+    assert_eq!(error, None);
+    assert_eq!(result.summary, "Governed artifact lineage validated");
+    let report = result.lineage_report.expect("typed lineage report");
+    assert_eq!(report.store, "alpha-store");
+    assert_eq!(report.current_branch, plan.deploy_branch);
+    assert_eq!(report.parent_commit, plan.deploy_ref);
+    assert_eq!(report.readback_base, plan.remote_deploy_ref);
+    assert!(report.deploy_commit.as_deref().is_some_and(full_sha));
+    assert!(report.lineage_commit.as_deref().is_some_and(full_sha));
+    assert!(report.artifact_commit.as_deref().is_some_and(full_sha));
+    assert_eq!(result.deploy_commit, report.deploy_commit);
+    assert_eq!(result.artifact_commit, report.artifact_commit);
+    assert_eq!(result.lineage_commit, report.lineage_commit);
+    assert_eq!(result.lineage_outcome, report.outcome);
+    assert_eq!(
+        result.readback_paths,
+        report.readback_paths.clone().unwrap()
+    );
+    let evidence = result
+        .evidence
+        .as_ref()
+        .and_then(serde_json::Value::as_object)
+        .expect("lineage evidence");
+    assert_eq!(
+        evidence.keys().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "artifact_commit",
+            "artifact_root_sha256",
+            "deploy_commit",
+            "lineage_commit",
+            "outcome",
+            "parent_commit",
+            "readback_base",
+            "readback_paths",
+            "readback_paths_withheld",
+            "source_commit",
+        ]
+    );
+    assert_eq!(evidence["readback_paths_withheld"], false);
+    let encoded = serde_json::to_string(&result.evidence).expect("encode lineage evidence");
+    assert!(!encoded.contains("ignored lineage child output"));
+}
+
+#[test]
+fn lineage_consumer_failures_keep_empty_domain_evidence_and_exact_phase() {
+    let (_temporary, root, plan, lineage) = produced_lineage_fixture("lineage-status");
+    rewrite_lineage_manifest(&root, "lineage-status", |manifest| {
+        manifest["status"] = serde_json::json!("failed");
+        manifest["error"] = serde_json::json!("synthetic-lineage-runtime-sentinel");
+    });
+    assert_lineage_internal_failure(
+        run_recorded_lineage(&root, &plan, &lineage),
+        "runtime-report-load",
+        "validation",
+        "synthetic-lineage-runtime-sentinel",
+    );
+
+    let (_temporary, root, plan, lineage) = produced_lineage_fixture("lineage-decode");
+    let invalid = b"{synthetic-lineage-decode-sentinel";
+    rewrite_lineage_report(&root, "lineage-decode", invalid);
+    assert_lineage_internal_failure(
+        run_recorded_lineage(&root, &plan, &lineage),
+        "report-decode",
+        "decode",
+        "synthetic-lineage-decode-sentinel",
+    );
+
+    let (_temporary, root, plan, lineage) = produced_lineage_fixture("lineage-binding");
+    mutate_lineage_report(&root, "lineage-binding", |report| {
+        report["parent_commit"] = serde_json::json!("e".repeat(40));
+    });
+    assert_lineage_internal_failure(
+        run_recorded_lineage(&root, &plan, &lineage),
+        "report-binding",
+        "validation",
+        &"e".repeat(40),
+    );
+
+    let (_temporary, root, plan, lineage) = produced_lineage_fixture("lineage-governed");
+    mutate_lineage_report(&root, "lineage-governed", |report| {
+        report["lineage_commit"] = serde_json::json!("e".repeat(40));
+    });
+    assert_lineage_internal_failure(
+        run_recorded_lineage(&root, &plan, &lineage),
+        "governed-commit-validation",
+        "validation",
+        &"e".repeat(40),
+    );
+
+    let (_temporary, root, plan, lineage) = produced_lineage_fixture("lineage-paths");
+    mutate_lineage_report(&root, "lineage-paths", |report| {
+        report["readback_paths"] = serde_json::json!([]);
+    });
+    assert_lineage_internal_failure(
+        run_recorded_lineage(&root, &plan, &lineage),
+        "readback-path-authority",
+        "validation",
+        "layout/theme.liquid",
+    );
+}
+
 fn produced_artifact_fixture(run_id: &str) -> (tempfile::TempDir, PathBuf, Plan) {
     let temporary = tempfile::tempdir().expect("create artifact fixture");
     let root = temporary.path().join("project");
@@ -284,8 +461,61 @@ fn produced_artifact_fixture(run_id: &str) -> (tempfile::TempDir, PathBuf, Plan)
         "{}",
         String::from_utf8_lossy(&producer.stderr)
     );
-    let plan = artifact_plan(&root, run_id);
+    let source_head = git_stdout(&root, &["rev-parse", "HEAD"]);
+    let source_branch = git_stdout(&root, &["branch", "--show-current"]);
+    let mut plan = artifact_plan(&root, run_id);
+    plan.source_branch_gate = Some(SourceBranchGate {
+        expected_branch: source_branch.clone(),
+        current_branch: Some(source_branch.clone()),
+        current_branch_matched: true,
+        origin_ref: format!("origin/{source_branch}"),
+        head: Some(source_head.clone()),
+        origin_head: Some(source_head),
+        head_identity_kind: HeadIdentityKind::CanonicalPair,
+        head_matches_origin: true,
+        worktree_clean: true,
+        ahead_count: 0,
+        behind_count: 0,
+        main_origin_ref: None,
+        main_head: None,
+        main_head_canonical: None,
+        main_ancestor: None,
+        status: SourceBranchGateStatus::Passed,
+    });
     (temporary, root, plan)
+}
+
+fn produced_lineage_fixture(run_id: &str) -> (tempfile::TempDir, PathBuf, Plan, Step) {
+    let (temporary, root, mut plan) = produced_artifact_fixture(run_id);
+    let connected = root.parent().expect("fixture parent").join("connected");
+    copy_tree(&root.join("dist/alpha-store"), &connected);
+    fs::write(
+        connected.join("layout/theme.liquid"),
+        b"synthetic older connected theme\n",
+    )
+    .expect("write older connected theme");
+    let source_commit = plan
+        .source_branch_gate
+        .as_ref()
+        .and_then(|gate| gate.head.as_deref())
+        .expect("frozen source commit");
+    let parent = initialize_connected_git(&connected, &plan.deploy_branch, source_commit);
+    plan.connected_root = connected.to_string_lossy().into_owned();
+    plan.deploy_ref = parent.clone();
+    plan.remote_deploy_ref = parent.clone();
+    plan.connected_head_before = parent;
+    let lineage = lineage_step(&plan);
+    let producer = Command::new(BINARY)
+        .args(&lineage.command[1..])
+        .current_dir(&root)
+        .output()
+        .expect("run local lineage producer");
+    assert!(
+        producer.status.success(),
+        "{}",
+        String::from_utf8_lossy(&producer.stderr)
+    );
+    (temporary, root, plan, lineage)
 }
 
 fn run_recorded_artifact(
@@ -301,6 +531,26 @@ fn run_recorded_artifact(
     let mut adapter =
         SystemExecutionAdapter::with_runners(root.to_path_buf(), NoGitRunner, process);
     adapter.run_step(&plan.steps[0], plan)
+}
+
+fn run_recorded_lineage(
+    root: &Path,
+    plan: &Plan,
+    lineage: &Step,
+) -> (ExecutionStepResult, Option<ExecutionError>) {
+    let process = RecordingProcessRunner {
+        calls: Vec::new(),
+        outputs: VecDeque::from([
+            ExecutionProcessOutput::success(b"ignored artifact child output\n".to_vec()),
+            ExecutionProcessOutput::success(b"ignored lineage child output\n".to_vec()),
+        ]),
+    };
+    let mut adapter =
+        SystemExecutionAdapter::with_runners(root.to_path_buf(), NoGitRunner, process);
+    let (artifact_result, artifact_error) = adapter.run_step(&plan.steps[0], plan);
+    assert_eq!(artifact_error, None);
+    assert!(artifact_result.artifact_report.is_some());
+    adapter.run_step(lineage, plan)
 }
 
 fn assert_internal_failure(
@@ -333,6 +583,34 @@ fn assert_internal_failure(
     assert!(!visible.contains("synthetic-child-output-sentinel"));
 }
 
+fn assert_lineage_internal_failure(
+    outcome: (ExecutionStepResult, Option<ExecutionError>),
+    phase: &str,
+    category: &str,
+    withheld: &str,
+) {
+    let (result, error) = outcome;
+    assert_eq!(
+        result.summary,
+        format!("step artifact-lineage-merge failed during {phase}")
+    );
+    assert_eq!(
+        result.evidence,
+        Some(serde_json::json!({
+            "failure_phase": phase,
+            "process_category": category,
+        }))
+    );
+    assert!(result.lineage_report.is_none());
+    let visible = format!(
+        "{}\n{}",
+        error.expect("lineage internal failure"),
+        serde_json::to_string(&result.evidence).expect("encode lineage failure evidence")
+    );
+    assert!(!visible.contains(withheld));
+    assert!(!visible.contains("ignored lineage child output"));
+}
+
 fn runtime_report_path(root: &Path, run_id: &str) -> PathBuf {
     root.join(".runtime/deploy-plan/alpha-store")
         .join(run_id)
@@ -351,6 +629,55 @@ fn rewrite_manifest(root: &Path, run_id: &str, mutate: impl FnOnce(&mut serde_js
     let mut body = serde_json::to_vec_pretty(&manifest).expect("encode runtime manifest");
     body.push(b'\n');
     fs::write(path, body).expect("write runtime manifest");
+}
+
+fn rewrite_lineage_manifest(
+    root: &Path,
+    run_id: &str,
+    mutate: impl FnOnce(&mut serde_json::Value),
+) {
+    let path = root
+        .join(".runtime/deploy-lineage/alpha-store")
+        .join(run_id)
+        .join("run-manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).expect("read lineage runtime manifest"))
+            .expect("decode lineage runtime manifest");
+    mutate(&mut manifest);
+    let mut body = serde_json::to_vec_pretty(&manifest).expect("encode lineage runtime manifest");
+    body.push(b'\n');
+    fs::write(path, body).expect("write lineage runtime manifest");
+}
+
+fn lineage_report_path(root: &Path, run_id: &str) -> PathBuf {
+    root.join(".runtime/deploy-lineage/alpha-store")
+        .join(run_id)
+        .join("reports/deploy-lineage.json")
+}
+
+fn mutate_lineage_report(root: &Path, run_id: &str, mutate: impl FnOnce(&mut serde_json::Value)) {
+    let path = lineage_report_path(root, run_id);
+    let mut report: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).expect("read lineage report"))
+            .expect("decode lineage report");
+    mutate(&mut report);
+    let mut body = serde_json::to_vec_pretty(&report).expect("encode lineage report");
+    body.push(b'\n');
+    rewrite_lineage_report(root, run_id, &body);
+}
+
+fn rewrite_lineage_report(root: &Path, run_id: &str, body: &[u8]) {
+    fs::write(lineage_report_path(root, run_id), body).expect("write lineage report");
+    rewrite_lineage_manifest(root, run_id, |manifest| {
+        let registration = manifest["artifacts"]
+            .as_array_mut()
+            .expect("lineage runtime artifacts")
+            .iter_mut()
+            .find(|artifact| artifact["path"] == "reports/deploy-lineage.json")
+            .expect("lineage report registration");
+        registration["sha256"] = serde_json::json!(sha256_hex(body));
+        registration["size_bytes"] = serde_json::json!(body.len());
+    });
 }
 
 fn report_registration_mut(manifest: &mut serde_json::Value) -> &mut serde_json::Value {
@@ -456,6 +783,43 @@ fn artifact_plan(root: &Path, run_id: &str) -> Plan {
     }
 }
 
+fn lineage_step(plan: &Plan) -> Step {
+    Step {
+        id: StepId::ArtifactLineageMerge,
+        command: vec![
+            BINARY.to_owned(),
+            "deploy-lineage-merge".to_owned(),
+            "--store".to_owned(),
+            plan.store.clone(),
+            "--root".to_owned(),
+            plan.project_root.to_string_lossy().into_owned(),
+            "--dist".to_owned(),
+            plan.dist_root.clone(),
+            "--connected-root".to_owned(),
+            plan.connected_root.clone(),
+            "--expected-branch".to_owned(),
+            plan.deploy_branch.clone(),
+            "--artifact-evidence".to_owned(),
+            format!(
+                ".runtime/deploy-plan/{}/{}/reports/deploy-plan.json",
+                plan.store, plan.run_id
+            ),
+            "--expected-parent".to_owned(),
+            plan.deploy_ref.clone(),
+            "--readback-base".to_owned(),
+            plan.remote_deploy_ref.clone(),
+            "--run-id".to_owned(),
+            plan.run_id.clone(),
+            "--json".to_owned(),
+        ],
+        remote_write: false,
+        required: true,
+        summary: "planned lineage".to_owned(),
+        status: None,
+        evidence: None,
+    }
+}
+
 fn initialize_git(root: &Path) {
     for arguments in [
         vec!["init"],
@@ -475,6 +839,118 @@ fn initialize_git(root: &Path) {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+}
+
+fn initialize_connected_git(root: &Path, branch: &str, source_commit: &str) -> String {
+    let old_hash = freeze_tree(root, TreeKind::Source)
+        .expect("freeze connected theme")
+        .root_sha256
+        .expect("connected theme root hash");
+    for arguments in [
+        vec!["init", "-b", branch],
+        vec!["config", "user.name", "Synthetic Integrator"],
+        vec!["config", "user.email", "integrator@example.invalid"],
+        vec!["add", "."],
+        vec!["commit", "-m", "synthetic connected base"],
+    ] {
+        let output = Command::new("git")
+            .args(arguments)
+            .current_dir(root)
+            .output()
+            .expect("run connected fixture Git");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let base = git_stdout(root, &["rev-parse", "HEAD"]);
+    let tree = git_stdout(root, &["rev-parse", "HEAD^{tree}"]);
+    let artifact = git_with_input(
+        root,
+        &["commit-tree", &tree],
+        artifact_message("alpha-store", source_commit, &old_hash).as_bytes(),
+    );
+    let parent = git_with_input(
+        root,
+        &["commit-tree", &tree, "-p", &base, "-p", &artifact],
+        deploy_message("alpha-store", branch, &artifact, &old_hash, source_commit).as_bytes(),
+    );
+    git_stdout(
+        root,
+        &["update-ref", &format!("refs/heads/{branch}"), &parent],
+    );
+    assert_eq!(git_stdout(root, &["status", "--porcelain"]), "");
+    parent
+}
+
+fn git_stdout(root: &Path, arguments: &[&str]) -> String {
+    let output = Command::new("git")
+        .args(arguments)
+        .current_dir(root)
+        .output()
+        .expect("run fixture Git query");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .expect("UTF-8 fixture Git output")
+        .trim()
+        .to_owned()
+}
+
+fn git_with_input(root: &Path, arguments: &[&str], input: &[u8]) -> String {
+    let mut child = Command::new("git")
+        .args(arguments)
+        .current_dir(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start fixture Git with stdin");
+    child
+        .stdin
+        .take()
+        .expect("fixture Git stdin")
+        .write_all(input)
+        .expect("write fixture Git stdin");
+    let output = child.wait_with_output().expect("wait fixture Git");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .expect("UTF-8 fixture Git output")
+        .trim()
+        .to_owned()
+}
+
+fn artifact_message(store: &str, source: &str, root_hash: &str) -> String {
+    format!(
+        "build(artifact): materialize {store} theme\n\nShopify-Theme-Composer-Artifact-Lineage-Version: 1\nShopify-Theme-Composer-Artifact-Store: {store}\nShopify-Theme-Composer-Artifact-Source: {source}\nShopify-Theme-Composer-Artifact-Root-SHA256: {root_hash}\n"
+    )
+}
+
+fn deploy_message(
+    store: &str,
+    branch: &str,
+    artifact: &str,
+    root_hash: &str,
+    source: &str,
+) -> String {
+    format!(
+        "chore(deploy): merge {store} artifact lineage\n\nShopify-Theme-Composer-Deploy-Lineage-Version: 1\nShopify-Theme-Composer-Deploy-Lineage-Store: {store}\nShopify-Theme-Composer-Deploy-Lineage-Branch: {branch}\nShopify-Theme-Composer-Deploy-Lineage-Artifact: {artifact}\nShopify-Theme-Composer-Deploy-Lineage-Artifact-Root-SHA256: {root_hash}\nShopify-Theme-Composer-Deploy-Lineage-Source: {source}\nShopify-Theme-Composer-Deploy-Lineage-Bootstrap: false\n"
+    )
+}
+
+fn full_sha(value: &str) -> bool {
+    value.len() == 40
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn copy_tree(source: &Path, destination: &Path) {

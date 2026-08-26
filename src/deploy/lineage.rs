@@ -1593,6 +1593,46 @@ pub trait LineageGovernanceBoundary {
     -> Result<Vec<String>, DeployError>;
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LineageConsumerFailurePhase {
+    RuntimeReportLoad,
+    ReportDecode,
+    ReportBinding,
+    GovernedCommitValidation,
+    ReadbackPathAuthority,
+}
+
+impl LineageConsumerFailurePhase {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::RuntimeReportLoad => "runtime-report-load",
+            Self::ReportDecode => "report-decode",
+            Self::ReportBinding => "report-binding",
+            Self::GovernedCommitValidation => "governed-commit-validation",
+            Self::ReadbackPathAuthority => "readback-path-authority",
+        }
+    }
+}
+
+pub(crate) struct LineageConsumerFailure {
+    phase: LineageConsumerFailurePhase,
+    error: DeployError,
+}
+
+impl LineageConsumerFailure {
+    fn new(phase: LineageConsumerFailurePhase, error: DeployError) -> Self {
+        Self { phase, error }
+    }
+
+    pub(crate) const fn phase(&self) -> LineageConsumerFailurePhase {
+        self.phase
+    }
+
+    fn into_error(self) -> DeployError {
+        self.error
+    }
+}
+
 pub fn read_lineage_runtime_report(
     root: &Path,
     store: &str,
@@ -1607,20 +1647,49 @@ fn read_lineage_runtime_report_with_hook(
     run_id: &str,
     after_artifact_validation: impl FnOnce(&Path),
 ) -> Result<LineageReport, DeployError> {
-    let run = Run::load(root, CAPABILITY, store, run_id).map_err(display_error)?;
+    read_lineage_runtime_report_staged_with_hook(root, store, run_id, after_artifact_validation)
+        .map_err(LineageConsumerFailure::into_error)
+}
+
+pub(crate) fn read_lineage_runtime_report_staged(
+    root: &Path,
+    store: &str,
+    run_id: &str,
+) -> Result<LineageReport, LineageConsumerFailure> {
+    read_lineage_runtime_report_staged_with_hook(root, store, run_id, |_| {})
+}
+
+fn read_lineage_runtime_report_staged_with_hook(
+    root: &Path,
+    store: &str,
+    run_id: &str,
+    after_artifact_validation: impl FnOnce(&Path),
+) -> Result<LineageReport, LineageConsumerFailure> {
+    let load = LineageConsumerFailurePhase::RuntimeReportLoad;
+    let run = Run::load(root, CAPABILITY, store, run_id)
+        .map_err(display_error)
+        .map_err(|error| LineageConsumerFailure::new(load, error))?;
     if run.status() != "succeeded" || run.source_worktree_dirty() || run.source_detached() {
-        return Err(DeployError::new(
-            "deploy lineage runtime is not succeeded, clean, and attached",
+        return Err(LineageConsumerFailure::new(
+            load,
+            DeployError::new("deploy lineage runtime is not succeeded, clean, and attached"),
         ));
     }
-    run.validate_artifacts().map_err(display_error)?;
+    run.validate_artifacts()
+        .map_err(display_error)
+        .map_err(|error| LineageConsumerFailure::new(load, error))?;
 
     let report_path = format!("reports/{REPORT_NAME}");
     let report = run
         .artifacts()
         .iter()
         .find(|artifact| artifact.path() == report_path)
-        .ok_or_else(|| DeployError::new("deploy lineage runtime report is not registered"))?;
+        .ok_or_else(|| {
+            LineageConsumerFailure::new(
+                load,
+                DeployError::new("deploy lineage runtime report is not registered"),
+            )
+        })?;
     if report.role() != "report"
         || report.evidence_eligibility() != "feature-evidence"
         || report.sensitivity() != "passed"
@@ -1628,15 +1697,19 @@ fn read_lineage_runtime_report_with_hook(
         || !full_sha256(report.sha256())
         || report.size_bytes() < 0
     {
-        return Err(DeployError::new(
-            "deploy lineage runtime report metadata is invalid",
+        return Err(LineageConsumerFailure::new(
+            load,
+            DeployError::new("deploy lineage runtime report metadata is invalid"),
         ));
     }
     let final_report_path = run.path().join(&report_path);
     after_artifact_validation(&final_report_path);
-    let bytes = fs::read(final_report_path)
-        .map_err(|_| DeployError::new("read deploy lineage runtime report"))?;
-    decode_lineage_report(&bytes)
+    let bytes = fs::read(final_report_path).map_err(|_| {
+        LineageConsumerFailure::new(load, DeployError::new("read deploy lineage runtime report"))
+    })?;
+    decode_lineage_report(&bytes).map_err(|error| {
+        LineageConsumerFailure::new(LineageConsumerFailurePhase::ReportDecode, error)
+    })
 }
 
 fn decode_lineage_report(bytes: &[u8]) -> Result<LineageReport, DeployError> {
@@ -1654,9 +1727,16 @@ fn decode_lineage_report(bytes: &[u8]) -> Result<LineageReport, DeployError> {
 pub fn consume_lineage_runtime_report(
     options: &LineageConsumerOptions,
 ) -> Result<LineageReport, DeployError> {
-    let report = read_lineage_runtime_report(&options.root, &options.store, &options.run_id)?;
+    consume_lineage_runtime_report_staged(options).map_err(LineageConsumerFailure::into_error)
+}
+
+pub(crate) fn consume_lineage_runtime_report_staged(
+    options: &LineageConsumerOptions,
+) -> Result<LineageReport, LineageConsumerFailure> {
+    let report =
+        read_lineage_runtime_report_staged(&options.root, &options.store, &options.run_id)?;
     let mut boundary = SystemLineageGovernanceBoundary::default();
-    validate_lineage_report(options, report, &mut boundary)
+    validate_lineage_report_staged(options, report, &mut boundary)
 }
 
 pub fn validate_lineage_report(
@@ -1664,11 +1744,26 @@ pub fn validate_lineage_report(
     report: LineageReport,
     boundary: &mut impl LineageGovernanceBoundary,
 ) -> Result<LineageReport, DeployError> {
-    validate_lineage_consumer_options(options)?;
+    validate_lineage_report_staged(options, report, boundary)
+        .map_err(LineageConsumerFailure::into_error)
+}
+
+fn validate_lineage_report_staged(
+    options: &LineageConsumerOptions,
+    report: LineageReport,
+    boundary: &mut impl LineageGovernanceBoundary,
+) -> Result<LineageReport, LineageConsumerFailure> {
+    let binding = LineageConsumerFailurePhase::ReportBinding;
+    let governed = LineageConsumerFailurePhase::GovernedCommitValidation;
+    let paths_phase = LineageConsumerFailurePhase::ReadbackPathAuthority;
+    validate_lineage_consumer_options(options)
+        .map_err(|error| LineageConsumerFailure::new(binding, error))?;
     let expected_dist = rooted_absolute(&options.root, &options.dist_root)
-        .map_err(|_| DeployError::new("resolve expected lineage dist root"))?;
+        .map_err(|_| DeployError::new("resolve expected lineage dist root"))
+        .map_err(|error| LineageConsumerFailure::new(binding, error))?;
     let reported_dist = rooted_absolute(&options.root, Path::new(&report.dist_root))
-        .map_err(|_| DeployError::new("resolve reported lineage dist root"))?;
+        .map_err(|_| DeployError::new("resolve reported lineage dist root"))
+        .map_err(|error| LineageConsumerFailure::new(binding, error))?;
     if report.store != options.store
         || reported_dist != expected_dist
         || report.current_branch != options.expected_branch
@@ -1678,8 +1773,9 @@ pub fn validate_lineage_report(
         || report.readback_base != options.readback_base
         || report.source_commit != options.source_commit
     {
-        return Err(DeployError::new(
-            "deploy lineage report does not match the frozen workflow authority",
+        return Err(LineageConsumerFailure::new(
+            binding,
+            DeployError::new("deploy lineage report does not match the frozen workflow authority"),
         ));
     }
 
@@ -1687,24 +1783,48 @@ pub fn validate_lineage_report(
         .artifact_commit
         .as_deref()
         .filter(|value| full_sha(value))
-        .ok_or_else(|| DeployError::new("deploy lineage artifact commit is invalid"))?;
+        .ok_or_else(|| {
+            LineageConsumerFailure::new(
+                binding,
+                DeployError::new("deploy lineage artifact commit is invalid"),
+            )
+        })?;
     let lineage_commit = report
         .lineage_commit
         .as_deref()
         .filter(|value| full_sha(value))
-        .ok_or_else(|| DeployError::new("deploy lineage commit is invalid"))?;
+        .ok_or_else(|| {
+            LineageConsumerFailure::new(
+                binding,
+                DeployError::new("deploy lineage commit is invalid"),
+            )
+        })?;
     let deploy_commit = report
         .deploy_commit
         .as_deref()
         .filter(|value| full_sha(value))
-        .ok_or_else(|| DeployError::new("deploy lineage deploy commit is invalid"))?;
-    let outcome = report
-        .outcome
-        .ok_or_else(|| DeployError::new("deploy lineage outcome is absent"))?;
+        .ok_or_else(|| {
+            LineageConsumerFailure::new(
+                binding,
+                DeployError::new("deploy lineage deploy commit is invalid"),
+            )
+        })?;
+    let outcome = report.outcome.ok_or_else(|| {
+        LineageConsumerFailure::new(
+            binding,
+            DeployError::new("deploy lineage outcome is absent"),
+        )
+    })?;
 
     let inspected = boundary
-        .inspect_deploy_merge(&options.connected_root, lineage_commit)?
-        .ok_or_else(|| DeployError::new("deploy lineage commit is not governed"))?;
+        .inspect_deploy_merge(&options.connected_root, lineage_commit)
+        .map_err(|error| LineageConsumerFailure::new(governed, error))?
+        .ok_or_else(|| {
+            LineageConsumerFailure::new(
+                governed,
+                DeployError::new("deploy lineage commit is not governed"),
+            )
+        })?;
     if inspected.commit != lineage_commit
         || inspected.artifact.commit != artifact_commit
         || inspected.artifact.store != options.store
@@ -1715,19 +1835,25 @@ pub fn validate_lineage_report(
         || inspected.source != options.source_commit
         || inspected.bootstrap
     {
-        return Err(DeployError::new(
-            "governed deploy lineage does not match the frozen workflow authority",
+        return Err(LineageConsumerFailure::new(
+            governed,
+            DeployError::new(
+                "governed deploy lineage does not match the frozen workflow authority",
+            ),
         ));
     }
-    let parents = boundary.commit_parents(&options.connected_root, lineage_commit)?;
+    let parents = boundary
+        .commit_parents(&options.connected_root, lineage_commit)
+        .map_err(|error| LineageConsumerFailure::new(governed, error))?;
     if parents
         != [
             inspected.first_parent.clone(),
             inspected.artifact.commit.clone(),
         ]
     {
-        return Err(DeployError::new(
-            "governed deploy lineage parent identities are invalid",
+        return Err(LineageConsumerFailure::new(
+            governed,
+            DeployError::new("governed deploy lineage parent identities are invalid"),
         ));
     }
 
@@ -1735,21 +1861,30 @@ pub fn validate_lineage_report(
         LineageOutcome::Merged => {
             if deploy_commit != lineage_commit || inspected.first_parent != options.expected_parent
             {
-                return Err(DeployError::new(
-                    "merged deploy lineage does not match its frozen parent",
+                return Err(LineageConsumerFailure::new(
+                    governed,
+                    DeployError::new("merged deploy lineage does not match its frozen parent"),
                 ));
             }
         }
         LineageOutcome::Reused => {
             if deploy_commit != options.expected_parent {
-                return Err(DeployError::new(
-                    "reused deploy lineage does not preserve the frozen deploy parent",
+                return Err(LineageConsumerFailure::new(
+                    governed,
+                    DeployError::new(
+                        "reused deploy lineage does not preserve the frozen deploy parent",
+                    ),
                 ));
             }
-            let history = boundary.first_parent_history(&options.connected_root, deploy_commit)?;
+            let history = boundary
+                .first_parent_history(&options.connected_root, deploy_commit)
+                .map_err(|error| LineageConsumerFailure::new(governed, error))?;
             if !history.iter().any(|commit| commit == lineage_commit) {
-                return Err(DeployError::new(
-                    "reused deploy lineage is absent from deploy first-parent history",
+                return Err(LineageConsumerFailure::new(
+                    governed,
+                    DeployError::new(
+                        "reused deploy lineage is absent from deploy first-parent history",
+                    ),
                 ));
             }
         }
@@ -1759,14 +1894,20 @@ pub fn validate_lineage_report(
         .readback_paths
         .as_ref()
         .filter(|paths| !paths.is_empty())
-        .ok_or_else(|| DeployError::new("deploy lineage readback paths are empty"))?;
+        .ok_or_else(|| {
+            LineageConsumerFailure::new(
+                paths_phase,
+                DeployError::new("deploy lineage readback paths are empty"),
+            )
+        })?;
     if report.readback_paths_withheld == Some(true)
         || paths
             .iter()
             .any(|path| project_safe_theme_path(path.as_bytes()).as_deref() != Some(path.as_str()))
     {
-        return Err(DeployError::new(
-            "deploy lineage readback path authority is unsafe or incomplete",
+        return Err(LineageConsumerFailure::new(
+            paths_phase,
+            DeployError::new("deploy lineage readback path authority is unsafe or incomplete"),
         ));
     }
     Ok(report)

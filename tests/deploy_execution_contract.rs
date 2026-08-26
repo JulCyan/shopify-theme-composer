@@ -10,6 +10,7 @@ use shopify_theme_composer::deploy::execution::{
     DeploymentStatus, ExecutionAdapter, ExecutionError, ExecutionStatus, ExecutionStepResult,
     SystemExecutionAdapter, ThemeCheckStatus, execute_with_adapter, new_execution_report,
 };
+use shopify_theme_composer::deploy::lineage::{LineageOutcome, LineageReport};
 use shopify_theme_composer::deploy::plan::{Plan, Step, StepId, StepStatus, ThemeCheckMode};
 use shopify_theme_composer::deploy::sync::{SyncGitCall, SyncGitOutput, SyncGitRunner};
 use shopify_theme_composer::deploy::target::{
@@ -23,6 +24,7 @@ struct FakeAdapter {
     events: Vec<String>,
     source_commits: VecDeque<Result<String, ExecutionError>>,
     validation: Option<Result<(), ExecutionError>>,
+    source_revalidations: VecDeque<Result<(), ExecutionError>>,
     artifact_validations: VecDeque<Result<(), ExecutionError>>,
     steps: VecDeque<(ExecutionStepResult, Option<ExecutionError>)>,
 }
@@ -49,6 +51,13 @@ impl ExecutionAdapter for FakeAdapter {
     ) -> (ExecutionStepResult, Option<ExecutionError>) {
         self.events.push(format!("step:{}", step.id));
         self.steps.pop_front().expect("one step result")
+    }
+
+    fn revalidate_source_branch_gate(&mut self, _plan: &Plan) -> Result<(), ExecutionError> {
+        self.events.push("revalidate-source-branch".to_owned());
+        self.source_revalidations
+            .pop_front()
+            .expect("one source revalidation result")
     }
 
     fn validate_artifact_report(
@@ -86,6 +95,26 @@ fn artifact_evidence(report: &DeployArtifactReport) -> serde_json::Value {
         "evaluation_ref": report.overlay_governance.evaluation_ref,
         "evaluation_sha256": report.overlay_governance.evaluation_sha256,
     })
+}
+
+fn lineage_report() -> LineageReport {
+    let mut report: LineageReport =
+        serde_json::from_str("{}").expect("empty lineage report projection");
+    report.store = "alpha-store".to_owned();
+    report.dist_root = "/synthetic/project/dist/alpha-store".to_owned();
+    report.current_branch = "deploy/main/store/default".to_owned();
+    report.parent_commit = SHA_A.to_owned();
+    report.readback_base = SHA_A.to_owned();
+    report.artifact_commit = Some("c".repeat(40));
+    report.artifact_root_sha256 = "c".repeat(64);
+    report.source_commit = SHA_A.to_owned();
+    report.outcome = Some(LineageOutcome::Merged);
+    report.lineage_commit = Some("d".repeat(40));
+    report.deploy_commit = Some("d".repeat(40));
+    report.readback_paths = Some(vec!["layout/theme.liquid".to_owned()]);
+    report.readback_paths_withheld = Some(false);
+    report.remote_write = false;
+    report
 }
 
 fn plan(steps: Vec<Step>) -> Plan {
@@ -215,6 +244,7 @@ fn validation_failure_uses_safe_source_projection_skips_every_step_and_reads_sou
             "connected validation failed",
             Some(23),
         ))),
+        source_revalidations: VecDeque::new(),
         artifact_validations: VecDeque::new(),
         steps: VecDeque::new(),
     };
@@ -260,6 +290,7 @@ fn unresolved_target_stops_after_validation_without_the_source_after_call() {
         events: Vec::new(),
         source_commits: VecDeque::from([Ok(SHA_A.to_owned())]),
         validation: Some(Ok(())),
+        source_revalidations: VecDeque::new(),
         artifact_validations: VecDeque::new(),
         steps: VecDeque::new(),
     };
@@ -284,6 +315,7 @@ fn ordinary_step_failure_preserves_result_evidence_summary_exit_and_serial_stop_
         events: Vec::new(),
         source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_B.to_owned())]),
         validation: Some(Ok(())),
+        source_revalidations: VecDeque::new(),
         artifact_validations: VecDeque::new(),
         steps: VecDeque::from([(
             ExecutionStepResult {
@@ -344,6 +376,7 @@ fn successful_steps_without_commit_push_readback_evidence_remain_incomplete() {
         events: Vec::new(),
         source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_A.to_owned())]),
         validation: Some(Ok(())),
+        source_revalidations: VecDeque::new(),
         artifact_validations: VecDeque::new(),
         steps: VecDeque::from([(
             ExecutionStepResult {
@@ -373,6 +406,7 @@ fn sync_result_requires_complete_canonical_l0_d0_m0_before_next_step() {
         events: Vec::new(),
         source_commits: VecDeque::from([Ok(SHA_A.to_owned())]),
         validation: Some(Ok(())),
+        source_revalidations: VecDeque::new(),
         artifact_validations: VecDeque::new(),
         steps: VecDeque::from([(
             ExecutionStepResult {
@@ -433,6 +467,7 @@ fn successful_sync_rewrites_lineage_parent_and_readback_base_in_plan_and_report(
         events: Vec::new(),
         source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_A.to_owned())]),
         validation: Some(Ok(())),
+        source_revalidations: VecDeque::from([Ok(())]),
         artifact_validations: VecDeque::new(),
         steps: VecDeque::from([
             (
@@ -493,6 +528,7 @@ fn artifact_missing_structured_result_preserves_only_allowlisted_result_evidence
         events: Vec::new(),
         source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_B.to_owned())]),
         validation: Some(Ok(())),
+        source_revalidations: VecDeque::new(),
         artifact_validations: VecDeque::new(),
         steps: VecDeque::from([(
             ExecutionStepResult {
@@ -556,6 +592,7 @@ fn artifact_second_governance_failure_keeps_typed_prefix_and_stops_serially() {
         events: Vec::new(),
         source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_B.to_owned())]),
         validation: Some(Ok(())),
+        source_revalidations: VecDeque::new(),
         artifact_validations: VecDeque::from([Err(ExecutionError::new(
             "artifact governance changed after child completion",
         ))]),
@@ -620,6 +657,7 @@ fn artifact_success_derives_exact_evidence_from_typed_report() {
         events: Vec::new(),
         source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_B.to_owned())]),
         validation: Some(Ok(())),
+        source_revalidations: VecDeque::new(),
         artifact_validations: VecDeque::from([Ok(())]),
         steps: VecDeque::from([(
             ExecutionStepResult {
@@ -650,6 +688,170 @@ fn artifact_success_derives_exact_evidence_from_typed_report() {
     let encoded = encode_struct(&outcome.report).expect("encode report");
     assert!(!encoded.contains("synthetic-secret-sentinel"));
     assert!(!encoded.contains("untrusted success summary"));
+}
+
+#[test]
+fn lineage_prechecks_stop_in_source_then_artifact_authority_order() {
+    let mut source_failure = FakeAdapter {
+        events: Vec::new(),
+        source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_B.to_owned())]),
+        validation: Some(Ok(())),
+        source_revalidations: VecDeque::from([Err(ExecutionError::with_exit_code(
+            "fresh source gate unavailable",
+            Some(23),
+        ))]),
+        artifact_validations: VecDeque::new(),
+        steps: VecDeque::new(),
+    };
+    let source_outcome = execute_with_adapter(
+        plan(vec![step(StepId::ArtifactLineageMerge, false)]),
+        &mut source_failure,
+    );
+    assert_eq!(
+        source_failure.events,
+        [
+            "source-commit",
+            "validate-execution",
+            "revalidate-source-branch",
+            "source-commit",
+        ]
+    );
+    assert_eq!(
+        source_outcome.report.steps[0].summary,
+        "step artifact-lineage-merge failed during source-revalidation"
+    );
+    assert_eq!(
+        source_outcome.report.steps[0].evidence,
+        Some(serde_json::json!({
+            "exit_status": 23,
+            "failure_phase": "source-revalidation",
+            "process_category": "validation",
+        }))
+    );
+
+    let mut artifact_missing = FakeAdapter {
+        events: Vec::new(),
+        source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_B.to_owned())]),
+        validation: Some(Ok(())),
+        source_revalidations: VecDeque::from([Ok(())]),
+        artifact_validations: VecDeque::new(),
+        steps: VecDeque::new(),
+    };
+    let artifact_outcome = execute_with_adapter(
+        plan(vec![step(StepId::ArtifactLineageMerge, false)]),
+        &mut artifact_missing,
+    );
+    assert_eq!(
+        artifact_missing.events,
+        [
+            "source-commit",
+            "validate-execution",
+            "revalidate-source-branch",
+            "source-commit",
+        ]
+    );
+    assert_eq!(
+        artifact_outcome.report.steps[0].summary,
+        "step artifact-lineage-merge failed during artifact-authority"
+    );
+    assert_eq!(
+        artifact_outcome.report.steps[0].evidence,
+        Some(serde_json::json!({
+            "failure_phase": "artifact-authority",
+            "process_category": "validation",
+        }))
+    );
+}
+
+#[test]
+fn lineage_success_projects_typed_commits_and_updates_readback_authority() {
+    let artifact = artifact_report();
+    let lineage = lineage_report();
+    let mut adapter = FakeAdapter {
+        events: Vec::new(),
+        source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_B.to_owned())]),
+        validation: Some(Ok(())),
+        source_revalidations: VecDeque::from([Ok(())]),
+        artifact_validations: VecDeque::from([Ok(()), Ok(())]),
+        steps: VecDeque::from([
+            (
+                ExecutionStepResult {
+                    summary: "child artifact summary".to_owned(),
+                    evidence: Some(artifact_evidence(&artifact)),
+                    artifact_report: Some(artifact),
+                    ..ExecutionStepResult::default()
+                },
+                None,
+            ),
+            (
+                ExecutionStepResult {
+                    summary: "untrusted lineage summary".to_owned(),
+                    evidence: Some(serde_json::json!({
+                        "output": "synthetic-secret-sentinel",
+                    })),
+                    lineage_report: Some(lineage.clone()),
+                    deploy_commit: lineage.deploy_commit.clone(),
+                    artifact_commit: lineage.artifact_commit.clone(),
+                    lineage_commit: lineage.lineage_commit.clone(),
+                    lineage_outcome: lineage.outcome,
+                    readback_paths: lineage.readback_paths.clone().unwrap_or_default(),
+                    ..ExecutionStepResult::default()
+                },
+                None,
+            ),
+        ]),
+    };
+
+    let outcome = execute_with_adapter(
+        plan(vec![
+            step(StepId::Artifact, false),
+            step(StepId::ArtifactLineageMerge, false),
+        ]),
+        &mut adapter,
+    );
+
+    assert_eq!(
+        adapter.events,
+        [
+            "source-commit",
+            "validate-execution",
+            "step:artifact",
+            "validate-artifact-report",
+            "revalidate-source-branch",
+            "validate-artifact-report",
+            "step:artifact-lineage-merge",
+            "source-commit",
+        ]
+    );
+    assert_eq!(outcome.report.steps[0].status, Some(StepStatus::Passed));
+    assert_eq!(outcome.report.steps[1].status, Some(StepStatus::Passed));
+    assert_eq!(
+        outcome.report.steps[1].summary,
+        "Governed artifact lineage validated"
+    );
+    assert_eq!(
+        outcome.report.deploy_commit.as_deref(),
+        lineage.deploy_commit.as_deref()
+    );
+    assert_eq!(outcome.report.plan.readback_paths, ["layout/theme.liquid"]);
+    assert_eq!(
+        outcome.report.steps[1].evidence,
+        Some(serde_json::json!({
+            "artifact_commit": "cccccccccccccccccccccccccccccccccccccccc",
+            "artifact_root_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "deploy_commit": "dddddddddddddddddddddddddddddddddddddddd",
+            "lineage_commit": "dddddddddddddddddddddddddddddddddddddddd",
+            "outcome": "merged",
+            "parent_commit": SHA_A,
+            "readback_base": SHA_A,
+            "readback_paths": ["layout/theme.liquid"],
+            "readback_paths_withheld": false,
+            "source_commit": SHA_A,
+        }))
+    );
+    let encoded = encode_struct(&outcome.report).expect("encode report");
+    assert!(!encoded.contains("synthetic-secret-sentinel"));
+    assert!(!encoded.contains("untrusted lineage summary"));
 }
 
 struct GitRunner {

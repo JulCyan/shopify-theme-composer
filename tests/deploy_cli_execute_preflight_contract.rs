@@ -103,7 +103,16 @@ case "$call" in
   39) printf '%s\n' "$FAKE_SOURCE_HEAD" ;;
   40) : ;;
   41) printf 'refs/heads/%s\n' "$FAKE_SOURCE_BRANCH" ;;
-  42) printf '%s\n' "$FAKE_SOURCE_HEAD" ;;
+  42) printf '%s\n' "$FAKE_SOURCE_BRANCH" ;;
+  43) printf '%s\n' 'ignored source revalidation fetch diagnostic' ;;
+  44) printf '%s\n' "$FAKE_SOURCE_HEAD" ;;
+  45) printf '%s\n' "$FAKE_SOURCE_HEAD" ;;
+  46) : ;;
+  47) printf '%s\n' '0 0' ;;
+  48) printf '%s\n' "$FAKE_SOURCE_HEAD" ;;
+  49) : ;;
+  50) printf 'refs/heads/%s\n' "$FAKE_SOURCE_BRANCH" ;;
+  51) printf '%s\n' "$FAKE_SOURCE_HEAD" ;;
   *) printf '%s\n' 'unexpected fake Git invocation' >&2; exit 97 ;;
 esac
 "#,
@@ -298,15 +307,22 @@ fn non_live_late_plan_validation_runs_one_list_and_all_five_connected_git_calls(
 }
 
 #[test]
-fn valid_preflight_runs_sync_and_artifact_then_stops_at_lineage_without_remote_write() {
+fn valid_preflight_runs_sync_and_artifact_then_contains_lineage_child_failure_without_remote_write()
+{
     let sandbox = Sandbox::new();
+    fs::create_dir_all(
+        sandbox
+            .root
+            .join(".runtime/deploy-lineage/alpha-store/prepared"),
+    )
+    .expect("create deterministic lineage runtime collision");
     let output = sandbox
         .configured_command("prepared")
         .output()
         .expect("run prepared execute path");
     assert_failed(&output);
     let git = sandbox.git_calls();
-    assert_eq!(git.len(), 42);
+    assert_eq!(git.len(), 51);
     assert!(git.iter().flatten().all(|value| value != "push"));
     let shopify = sandbox.shopify_calls();
     assert_eq!(
@@ -335,12 +351,14 @@ fn valid_preflight_runs_sync_and_artifact_then_stops_at_lineage_without_remote_w
     assert_eq!(steps[0]["status"], "passed");
     assert_eq!(steps[1]["status"], "passed");
     assert_eq!(steps[2]["status"], "failed");
+    assert_eq!(steps[2]["evidence"]["failure_phase"], "command");
+    assert_eq!(steps[2]["evidence"]["process_category"], "nonzero");
     assert!(steps[3..].iter().all(|step| step["status"] == "skipped"));
     let encoded = serde_json::to_string(&report).expect("encode report for leak assertion");
     assert!(!encoded.contains(ORIGIN_URL));
     assert!(!encoded.contains("head-success-stderr-is-discarded"));
     assert!(!encoded.contains("ls-remote-success-stderr-is-discarded"));
-    assert!(encoded.contains("no remote write was attempted"));
+    assert!(encoded.contains("lineage child process failed"));
 }
 
 fn write_executable(path: &Path, body: &str) {

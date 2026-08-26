@@ -14,8 +14,13 @@ use super::connected::{
     ConnectedGitCall, ConnectedGitFamily, ConnectedGitRunner, ConnectedProcessError,
     ConnectedRemoteIdentity, SystemConnectedGitRunner, validate_connected_execution_with_runner,
 };
-use super::plan::{Plan, Step, StepId, StepStatus, ThemeCheckMode};
+use super::lineage::{
+    LineageConsumerFailurePhase, LineageConsumerOptions, LineageOutcome, LineageReport,
+    consume_lineage_runtime_report_staged,
+};
+use super::plan::{Plan, Step, StepId, StepStatus, ThemeCheckMode, readback_command};
 use super::runtime::Run;
+use super::source_gate::{SourceBranchGateStatus, inspect_source_branch_gate_with_git};
 use super::sync::{SyncGitRunner, synchronize_deploy_branch_with_runner};
 use super::target::ResolutionStatus;
 use super::unicode15::trim_space;
@@ -113,10 +118,15 @@ pub struct ExecutionStepResult {
     pub summary: String,
     pub evidence: Option<serde_json::Value>,
     pub artifact_report: Option<DeployArtifactReport>,
+    pub lineage_report: Option<LineageReport>,
     pub connected_head_before: Option<String>,
     pub remote_deploy_ref: Option<String>,
     pub deploy_ref: Option<String>,
     pub deploy_commit: Option<String>,
+    pub artifact_commit: Option<String>,
+    pub lineage_commit: Option<String>,
+    pub lineage_outcome: Option<LineageOutcome>,
+    pub readback_paths: Vec<String>,
     pub pushed_ref: Option<String>,
     pub readback: Option<serde_json::Value>,
 }
@@ -125,6 +135,8 @@ pub trait ExecutionAdapter {
     fn source_commit(&mut self) -> Result<String, ExecutionError>;
 
     fn validate_execution(&mut self, plan: &Plan) -> Result<(), ExecutionError>;
+
+    fn revalidate_source_branch_gate(&mut self, plan: &Plan) -> Result<(), ExecutionError>;
 
     fn run_step(
         &mut self,
@@ -197,6 +209,7 @@ pub struct SystemExecutionAdapter<
     root: PathBuf,
     runner: Runner,
     process_runner: ProcessRunner,
+    artifact_report: Option<DeployArtifactReport>,
 }
 
 impl SystemExecutionAdapter<SystemConnectedGitRunner, SystemExecutionProcessRunner> {
@@ -205,6 +218,7 @@ impl SystemExecutionAdapter<SystemConnectedGitRunner, SystemExecutionProcessRunn
             root,
             runner: SystemConnectedGitRunner,
             process_runner: SystemExecutionProcessRunner,
+            artifact_report: None,
         }
     }
 }
@@ -215,6 +229,7 @@ impl<Runner> SystemExecutionAdapter<Runner, SystemExecutionProcessRunner> {
             root,
             runner,
             process_runner: SystemExecutionProcessRunner,
+            artifact_report: None,
         }
     }
 }
@@ -225,6 +240,7 @@ impl<Runner, ProcessRunner> SystemExecutionAdapter<Runner, ProcessRunner> {
             root,
             runner,
             process_runner,
+            artifact_report: None,
         }
     }
 
@@ -297,13 +313,67 @@ where
         .map_err(|error| ExecutionError::with_exit_code(error.to_string(), error.exit_code()))
     }
 
+    fn revalidate_source_branch_gate(&mut self, plan: &Plan) -> Result<(), ExecutionError> {
+        let frozen = plan
+            .source_branch_gate
+            .as_ref()
+            .ok_or_else(|| ExecutionError::new("authoritative source branch gate is missing"))?;
+        let root = if self.root.as_os_str().is_empty() {
+            &plan.project_root
+        } else {
+            &self.root
+        };
+        let fresh = inspect_source_branch_gate_with_git(root, &frozen.expected_branch, "git");
+        if let Some(error) = fresh.error {
+            return Err(ExecutionError::with_exit_code(
+                "authoritative source branch revalidation failed",
+                error.exit_status(),
+            ));
+        }
+        let fresh = fresh.gate;
+        if fresh.status != SourceBranchGateStatus::Passed
+            || fresh.current_branch.as_deref() != Some(frozen.expected_branch.as_str())
+            || !fresh.current_branch_matched
+            || !fresh.worktree_clean
+            || !fresh.head_matches_origin
+            || fresh.ahead_count != 0
+            || fresh.behind_count != 0
+        {
+            return Err(ExecutionError::new(
+                "authoritative source branch revalidation did not pass",
+            ));
+        }
+        if fresh.head != frozen.head
+            || fresh.origin_head != frozen.origin_head
+            || fresh.main_head != frozen.main_head
+        {
+            return Err(ExecutionError::new(
+                "authoritative source branch moved after artifact build",
+            ));
+        }
+        Ok(())
+    }
+
     fn run_step(
         &mut self,
         step: &Step,
         plan: &Plan,
     ) -> (ExecutionStepResult, Option<ExecutionError>) {
         if step.id == StepId::Artifact {
-            return run_artifact_step(&mut self.process_runner, &self.root, step, plan);
+            let outcome = run_artifact_step(&mut self.process_runner, &self.root, step, plan);
+            if let Some(report) = outcome.0.artifact_report.as_ref() {
+                self.artifact_report = Some(report.clone());
+            }
+            return outcome;
+        }
+        if step.id == StepId::ArtifactLineageMerge {
+            return run_lineage_step(
+                &mut self.process_runner,
+                &self.root,
+                step,
+                plan,
+                self.artifact_report.as_ref(),
+            );
         }
         if step.id == StepId::DeployBranchSync {
             let source_root = if self.root.as_os_str().is_empty() {
@@ -392,6 +462,128 @@ fn run_artifact_step<Runner: ExecutionProcessRunner>(
             ..ExecutionStepResult::default()
         },
         None,
+    )
+}
+
+fn run_lineage_step<Runner: ExecutionProcessRunner>(
+    runner: &mut Runner,
+    adapter_root: &Path,
+    step: &Step,
+    plan: &Plan,
+    artifact_report: Option<&DeployArtifactReport>,
+) -> (ExecutionStepResult, Option<ExecutionError>) {
+    if artifact_report.is_none() {
+        return lineage_step_failure(
+            "artifact-authority",
+            "validation",
+            None,
+            "lineage requires validated deploy artifact governance",
+        );
+    }
+    let output = runner.run(ExecutionProcessCall {
+        command: step.command.iter().map(OsString::from).collect(),
+        cwd: (!adapter_root.as_os_str().is_empty()).then(|| adapter_root.to_path_buf()),
+    });
+    if let Some(process_error) = output.error {
+        let (category, exit_status) = match process_error {
+            ExecutionProcessError::Start => ("start", None),
+            ExecutionProcessError::Nonzero(status) => ("nonzero", status),
+            ExecutionProcessError::Wait | ExecutionProcessError::Capture => ("io", None),
+        };
+        return lineage_step_failure(
+            "command",
+            category,
+            exit_status,
+            "lineage child process failed",
+        );
+    }
+    let artifact_report = artifact_report.expect("checked lineage artifact authority");
+    let Some(source_commit) = plan
+        .source_branch_gate
+        .as_ref()
+        .and_then(|gate| gate.head.as_deref())
+        .filter(|commit| canonical_sha(commit))
+    else {
+        return lineage_step_failure(
+            "source-revalidation",
+            "validation",
+            None,
+            "lineage source authority is unavailable",
+        );
+    };
+    let options = LineageConsumerOptions {
+        root: plan.project_root.clone(),
+        connected_root: PathBuf::from(&plan.connected_root),
+        store: plan.store.clone(),
+        run_id: plan.run_id.clone(),
+        dist_root: PathBuf::from(&plan.dist_root),
+        expected_branch: plan.deploy_branch.clone(),
+        expected_parent: plan.deploy_ref.clone(),
+        readback_base: plan.remote_deploy_ref.clone(),
+        source_commit: source_commit.to_owned(),
+        artifact_root_sha256: artifact_report.artifact_root_sha256.clone(),
+    };
+    let report = match consume_lineage_runtime_report_staged(&options) {
+        Ok(report) => report,
+        Err(failure) => {
+            let phase = failure.phase();
+            let category = if phase == LineageConsumerFailurePhase::ReportDecode {
+                "decode"
+            } else {
+                "validation"
+            };
+            return lineage_step_failure(
+                phase.as_str(),
+                category,
+                None,
+                "lineage governed runtime validation failed",
+            );
+        }
+    };
+    (
+        ExecutionStepResult {
+            summary: "Governed artifact lineage validated".to_owned(),
+            evidence: Some(lineage_evidence(&report)),
+            deploy_commit: report.deploy_commit.clone(),
+            artifact_commit: report.artifact_commit.clone(),
+            lineage_commit: report.lineage_commit.clone(),
+            lineage_outcome: report.outcome,
+            readback_paths: report.readback_paths.clone().unwrap_or_default(),
+            lineage_report: Some(report),
+            ..ExecutionStepResult::default()
+        },
+        None,
+    )
+}
+
+fn lineage_step_failure(
+    phase: &'static str,
+    category: &'static str,
+    exit_status: Option<i32>,
+    context: &'static str,
+) -> (ExecutionStepResult, Option<ExecutionError>) {
+    let mut evidence = serde_json::Map::new();
+    if let Some(exit_status) = exit_status.filter(|status| *status > 0) {
+        evidence.insert(
+            "exit_status".to_owned(),
+            serde_json::Value::Number(exit_status.into()),
+        );
+    }
+    evidence.insert(
+        "failure_phase".to_owned(),
+        serde_json::Value::String(phase.to_owned()),
+    );
+    evidence.insert(
+        "process_category".to_owned(),
+        serde_json::Value::String(category.to_owned()),
+    );
+    (
+        ExecutionStepResult {
+            summary: format!("step artifact-lineage-merge failed during {phase}"),
+            evidence: Some(serde_json::Value::Object(evidence)),
+            ..ExecutionStepResult::default()
+        },
+        Some(ExecutionError::with_exit_code(context, exit_status)),
     )
 }
 
@@ -627,6 +819,7 @@ pub fn execute_with_adapter<Adapter: ExecutionAdapter>(
 ) -> ExecutionOutcome {
     let source_before = safe_source_commit(adapter.source_commit());
     let mut report = new_execution_report(plan.clone(), &source_before);
+    let mut validated_artifact_report: Option<DeployArtifactReport> = None;
 
     if let Err(error) = adapter.validate_execution(&plan) {
         report.status = ExecutionStatus::Failed;
@@ -655,6 +848,47 @@ pub fn execute_with_adapter<Adapter: ExecutionAdapter>(
 
     for index in 0..plan.steps.len() {
         let step = plan.steps[index].clone();
+        if plan.remote_write
+            && matches!(step.id, StepId::ArtifactLineageMerge | StepId::Push)
+            && let Err(error) = adapter.revalidate_source_branch_gate(&plan)
+        {
+            return step_precheck_failure(
+                report,
+                index,
+                adapter,
+                &source_before,
+                step.id,
+                "source-revalidation",
+                error,
+            );
+        }
+        if step_consumes_artifact(step.id, plan.theme_check_mode) {
+            let Some(artifact_report) = validated_artifact_report.as_ref() else {
+                return step_precheck_failure(
+                    report,
+                    index,
+                    adapter,
+                    &source_before,
+                    step.id,
+                    "artifact-authority",
+                    ExecutionError::new(format!(
+                        "{} requires validated deploy artifact governance",
+                        step.id
+                    )),
+                );
+            };
+            if let Err(error) = adapter.validate_artifact_report(&plan, artifact_report) {
+                return step_precheck_failure(
+                    report,
+                    index,
+                    adapter,
+                    &source_before,
+                    step.id,
+                    "artifact-authority",
+                    error,
+                );
+            }
+        }
         let (mut result, error) = adapter.run_step(&step, &plan);
         if let Some(error) = error {
             report.status = if step.remote_write
@@ -761,6 +995,39 @@ pub fn execute_with_adapter<Adapter: ExecutionAdapter>(
             }
             result.summary = "Deploy artifact governance validated".to_owned();
             result.evidence = Some(artifact_evidence(artifact_report));
+            validated_artifact_report = Some(artifact_report.clone());
+        }
+
+        if step.id == StepId::ArtifactLineageMerge {
+            let Some(lineage_report) = result.lineage_report.as_ref() else {
+                return step_precheck_failure(
+                    report,
+                    index,
+                    adapter,
+                    &source_before,
+                    step.id,
+                    "report-binding",
+                    ExecutionError::new("lineage step returned no structured governed result"),
+                );
+            };
+            if !valid_lineage_structured_result(lineage_report) {
+                return step_precheck_failure(
+                    report,
+                    index,
+                    adapter,
+                    &source_before,
+                    step.id,
+                    "report-binding",
+                    ExecutionError::new("lineage step returned invalid governed identities"),
+                );
+            }
+            result.summary = "Governed artifact lineage validated".to_owned();
+            result.evidence = Some(lineage_evidence(lineage_report));
+            result.deploy_commit = lineage_report.deploy_commit.clone();
+            result.artifact_commit = lineage_report.artifact_commit.clone();
+            result.lineage_commit = lineage_report.lineage_commit.clone();
+            result.lineage_outcome = lineage_report.outcome;
+            result.readback_paths = lineage_report.readback_paths.clone().unwrap_or_default();
         }
 
         report.steps[index].status = Some(StepStatus::Passed);
@@ -771,6 +1038,17 @@ pub fn execute_with_adapter<Adapter: ExecutionAdapter>(
         }
         if let Some(deploy_commit) = result.deploy_commit.filter(|value| canonical_sha(value)) {
             report.deploy_commit = Some(deploy_commit);
+        }
+        if !result.readback_paths.is_empty() {
+            plan.readback_paths.clone_from(&result.readback_paths);
+            report
+                .plan
+                .readback_paths
+                .clone_from(&result.readback_paths);
+            let command = readback_command(&plan, &result.readback_paths);
+            replace_readback_command(&mut plan.steps, &command);
+            replace_readback_command(&mut report.steps, &command);
+            report.plan.steps.clone_from(&plan.steps);
         }
         if let Some(pushed_ref) = result.pushed_ref {
             report.pushed_ref = Some(pushed_ref);
@@ -875,6 +1153,55 @@ fn artifact_evidence(report: &DeployArtifactReport) -> serde_json::Value {
     })
 }
 
+fn valid_lineage_structured_result(report: &LineageReport) -> bool {
+    report.artifact_commit.as_deref().is_some_and(canonical_sha)
+        && report.lineage_commit.as_deref().is_some_and(canonical_sha)
+        && report.deploy_commit.as_deref().is_some_and(canonical_sha)
+        && report.outcome.is_some()
+        && canonical_sha(&report.parent_commit)
+        && canonical_sha(&report.readback_base)
+        && canonical_sha(&report.source_commit)
+        && full_sha256(&report.artifact_root_sha256)
+        && report.readback_paths_withheld != Some(true)
+        && report
+            .readback_paths
+            .as_ref()
+            .is_some_and(|paths| !paths.is_empty())
+}
+
+fn lineage_evidence(report: &LineageReport) -> serde_json::Value {
+    serde_json::json!({
+        "artifact_commit": report.artifact_commit,
+        "artifact_root_sha256": report.artifact_root_sha256,
+        "deploy_commit": report.deploy_commit,
+        "lineage_commit": report.lineage_commit,
+        "outcome": report.outcome,
+        "parent_commit": report.parent_commit,
+        "readback_base": report.readback_base,
+        "readback_paths": report.readback_paths,
+        "readback_paths_withheld": false,
+        "source_commit": report.source_commit,
+    })
+}
+
+fn full_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn step_consumes_artifact(step: StepId, theme_check_mode: ThemeCheckMode) -> bool {
+    matches!(step, StepId::ArtifactLineageMerge | StepId::Readback)
+        || (step == StepId::ThemeCheck && theme_check_mode != ThemeCheckMode::Post)
+}
+
+fn replace_readback_command(steps: &mut [Step], command: &[String]) {
+    if let Some(step) = steps.iter_mut().find(|step| step.id == StepId::Readback) {
+        step.command = command.to_vec();
+    }
+}
+
 fn project_artifact_evidence(evidence: Option<&serde_json::Value>) -> serde_json::Value {
     const KEYS: [&str; 5] = [
         "artifact_published",
@@ -918,6 +1245,47 @@ fn artifact_post_result_failure<Adapter: ExecutionAdapter>(
     report.steps[index].status = Some(StepStatus::Failed);
     report.steps[index].summary = summary;
     report.steps[index].evidence = Some(evidence);
+    mark_all(&mut report.steps[index + 1..], StepStatus::Skipped);
+    report.source_commit_after = source_after(adapter, source_before);
+    ExecutionOutcome {
+        report,
+        error: Some(error),
+    }
+}
+
+fn step_precheck_failure<Adapter: ExecutionAdapter>(
+    mut report: ExecutionReport,
+    index: usize,
+    adapter: &mut Adapter,
+    source_before: &str,
+    step: StepId,
+    phase: &'static str,
+    error: ExecutionError,
+) -> ExecutionOutcome {
+    let summary = format!("step {step} failed during {phase}");
+    let mut evidence = serde_json::Map::new();
+    if let Some(exit_status) = error.discovered_exit_code {
+        evidence.insert(
+            "exit_status".to_owned(),
+            serde_json::Value::Number(exit_status.into()),
+        );
+    }
+    evidence.insert(
+        "failure_phase".to_owned(),
+        serde_json::Value::String(phase.to_owned()),
+    );
+    evidence.insert(
+        "process_category".to_owned(),
+        serde_json::Value::String("validation".to_owned()),
+    );
+    report.status = ExecutionStatus::Failed;
+    report.stop_reason = Some(format!("{step} failed during {phase}: {error}"));
+    if report.deployment_status == DeploymentStatus::NotStarted && step != StepId::ThemeCheck {
+        report.deployment_status = DeploymentStatus::Failed;
+    }
+    report.steps[index].status = Some(StepStatus::Failed);
+    report.steps[index].summary = summary;
+    report.steps[index].evidence = Some(serde_json::Value::Object(evidence));
     mark_all(&mut report.steps[index + 1..], StepStatus::Skipped);
     report.source_commit_after = source_after(adapter, source_before);
     ExecutionOutcome {
