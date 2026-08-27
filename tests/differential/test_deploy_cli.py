@@ -230,6 +230,10 @@ POST_THEME_CHECK_CLI_IDENTITY_FAILURE_SUMMARIES = [
     *EXECUTION_SUMMARIES,
     "step theme-check failed during cli-identity",
 ]
+POST_THEME_CHECK_INPUT_FREEZE_FAILURE_SUMMARIES = [
+    *EXECUTION_SUMMARIES,
+    "step theme-check failed during input-freeze",
+]
 PRE_THEME_CHECK_FAILURE_SUMMARIES = [
     *EXECUTION_SUMMARIES[:3],
     "step theme-check failed during text-process",
@@ -258,6 +262,11 @@ PRE_THEME_CHECK_CONSISTENCY_FAILURE_SUMMARIES = [
 PRE_THEME_CHECK_CLI_IDENTITY_FAILURE_SUMMARIES = [
     *EXECUTION_SUMMARIES[:3],
     "step theme-check failed during cli-identity",
+    *STEP_SUMMARIES[3:],
+]
+PRE_THEME_CHECK_INPUT_FREEZE_FAILURE_SUMMARIES = [
+    *EXECUTION_SUMMARIES[:3],
+    "step theme-check failed during input-freeze",
     *STEP_SUMMARIES[3:],
 ]
 FINAL_CAS_FAILURE_SUMMARIES = [
@@ -338,6 +347,10 @@ THEME_CHECK_CONSISTENCY_STOP_REASON = (
 )
 THEME_CHECK_IDENTITY_ERROR = "Shopify CLI identity changed during Theme Check"
 THEME_CHECK_IDENTITY_STOP_REASON = "theme-check failed: " + THEME_CHECK_IDENTITY_ERROR
+THEME_CHECK_CONFIG_DRIFT_ERROR = "Theme Check config changed during validation"
+THEME_CHECK_CONFIG_DRIFT_STOP_REASON = (
+    "theme-check failed: " + THEME_CHECK_CONFIG_DRIFT_ERROR
+)
 SYNC_FAILURE_SUMMARIES = [
     "step deploy-branch-sync failed during pull",
     *STEP_SUMMARIES[1:],
@@ -1717,6 +1730,22 @@ class DeployCliDifferentialTests(unittest.TestCase):
             expected_version_children=2,
         )
 
+    def test_post_theme_check_config_drift_preserves_readback_in_both(self) -> None:
+        self._assert_post_theme_check_validation_failure_in_both(
+            scenario="config-drift",
+            run_id="deploy-cli-post-theme-check-config-drift-differential",
+            failure_phase="input-freeze",
+            expected_children=140,
+            expected_git_children=133,
+            expected_theme_check_children=2,
+            neutral_claims=NEUTRAL_POST_THEME_CHECK_JSON_FAILURE_CLAIMS,
+            expected_summaries=POST_THEME_CHECK_INPUT_FREEZE_FAILURE_SUMMARIES,
+            expected_error=THEME_CHECK_CONFIG_DRIFT_ERROR,
+            expected_stop_reason=THEME_CHECK_CONFIG_DRIFT_STOP_REASON,
+            raw_payload=b"synthetic Theme Check config drift raw sentinel",
+            expected_version_children=2,
+        )
+
     def _assert_post_theme_check_validation_failure_in_both(
         self,
         *,
@@ -1732,6 +1761,7 @@ class DeployCliDifferentialTests(unittest.TestCase):
         raw_payload: bytes,
         process_category: str | None = "validation",
         expected_version_children: int = 1,
+        expected_git_children: int = 129,
     ) -> None:
         for sandbox in (self.rust, self.reference):
             config = sandbox.root / "config" / "theme-check.deploy.yml"
@@ -1865,6 +1895,10 @@ class DeployCliDifferentialTests(unittest.TestCase):
             f"post Theme Check {failure_phase} failure child order",
         )
         self.assertEqual(len(rust_events), expected_children)
+        self.assertEqual(
+            sum(event.get("tool") == "git" for event in rust_events),
+            expected_git_children,
+        )
         self.assertEqual(runtime_files(rust_runtime), runtime_files(reference_runtime))
         self.assertEqual(
             sum(
@@ -2707,6 +2741,22 @@ class DeployCliDifferentialTests(unittest.TestCase):
             expected_version_children=2,
         )
 
+    def test_pre_theme_check_config_drift_stops_remote_write_in_both(self) -> None:
+        self._assert_pre_theme_check_validation_failure_in_both(
+            scenario="config-drift",
+            run_id="deploy-cli-pre-theme-check-config-drift-differential",
+            failure_phase="input-freeze",
+            expected_children=118,
+            expected_git_children=113,
+            expected_theme_check_children=2,
+            neutral_claims=NEUTRAL_PRE_THEME_CHECK_JSON_FAILURE_CLAIMS,
+            expected_summaries=PRE_THEME_CHECK_INPUT_FREEZE_FAILURE_SUMMARIES,
+            expected_error=THEME_CHECK_CONFIG_DRIFT_ERROR,
+            expected_stop_reason=THEME_CHECK_CONFIG_DRIFT_STOP_REASON,
+            raw_payload=b"synthetic Theme Check config drift raw sentinel",
+            expected_version_children=2,
+        )
+
     def _assert_pre_theme_check_validation_failure_in_both(
         self,
         *,
@@ -2722,6 +2772,7 @@ class DeployCliDifferentialTests(unittest.TestCase):
         raw_payload: bytes,
         process_category: str | None = "validation",
         expected_version_children: int = 1,
+        expected_git_children: int = 109,
     ) -> None:
         for sandbox in (self.rust, self.reference):
             config = sandbox.root / "config" / "theme-check.deploy.yml"
@@ -2850,10 +2901,13 @@ class DeployCliDifferentialTests(unittest.TestCase):
             f"pre Theme Check {failure_phase} failure child order",
         )
         self.assertEqual(len(rust_events), expected_children)
-        self.assertEqual(sum(event.get("tool") == "git" for event in rust_events), 109)
+        self.assertEqual(
+            sum(event.get("tool") == "git" for event in rust_events),
+            expected_git_children,
+        )
         self.assertEqual(
             sum(event.get("tool") == "shopify" for event in rust_events),
-            expected_children - 109,
+            expected_children - expected_git_children,
         )
         self.assertEqual(runtime_files(rust_runtime), runtime_files(reference_runtime))
         self.assertEqual(

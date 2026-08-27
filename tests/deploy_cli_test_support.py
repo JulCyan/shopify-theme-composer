@@ -579,6 +579,16 @@ if arguments[:2] == ["theme", "check"]:
         if os.environ.get("COMPOSER_DEPLOY_THEME_CHECK_SCENARIO") == "json-parse-failure":
             sys.stdout.write("synthetic invalid Theme Check JSON payload")
             raise SystemExit(0)
+        if os.environ.get("COMPOSER_DEPLOY_THEME_CHECK_SCENARIO") == "config-drift":
+            config = (
+                Path(os.environ["COMPOSER_DEPLOY_PROJECT_ROOT"])
+                / "config"
+                / "theme-check.deploy.yml"
+            )
+            config.write_text(
+                "root: .\n# synthetic Theme Check config drift raw sentinel\n",
+                encoding="utf-8",
+            )
         sys.stdout.write("[]")
         raise SystemExit(0)
     print("unexpected Theme Check output mode", file=sys.stderr)

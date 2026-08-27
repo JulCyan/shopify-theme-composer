@@ -991,6 +991,21 @@ class DeployBlackBoxTests(unittest.TestCase):
             expected_version_children=2,
         )
 
+    def test_post_theme_check_config_drift_preserves_verified_readback(self) -> None:
+        self._assert_post_theme_check_validation_failure(
+            scenario="config-drift",
+            run_id="python-post-theme-check-config-drift",
+            failure_phase="input-freeze",
+            expected_children=140,
+            expected_git_children=133,
+            expected_shopify_children=7,
+            expected_outputs=["text", "json"],
+            expected_claims=POST_THEME_CHECK_JSON_FAILURE_CLAIMS,
+            raw_payload=b"synthetic Theme Check config drift raw sentinel",
+            expected_error="Theme Check config changed during validation",
+            expected_version_children=2,
+        )
+
     def _assert_post_theme_check_validation_failure(
         self,
         *,
@@ -1005,6 +1020,7 @@ class DeployBlackBoxTests(unittest.TestCase):
         expected_error: str,
         process_category: str | None = "validation",
         expected_version_children: int = 1,
+        expected_git_children: int = 129,
     ) -> None:
         theme_check_config = self.sandbox.root / "config" / "theme-check.deploy.yml"
         theme_check_config.parent.mkdir(parents=True, exist_ok=True)
@@ -1040,7 +1056,9 @@ class DeployBlackBoxTests(unittest.TestCase):
 
         events = self.sandbox.events()
         self.assertEqual(len(events), expected_children)
-        self.assertEqual(sum(event["tool"] == "git" for event in events), 129)
+        self.assertEqual(
+            sum(event["tool"] == "git" for event in events), expected_git_children
+        )
         self.assertEqual(
             sum(event["tool"] == "shopify" for event in events),
             expected_shopify_children,
@@ -1485,6 +1503,21 @@ class DeployBlackBoxTests(unittest.TestCase):
             expected_version_children=2,
         )
 
+    def test_pre_theme_check_config_drift_stops_before_remote_write(self) -> None:
+        self._assert_pre_theme_check_validation_failure(
+            scenario="config-drift",
+            run_id="python-pre-theme-check-config-drift",
+            failure_phase="input-freeze",
+            expected_children=118,
+            expected_git_children=113,
+            expected_shopify_children=5,
+            expected_outputs=["text", "json"],
+            expected_claims=PRE_THEME_CHECK_JSON_FAILURE_CLAIMS,
+            raw_payload=b"synthetic Theme Check config drift raw sentinel",
+            expected_error="Theme Check config changed during validation",
+            expected_version_children=2,
+        )
+
     def _assert_pre_theme_check_validation_failure(
         self,
         *,
@@ -1499,6 +1532,7 @@ class DeployBlackBoxTests(unittest.TestCase):
         expected_error: str,
         process_category: str | None = "validation",
         expected_version_children: int = 1,
+        expected_git_children: int = 109,
     ) -> None:
         theme_check_config = self.sandbox.root / "config" / "theme-check.deploy.yml"
         theme_check_config.parent.mkdir(parents=True, exist_ok=True)
@@ -1535,7 +1569,9 @@ class DeployBlackBoxTests(unittest.TestCase):
 
         events = self.sandbox.events()
         self.assertEqual(len(events), expected_children)
-        self.assertEqual(sum(event["tool"] == "git" for event in events), 109)
+        self.assertEqual(
+            sum(event["tool"] == "git" for event in events), expected_git_children
+        )
         self.assertEqual(
             sum(event["tool"] == "shopify" for event in events),
             expected_shopify_children,
