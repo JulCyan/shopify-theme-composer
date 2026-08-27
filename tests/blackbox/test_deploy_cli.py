@@ -1025,6 +1025,21 @@ class DeployBlackBoxTests(unittest.TestCase):
             expected_version_children=2,
         )
 
+    def test_post_theme_check_missing_config_preserves_verified_readback(self) -> None:
+        self._assert_post_theme_check_validation_failure(
+            scenario="config-missing",
+            run_id="python-post-theme-check-missing-config",
+            failure_phase="input-freeze",
+            expected_children=140,
+            expected_git_children=133,
+            expected_shopify_children=7,
+            expected_outputs=["text", "json"],
+            expected_claims=POST_THEME_CHECK_JSON_FAILURE_CLAIMS,
+            raw_payload=b"synthetic Theme Check missing config raw sentinel",
+            expected_error="read Theme Check config",
+            expected_version_children=2,
+        )
+
     def _assert_post_theme_check_validation_failure(
         self,
         *,
@@ -1557,6 +1572,21 @@ class DeployBlackBoxTests(unittest.TestCase):
             expected_claims=PRE_THEME_CHECK_JSON_FAILURE_CLAIMS,
             raw_payload=b"synthetic Theme Check config drift raw sentinel",
             expected_error="Theme Check config changed during validation",
+            expected_version_children=2,
+        )
+
+    def test_pre_theme_check_missing_config_stops_before_remote_write(self) -> None:
+        self._assert_pre_theme_check_validation_failure(
+            scenario="config-missing",
+            run_id="python-pre-theme-check-missing-config",
+            failure_phase="input-freeze",
+            expected_children=118,
+            expected_git_children=113,
+            expected_shopify_children=5,
+            expected_outputs=["text", "json"],
+            expected_claims=PRE_THEME_CHECK_JSON_FAILURE_CLAIMS,
+            raw_payload=b"synthetic Theme Check missing config raw sentinel",
+            expected_error="read Theme Check config",
             expected_version_children=2,
         )
 

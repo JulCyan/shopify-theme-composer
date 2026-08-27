@@ -391,6 +391,43 @@ fn initial_local_config_failure_precedes_default_git_authority() {
 }
 
 #[test]
+fn final_local_config_reread_failure_follows_candidate_revalidation() {
+    let project = Path::new("/synthetic/project");
+    let plan = plan(project, "/synthetic/tooling/theme-check.yml");
+    let command = theme_check_command(&plan);
+    let candidate = tree(vec![file("assets/app.js", b"app", 0o100644)]);
+    let authority = ThemeCheckCandidateAuthority::DeployArtifact {
+        artifact_root_sha256: candidate.root_sha256.clone().expect("root hash"),
+    };
+    let mut runtime = FakeInputRuntime::passing(candidate, b"root: .\n");
+    runtime.config_reads = VecDeque::from([
+        Ok(b"root: .\n".to_vec()),
+        Err(ThemeCheckError::new(
+            "config-read",
+            "read Theme Check config",
+        )),
+    ]);
+
+    let frozen = freeze_theme_check_inputs_with_runtime(&plan, &command, &authority, &mut runtime)
+        .expect("freeze inputs before final reread failure");
+    let error =
+        verify_theme_check_inputs_stable_with_runtime(&plan, &authority, &frozen, &mut runtime)
+            .expect_err("final config reread must fail");
+
+    assert_eq!(error.category(), "config-read");
+    assert_eq!(error.to_string(), "read Theme Check config");
+    assert_eq!(
+        runtime.calls,
+        [
+            "candidate:freeze-local",
+            "config:read",
+            "candidate:hash-local",
+            "config:read",
+        ]
+    );
+}
+
+#[test]
 fn governed_candidate_revalidates_binding_and_archive_before_config() {
     let project = Path::new("/synthetic/project");
     let plan = plan(project, "/synthetic/tooling/theme-check.yml");

@@ -357,6 +357,10 @@ THEME_CHECK_CONFIG_DRIFT_ERROR = "Theme Check config changed during validation"
 THEME_CHECK_CONFIG_DRIFT_STOP_REASON = (
     "theme-check failed: " + THEME_CHECK_CONFIG_DRIFT_ERROR
 )
+THEME_CHECK_CONFIG_READ_ERROR = "read Theme Check config"
+THEME_CHECK_CONFIG_READ_STOP_REASON = (
+    "theme-check failed: " + THEME_CHECK_CONFIG_READ_ERROR
+)
 SYNC_FAILURE_SUMMARIES = [
     "step deploy-branch-sync failed during pull",
     *STEP_SUMMARIES[1:],
@@ -1773,6 +1777,22 @@ class DeployCliDifferentialTests(unittest.TestCase):
             expected_version_children=2,
         )
 
+    def test_post_theme_check_missing_config_preserves_readback_in_both(self) -> None:
+        self._assert_post_theme_check_validation_failure_in_both(
+            scenario="config-missing",
+            run_id="deploy-cli-post-theme-check-missing-config-differential",
+            failure_phase="input-freeze",
+            expected_children=140,
+            expected_git_children=133,
+            expected_theme_check_children=2,
+            neutral_claims=NEUTRAL_POST_THEME_CHECK_JSON_FAILURE_CLAIMS,
+            expected_summaries=POST_THEME_CHECK_INPUT_FREEZE_FAILURE_SUMMARIES,
+            expected_error=THEME_CHECK_CONFIG_READ_ERROR,
+            expected_stop_reason=THEME_CHECK_CONFIG_READ_STOP_REASON,
+            raw_payload=b"synthetic Theme Check missing config raw sentinel",
+            expected_version_children=2,
+        )
+
     def _assert_post_theme_check_validation_failure_in_both(
         self,
         *,
@@ -2809,6 +2829,22 @@ class DeployCliDifferentialTests(unittest.TestCase):
             expected_error=THEME_CHECK_CONFIG_DRIFT_ERROR,
             expected_stop_reason=THEME_CHECK_CONFIG_DRIFT_STOP_REASON,
             raw_payload=b"synthetic Theme Check config drift raw sentinel",
+            expected_version_children=2,
+        )
+
+    def test_pre_theme_check_missing_config_stops_remote_write_in_both(self) -> None:
+        self._assert_pre_theme_check_validation_failure_in_both(
+            scenario="config-missing",
+            run_id="deploy-cli-pre-theme-check-missing-config-differential",
+            failure_phase="input-freeze",
+            expected_children=118,
+            expected_git_children=113,
+            expected_theme_check_children=2,
+            neutral_claims=NEUTRAL_PRE_THEME_CHECK_JSON_FAILURE_CLAIMS,
+            expected_summaries=PRE_THEME_CHECK_INPUT_FREEZE_FAILURE_SUMMARIES,
+            expected_error=THEME_CHECK_CONFIG_READ_ERROR,
+            expected_stop_reason=THEME_CHECK_CONFIG_READ_STOP_REASON,
+            raw_payload=b"synthetic Theme Check missing config raw sentinel",
             expected_version_children=2,
         )
 
