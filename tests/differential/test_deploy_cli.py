@@ -89,12 +89,38 @@ NEUTRAL_PASSED_CLAIMS = [
     "governed readback Git blob lookup has no internal timeout or cancellation context",
     "readback temporary-directory cleanup outcome is not observable",
 ]
+NEUTRAL_LIVE_PASSED_CLAIMS = [
+    "Shopify theme publish has not been executed",
+    NEUTRAL_FIXED_STORE_CLAIM,
+    "Shopify connected branch is operator-declared and not independently read from Shopify",
+    "OpenSpec-native evidence finalization has not been completed",
+    "runtime path preflight does not bind subsequent directory creation or mutation to the validated root",
+    "connected origin identity samples do not bind subsequent Git network children",
+    "runtime manifest and artifact validation symlink preflight does not bind subsequent file reads",
+    "runtime step report final read is not identity-bound to prior artifact validation",
+    "Theme Check config filesystem reads are not regular-file, identity-bound, or internally bounded",
+    "Theme Check executable identity samples do not bind intervening child executions",
+    "Theme Check temporary snapshot cleanup outcome is not observable",
+    "Theme Check JSON child capture has no internal timeout or output bound",
+    "governed readback Git blob lookup has no internal timeout or cancellation context",
+    "readback temporary-directory cleanup outcome is not observable",
+]
 EXECUTION_SUMMARIES = [
     "Connected deploy branch synchronization completed (up-to-date)",
     "Deploy artifact governance validated",
     "Governed artifact lineage validated",
     "Deploy branch push and post-push remote-ref verification passed",
     "Shopify theme readback passed and final remote CAS matched",
+]
+LIVE_STEP_SUMMARIES = [
+    *STEP_SUMMARIES[:3],
+    "Run Shopify Theme Check against the exact governed deploy candidate before push",
+    *STEP_SUMMARIES[3:],
+]
+LIVE_EXECUTION_SUMMARIES = [
+    *EXECUTION_SUMMARIES[:3],
+    "Pre-push Theme Check passed",
+    *EXECUTION_SUMMARIES[3:],
 ]
 TARGET_LIST_ERROR = (
     "target resolution failed: shopify theme list failed; inspect the declared "
@@ -167,6 +193,9 @@ class DeployCliDifferentialTests(unittest.TestCase):
 
         self.source_initial_claims = extract_source_initial_claims(workflow_source)
         self.source_passed_claims = extract_source_passed_claims(workflow_source)
+        self.source_live_passed_claims = self.source_passed_claims[1:]
+        if len(self.source_live_passed_claims) != 3:
+            self.fail("audited source Live passed Cannot Claim count drifted")
         self.source_push_incomplete_claims = extract_source_claim_function(
             workflow_source,
             "connectorPushVerificationIncompleteCannotClaim",
@@ -433,6 +462,134 @@ class DeployCliDifferentialTests(unittest.TestCase):
             "full child argv/cwd/fd/env/order",
         )
         self.assertEqual(len(rust_events), 126)
+        self.assertEqual(runtime_files(rust_runtime), runtime_files(reference_runtime))
+
+    def test_live_pre_delivery_remains_unpublished_and_matches_closed_evidence(self) -> None:
+        run_id = "deploy-cli-live-pre-differential"
+        for sandbox in (self.rust, self.reference):
+            sandbox.environment["COMPOSER_DEPLOY_THEME_ROLE"] = "main"
+            config = sandbox.root / "config" / "theme-check.deploy.yml"
+            config.parent.mkdir(parents=True, exist_ok=True)
+            config.write_text("root: .\n", encoding="utf-8")
+
+        rust = self.rust.run_deploy(
+            run_id,
+            binary=composer_binary(),
+            json_output=True,
+            extra_arguments=["--confirm-live", "42"],
+        )
+        reference = self.reference.run_deploy(
+            run_id,
+            binary=self.oracle,
+            json_output=True,
+            extra_arguments=["--confirm-live", "42"],
+        )
+
+        self.assertEqual((rust.returncode, reference.returncode), (0, 0))
+        self.assertEqual((rust.stderr, reference.stderr), ("", ""))
+        normalized_rust_stdout = normalize_full_report(
+            json.loads(rust.stdout),
+            sandbox=self.rust,
+            binary=composer_binary(),
+            rust_side=True,
+            source_initial_claims=self.source_initial_claims,
+            source_passed_claims=self.source_live_passed_claims,
+            merged_stdout=True,
+            live_pre=True,
+        )
+        normalized_reference_stdout = normalize_full_report(
+            json.loads(reference.stdout),
+            sandbox=self.reference,
+            binary=self.oracle,
+            rust_side=False,
+            source_initial_claims=self.source_initial_claims,
+            source_passed_claims=self.source_live_passed_claims,
+            merged_stdout=True,
+            live_pre=True,
+        )
+        assert_safe_equal(
+            self,
+            normalized_rust_stdout,
+            normalized_reference_stdout,
+            "Live pre merged stdout",
+        )
+        plan = normalized_rust_stdout.get("plan")
+        if not isinstance(plan, dict):
+            self.fail("Live pre normalized report lost Plan")
+        self.assertTrue(plan.get("live_write"))
+        self.assertFalse(plan.get("publish_invoked"))
+
+        rust_runtime = self.rust.runtime_root(run_id)
+        reference_runtime = self.reference.runtime_root(run_id)
+        rust_report_bytes = (rust_runtime / "reports" / "deploy.json").read_bytes()
+        reference_report_bytes = (
+            reference_runtime / "reports" / "deploy.json"
+        ).read_bytes()
+        assert_safe_equal(
+            self,
+            normalize_full_report(
+                json.loads(rust_report_bytes),
+                sandbox=self.rust,
+                binary=composer_binary(),
+                rust_side=True,
+                source_initial_claims=self.source_initial_claims,
+                source_passed_claims=self.source_live_passed_claims,
+                merged_stdout=False,
+                live_pre=True,
+            ),
+            normalize_full_report(
+                json.loads(reference_report_bytes),
+                sandbox=self.reference,
+                binary=self.oracle,
+                rust_side=False,
+                source_initial_claims=self.source_initial_claims,
+                source_passed_claims=self.source_live_passed_claims,
+                merged_stdout=False,
+                live_pre=True,
+            ),
+            "Live pre persisted report",
+        )
+        assert_safe_equal(
+            self,
+            normalize_execution_manifest(
+                json.loads((rust_runtime / "run-manifest.json").read_bytes()),
+                sandbox=self.rust,
+                report_bytes=rust_report_bytes,
+                rust_side=True,
+                source_passed_claims=self.source_live_passed_claims,
+                neutral_passed_claims=NEUTRAL_LIVE_PASSED_CLAIMS,
+                fixed_claim_index=1,
+            ),
+            normalize_execution_manifest(
+                json.loads(
+                    (reference_runtime / "run-manifest.json").read_bytes()
+                ),
+                sandbox=self.reference,
+                report_bytes=reference_report_bytes,
+                rust_side=False,
+                source_passed_claims=self.source_live_passed_claims,
+                neutral_passed_claims=NEUTRAL_LIVE_PASSED_CLAIMS,
+                fixed_claim_index=1,
+            ),
+            "Live pre runtime manifest",
+        )
+
+        rust_events = normalize_full_events(
+            self.rust.events(), self.rust, composer_binary(), rust_side=True
+        )
+        reference_events = normalize_full_events(
+            self.reference.events(), self.reference, self.oracle, rust_side=False
+        )
+        assert_safe_equal(
+            self,
+            rust_events,
+            reference_events,
+            "Live pre child argv/cwd/fd/env/order",
+        )
+        self.assertEqual(len(rust_events), 140)
+        self.assertTrue(
+            all("publish" not in event.get("argv", []) for event in rust_events)
+        )
         self.assertEqual(runtime_files(rust_runtime), runtime_files(reference_runtime))
 
     def test_target_list_failure_exit_report_and_child_stop_order_match(self) -> None:
@@ -1630,6 +1787,7 @@ def normalize_full_report(
     source_initial_claims: list[str],
     source_passed_claims: list[str],
     merged_stdout: bool,
+    live_pre: bool = False,
 ) -> dict[str, object]:
     normalized = copy.deepcopy(value)
     evidence_finalize = normalized.pop("evidence_finalize", None)
@@ -1653,6 +1811,7 @@ def normalize_full_report(
         plan,
         rust_side=rust_side,
         source_initial_claims=source_initial_claims,
+        step_summaries=LIVE_STEP_SUMMARIES if live_pre else STEP_SUMMARIES,
     )
 
     connected_origin = plan.pop("connected_origin", None)
@@ -1696,30 +1855,44 @@ def normalize_full_report(
         normalized.get("cannot_claim"),
         rust_side=rust_side,
         source_claims=source_passed_claims,
-        neutral_claims=NEUTRAL_PASSED_CLAIMS,
-        fixed_index=2,
+        neutral_claims=(
+            NEUTRAL_LIVE_PASSED_CLAIMS if live_pre else NEUTRAL_PASSED_CLAIMS
+        ),
+        fixed_index=1 if live_pre else 2,
     )
 
     steps = normalized.get("steps")
-    expected_ids = [
-        "deploy-branch-sync",
-        "artifact",
-        "artifact-lineage-merge",
-        "push",
-        "readback",
-    ]
+    expected_ids = (
+        [
+            "deploy-branch-sync",
+            "artifact",
+            "artifact-lineage-merge",
+            "theme-check",
+            "push",
+            "readback",
+        ]
+        if live_pre
+        else [
+            "deploy-branch-sync",
+            "artifact",
+            "artifact-lineage-merge",
+            "push",
+            "readback",
+        ]
+    )
     if not isinstance(steps, list) or [step.get("id") for step in steps] != expected_ids:
         raise AssertionError("execution ordered step shape drifted")
+    expected_summaries = LIVE_EXECUTION_SUMMARIES if live_pre else EXECUTION_SUMMARIES
     if rust_side:
-        if [step.get("summary") for step in steps] != EXECUTION_SUMMARIES:
+        if [step.get("summary") for step in steps] != expected_summaries:
             raise AssertionError("Rust neutral execution summaries drifted")
     else:
-        for step, summary in zip(steps, EXECUTION_SUMMARIES):
+        for step, summary in zip(steps, expected_summaries):
             step["summary"] = summary
 
     sync = steps[0].get("evidence")
     lineage = steps[2].get("evidence")
-    push = steps[3].get("evidence")
+    push = steps[4 if live_pre else 3].get("evidence")
     if not all(isinstance(item, dict) for item in (sync, lineage, push)):
         raise AssertionError("execution evidence object shape drifted")
     if rust_side:
@@ -1759,7 +1932,47 @@ def normalize_full_report(
         push["deploy_delta_path_count"] = 1
         push["deploy_delta_paths_withheld"] = False
 
+    if live_pre:
+        theme_check = steps[3].get("evidence")
+        if not isinstance(theme_check, dict):
+            raise AssertionError("Live Theme Check evidence shape drifted")
+        normalize_theme_check_success_evidence(theme_check, rust_side=rust_side)
+
     return normalize_paths(normalized, sandbox, binary)
+
+
+def normalize_theme_check_success_evidence(
+    evidence: dict[str, object],
+    *,
+    rust_side: bool,
+) -> None:
+    digest_fields = ("candidate_text_sha256", "candidate_json_sha256")
+    status_fields = ("candidate_text_status", "candidate_json_status")
+    if rust_side:
+        if any(field in evidence for field in digest_fields):
+            raise AssertionError("Rust Theme Check evidence exposed raw-output digest")
+        if any(evidence.get(field) != "parsed" for field in status_fields):
+            raise AssertionError("Rust Theme Check safe parser status drifted")
+    else:
+        if any(field in evidence for field in status_fields):
+            raise AssertionError("source Theme Check unexpectedly exposed safe status projection")
+        for field in digest_fields:
+            digest = evidence.pop(field, None)
+            if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+                raise AssertionError("source Theme Check raw-output digest shape drifted")
+            evidence[field.replace("_sha256", "_status")] = "parsed"
+
+    identity = evidence.get("shopify_cli_identity")
+    if not isinstance(identity, dict):
+        raise AssertionError("Theme Check CLI identity evidence shape drifted")
+    if rust_side:
+        if identity.get("version_identity") != "matched" or "version" in identity:
+            raise AssertionError("Rust Theme Check safe CLI identity drifted")
+    else:
+        version = identity.pop("version", None)
+        if not isinstance(version, str) or not version or "version_identity" in identity:
+            raise AssertionError("source Theme Check CLI version shape drifted")
+        identity["version_identity"] = "matched"
 
 
 def normalize_plan_payload(
@@ -1767,6 +1980,7 @@ def normalize_plan_payload(
     *,
     rust_side: bool,
     source_initial_claims: list[str],
+    step_summaries: list[str] = STEP_SUMMARIES,
 ) -> None:
     plan["cannot_claim"] = normalize_claim_vector(
         plan.get("cannot_claim"),
@@ -1777,13 +1991,13 @@ def normalize_plan_payload(
     )
 
     steps = plan.get("steps")
-    if not isinstance(steps, list) or len(steps) != len(STEP_SUMMARIES):
+    if not isinstance(steps, list) or len(steps) != len(step_summaries):
         raise AssertionError("nested Plan ordered step shape drifted")
     if rust_side:
-        if [step.get("summary") for step in steps] != STEP_SUMMARIES:
+        if [step.get("summary") for step in steps] != step_summaries:
             raise AssertionError("Rust nested Plan summaries drifted")
     else:
-        for step, summary in zip(steps, STEP_SUMMARIES):
+        for step, summary in zip(steps, step_summaries):
             step["summary"] = summary
 
     gate = plan.get("source_branch_gate")
@@ -1862,6 +2076,8 @@ def normalize_execution_manifest(
     report_bytes: bytes,
     rust_side: bool,
     source_passed_claims: list[str],
+    neutral_passed_claims: list[str] = NEUTRAL_PASSED_CLAIMS,
+    fixed_claim_index: int = 2,
 ) -> dict[str, object]:
     normalized = copy.deepcopy(value)
     normalize_manifest_timestamps(normalized)
@@ -1869,8 +2085,8 @@ def normalize_execution_manifest(
         normalized.get("cannot_claim"),
         rust_side=rust_side,
         source_claims=source_passed_claims,
-        neutral_claims=NEUTRAL_PASSED_CLAIMS,
-        fixed_index=2,
+        neutral_claims=neutral_passed_claims,
+        fixed_index=fixed_claim_index,
     )
     normalize_registered_report(normalized, report_bytes)
     return normalize_paths(normalized, sandbox, None)
@@ -1941,6 +2157,20 @@ def normalize_full_events(
             if Path(path).exists():
                 raise AssertionError("Shopify pull temp path was not cleaned up")
             arguments[index] = "<readback-temp>"
+        if arguments[:2] == ["theme", "check"]:
+            for flag, replacement in (
+                ("--path", "<theme-check-snapshot-theme>"),
+                ("--config", "<theme-check-snapshot-config>"),
+            ):
+                if arguments.count(flag) != 1:
+                    raise AssertionError(f"Theme Check {flag} argument shape drifted")
+                index = arguments.index(flag) + 1
+                path = arguments[index]
+                if not isinstance(path, str) or not Path(path).is_absolute():
+                    raise AssertionError(f"Theme Check {flag} path is not absolute")
+                if Path(path).exists():
+                    raise AssertionError(f"Theme Check {flag} path was not cleaned up")
+                arguments[index] = replacement
     return normalize_paths(normalized, sandbox, binary)
 
 

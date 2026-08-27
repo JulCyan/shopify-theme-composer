@@ -122,10 +122,12 @@ class DeploySandbox:
         self._write_executable(
             "git",
             r'''import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import sys
+import tarfile
 
 SELECTED_ENV_KEYS = [
     "COMPOSER_DEPLOY_INHERITANCE_SENTINEL",
@@ -261,13 +263,37 @@ def path_listing(relative):
     for path, mode, blob, _body in inventory:
         if path == relative:
             return (mode + " blob " + blob + "\t" + path).encode() + b"\0"
+    config = project_root / relative
+    if relative == "config/theme-check.deploy.yml" and config.is_file():
+        blob = hashlib.sha1(b"synthetic-theme-check-config").hexdigest()
+        return ("100644 blob " + blob + "\t" + relative).encode() + b"\0"
     return b""
 
 def blob_bytes(blob):
     for _path, _mode, candidate, body in inventory:
         if candidate == blob:
             return body
+    config = project_root / "config/theme-check.deploy.yml"
+    if (
+        blob == hashlib.sha1(b"synthetic-theme-check-config").hexdigest()
+        and config.is_file()
+    ):
+        return config.read_bytes()
     return None
+
+def baseline_roots():
+    return sorted({relative.split("/", 1)[0] for relative, _mode, _blob, _body in inventory})
+
+def baseline_archive():
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode="w") as archive:
+        for relative, mode, _blob, body in inventory:
+            entry = tarfile.TarInfo(relative)
+            entry.mode = 0o755 if mode == "100755" else 0o644
+            entry.mtime = 0
+            entry.size = len(body)
+            archive.addfile(entry, io.BytesIO(body))
+    return stream.getvalue()
 
 output = None
 exit_status = 0
@@ -328,6 +354,10 @@ elif command == ["rev-parse", "-q", "--verify", "MERGE_HEAD"]:
     exit_status = 1
 elif command[:3] == ["ls-tree", "-r", "-z"] and command[3] == "--full-tree":
     output = full_tree_listing()
+elif command[:3] == ["ls-tree", "-z", "--name-only"]:
+    output = b"".join(root.encode() + b"\0" for root in baseline_roots())
+elif command[:2] == ["archive", "--format=tar"]:
+    output = baseline_archive()
 elif command[:2] == ["ls-tree", "-z"] and "--" in command:
     relative = command[command.index("--") + 1]
     if os.environ.get("COMPOSER_DEPLOY_TAINT_READBACK_OID") == "1":
@@ -407,7 +437,13 @@ def next_count(name):
 
 call = next_count("COMPOSER_DEPLOY_SHOPIFY_COUNT")
 sequence = next_count("COMPOSER_DEPLOY_EVENT_COUNT")
-stdin_bytes = sys.stdin.buffer.read()
+arguments = sys.argv[1:]
+theme_check_text = (
+    arguments[:2] == ["theme", "check"]
+    and "--output" in arguments
+    and arguments[arguments.index("--output") + 1] == "text"
+)
+stdin_bytes = None if theme_check_text else sys.stdin.buffer.read()
 stdout_stat = os.fstat(sys.stdout.fileno())
 stderr_stat = os.fstat(sys.stderr.fileno())
 event = {
@@ -417,7 +453,7 @@ event = {
     "cwd": os.getcwd(),
     "env": {key: os.environ.get(key) for key in SELECTED_ENV_KEYS},
     "sequence": sequence,
-    "stdin": "data" if stdin_bytes else "eof",
+    "stdin": "pty-not-read" if stdin_bytes is None else ("data" if stdin_bytes else "eof"),
     "tool": "shopify",
 }
 with Path(os.environ["COMPOSER_DEPLOY_EVENT_LOG"]).open("a", encoding="utf-8") as log:
@@ -428,7 +464,10 @@ if os.environ.get("COMPOSER_DEPLOY_SHOPIFY_FAIL") == "1":
     print("synthetic-credential-sentinel", end="", file=sys.stderr)
     raise SystemExit(23)
 
-arguments = sys.argv[1:]
+if arguments == ["version"]:
+    sys.stdout.write("3.99.0-synthetic\n")
+    raise SystemExit(0)
+
 if arguments == ["theme", "list", "--store", "example.myshopify.com", "--json"]:
     sys.stdout.write(json.dumps([{
         "id": "42",
@@ -437,6 +476,23 @@ if arguments == ["theme", "list", "--store", "example.myshopify.com", "--json"]:
         "credential_marker": "synthetic-cli-credential-sentinel",
     }], separators=(",", ":")))
     raise SystemExit(0)
+
+if arguments[:2] == ["theme", "check"]:
+    output_kind = arguments[arguments.index("--output") + 1]
+    if output_kind == "text":
+        theme_root = Path(arguments[arguments.index("--path") + 1])
+        inspected = sum(1 for path in theme_root.rglob("*") if path.is_file())
+        noun = "file" if inspected == 1 else "files"
+        sys.stdout.write(
+            f"Theme Check Summary.\n{inspected} {noun} inspected\n"
+            "with no offenses found.\n"
+        )
+        raise SystemExit(0)
+    if output_kind == "json":
+        sys.stdout.write("[]")
+        raise SystemExit(0)
+    print("unexpected Theme Check output mode", file=sys.stderr)
+    raise SystemExit(98)
 
 if arguments[:2] == ["theme", "pull"]:
     pull_call = next_count("COMPOSER_DEPLOY_PULL_COUNT")

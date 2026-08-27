@@ -2089,6 +2089,80 @@ fn cannot_claim_base_reduces_from_initial_to_pushed_then_exact_passed_vectors() 
 }
 
 #[test]
+fn live_pre_delivery_passes_only_with_readback_and_retains_unpublished_limits() {
+    let mut adapter = complete_delivery_adapter(true, None);
+    adapter.steps.insert(
+        2,
+        (
+            ExecutionStepResult {
+                summary: "untrusted dynamic Theme Check summary".to_owned(),
+                evidence: Some(theme_check_absolute_zero_evidence()),
+                cannot_claim: vec![
+                    THEME_CHECK_CONFIG_FILESYSTEM_CANNOT_CLAIM.to_owned(),
+                    THEME_CHECK_EXECUTABLE_IDENTITY_CANNOT_CLAIM.to_owned(),
+                    THEME_CHECK_SNAPSHOT_CLEANUP_CANNOT_CLAIM.to_owned(),
+                    THEME_CHECK_JSON_CAPTURE_CANNOT_CLAIM.to_owned(),
+                ],
+                ..ExecutionStepResult::default()
+            },
+            None,
+        ),
+    );
+    adapter.artifact_validations.push_back(Ok(()));
+    adapter.steps[4]
+        .0
+        .readback
+        .as_mut()
+        .expect("synthetic readback fact")["role"] = serde_json::json!("main");
+    let mut configured = exact_claim_plan(vec![
+        step(StepId::Artifact, false),
+        step(StepId::ArtifactLineageMerge, false),
+        step(StepId::ThemeCheck, false),
+        step(StepId::Push, true),
+        step(StepId::Readback, true),
+    ]);
+    configured.theme_check_mode = ThemeCheckMode::Pre;
+    configured.live_write = true;
+    configured.publish_invoked = false;
+    configured.target.as_mut().expect("synthetic target").role = "main".to_owned();
+
+    let outcome = execute_with_adapter(configured, &mut adapter);
+
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.report.status, ExecutionStatus::Passed);
+    assert_eq!(
+        outcome.report.deployment_status,
+        DeploymentStatus::ReadbackVerified
+    );
+    assert_eq!(outcome.report.theme_check_status, ThemeCheckStatus::Passed);
+    assert!(outcome.report.plan.live_write);
+    assert!(!outcome.report.plan.publish_invoked);
+    assert_eq!(
+        outcome.report.cannot_claim,
+        claims(&[
+            PUBLISH_LIMITATION,
+            ROLLOUT_LIMITATION,
+            BINDING_LIMITATION,
+            FINALIZATION_LIMITATION,
+            RUNTIME_ROOT_LIMITATION,
+            THEME_CHECK_CONFIG_FILESYSTEM_CANNOT_CLAIM,
+            THEME_CHECK_EXECUTABLE_IDENTITY_CANNOT_CLAIM,
+            THEME_CHECK_SNAPSHOT_CLEANUP_CANNOT_CLAIM,
+            THEME_CHECK_JSON_CAPTURE_CANNOT_CLAIM,
+        ])
+    );
+    assert!(
+        outcome
+            .report
+            .plan
+            .steps
+            .iter()
+            .flat_map(|step| &step.command)
+            .all(|argument| argument != "publish")
+    );
+}
+
+#[test]
 fn passed_report_projects_only_closed_limitations_in_actual_first_occurrence_order() {
     let mut adapter = complete_delivery_adapter(
         true,

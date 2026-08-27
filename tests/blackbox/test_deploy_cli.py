@@ -413,6 +413,72 @@ class DeployBlackBoxTests(unittest.TestCase):
                 )
                 self.sandbox.assert_no_remote_mutation_argv(self)
 
+    def test_live_full_fake_delivery_stays_unpublished_and_cannot_claim_live(self) -> None:
+        self.sandbox.environment["COMPOSER_DEPLOY_THEME_ROLE"] = "main"
+        theme_check_config = self.sandbox.root / "config" / "theme-check.deploy.yml"
+        theme_check_config.parent.mkdir(parents=True, exist_ok=True)
+        theme_check_config.write_text("root: .\n", encoding="utf-8")
+
+        completed = self.sandbox.run_deploy(
+            "python-live-full",
+            json_output=True,
+            extra_arguments=["--confirm-live", "42"],
+        )
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(completed.stderr, "")
+        report = self.sandbox.report("python-live-full")
+        self.assertEqual(report["status"], "passed")
+        self.assertEqual(report["deployment_status"], "readback_verified")
+        self.assertEqual(report["theme_check_status"], "passed")
+        self.assertTrue(report["plan"]["live_write"])
+        self.assertFalse(report["plan"]["publish_invoked"])
+        self.assertEqual(
+            report["cannot_claim"],
+            [
+                "Shopify theme publish has not been executed",
+                "all configured store rollouts have not been completed",
+                "Shopify connected branch is operator-declared and not independently read from Shopify",
+                "OpenSpec-native evidence finalization has not been completed",
+                "runtime path preflight does not bind subsequent directory creation or mutation to the validated root",
+                "connected origin identity samples do not bind subsequent Git network children",
+                "runtime manifest and artifact validation symlink preflight does not bind subsequent file reads",
+                "runtime step report final read is not identity-bound to prior artifact validation",
+                "Theme Check config filesystem reads are not regular-file, identity-bound, or internally bounded",
+                "Theme Check executable identity samples do not bind intervening child executions",
+                "Theme Check temporary snapshot cleanup outcome is not observable",
+                "Theme Check JSON child capture has no internal timeout or output bound",
+                "governed readback Git blob lookup has no internal timeout or cancellation context",
+                "readback temporary-directory cleanup outcome is not observable",
+            ],
+        )
+        events = self.sandbox.events()
+        theme_check_events = [
+            event
+            for event in events
+            if event["tool"] == "shopify"
+            and event["argv"][:2] == ["theme", "check"]
+        ]
+        self.assertEqual(len(theme_check_events), 2)
+        by_output = {
+            event["argv"][event["argv"].index("--output") + 1]: event
+            for event in theme_check_events
+        }
+        self.assertEqual(by_output["text"]["stdin"], "pty-not-read")
+        self.assertEqual(by_output["json"]["stdin"], "eof")
+        self.assertTrue(all(event["combined_output"] for event in theme_check_events))
+        self.assertEqual(
+            sum(
+                event["tool"] == "shopify" and event["argv"] == ["version"]
+                for event in events
+            ),
+            2,
+        )
+        self.assertTrue(
+            all("publish" not in event["argv"] for event in events),
+            "Live target execution must not introduce a publish command",
+        )
+
     def test_sync_pull_exit_23_is_preserved_after_remote_and_conflict_prefix(self) -> None:
         self.sandbox.environment["COMPOSER_DEPLOY_GIT_FAIL_CALL"] = "21"
         started = time.monotonic()
