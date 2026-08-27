@@ -1035,6 +1035,38 @@ class DeployBlackBoxTests(unittest.TestCase):
             "deploy branch moved during Shopify Connector readback",
         )
 
+    def test_no_content_final_cas_failure_uses_source_final_cas_vector(self) -> None:
+        self.sandbox.environment["COMPOSER_DEPLOY_NO_CONTENT"] = "1"
+        self.sandbox.environment["COMPOSER_DEPLOY_REMOTE_SCENARIO"] = (
+            "final-cas-mismatch"
+        )
+        completed = self.sandbox.run_deploy(
+            "python-no-content-final-cas-mismatch",
+            json_output=True,
+        )
+
+        self.assertEqual(completed.returncode, 1)
+        report = self.sandbox.report("python-no-content-final-cas-mismatch")
+        self.assertEqual(report["status"], "incomplete")
+        self.assertEqual(report["deployment_status"], "readback_verified")
+        push = report["steps"][3]
+        self.assertFalse(push["evidence"]["deploy_content_changed"])
+        self.assertEqual(push["evidence"]["deploy_delta_path_count"], 0)
+        self.assertEqual(push["evidence"]["deploy_delta_paths"], [])
+        self.assertEqual(report["cannot_claim"], FINAL_CAS_FAILURE_CLAIMS)
+        self.assertNotIn(NO_CONTENT_CLAIM, report["cannot_claim"])
+        self.assertEqual(len(self.sandbox.events()), 126)
+
+        manifest = json.loads(
+            (
+                self.sandbox.runtime_root("python-no-content-final-cas-mismatch")
+                / "run-manifest.json"
+            ).read_bytes()
+        )
+        self.assertEqual(manifest["status"], "failed")
+        self.assertEqual(manifest["cannot_claim"], FINAL_CAS_FAILURE_CLAIMS)
+        self.assertNotIn(NO_CONTENT_CLAIM, manifest["cannot_claim"])
+
     def test_final_remote_cas_child_failure_preserves_readback_and_exit_code(self) -> None:
         self.sandbox.environment["COMPOSER_DEPLOY_REMOTE_SCENARIO"] = (
             "final-cas-unavailable"

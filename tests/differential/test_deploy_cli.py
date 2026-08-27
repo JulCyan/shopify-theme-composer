@@ -326,6 +326,7 @@ class DeployCliDifferentialTests(unittest.TestCase):
             workflow_source,
             "noContentDeliveryCannotClaim",
         )
+        self.source_no_content_claim = source_no_content_claim
         self.source_no_content_passed_claims = [
             self.source_passed_claims[0],
             source_no_content_claim,
@@ -1011,6 +1012,139 @@ class DeployCliDifferentialTests(unittest.TestCase):
             artifact_root_sha256(rust_inventory),
             artifact_root_sha256(reference_inventory),
         )
+
+    def test_no_content_final_cas_failure_uses_source_vector_in_both(self) -> None:
+        run_id = "deploy-cli-no-content-final-cas-mismatch-differential"
+        for sandbox in (self.rust, self.reference):
+            sandbox.environment["COMPOSER_DEPLOY_NO_CONTENT"] = "1"
+            sandbox.environment["COMPOSER_DEPLOY_REMOTE_SCENARIO"] = (
+                "final-cas-mismatch"
+            )
+
+        rust = self.rust.run_deploy(
+            run_id,
+            binary=composer_binary(),
+            json_output=True,
+        )
+        reference = self.reference.run_deploy(
+            run_id,
+            binary=self.oracle,
+            json_output=True,
+        )
+
+        self.assertEqual((rust.returncode, reference.returncode), (1, 1))
+        rust_merged = json.loads(rust.stdout)
+        reference_merged = json.loads(reference.stdout)
+        self.assertNotIn(NO_CONTENT_LIMITATION, rust_merged["cannot_claim"])
+        self.assertNotIn(
+            self.source_no_content_claim,
+            reference_merged["cannot_claim"],
+        )
+        assert_safe_equal(
+            self,
+            normalize_final_cas_failure_report(
+                rust_merged,
+                sandbox=self.rust,
+                binary=composer_binary(),
+                rust_side=True,
+                source_initial_claims=self.source_initial_claims,
+                source_final_cas_claims=self.source_final_cas_incomplete_claims,
+                merged_stdout=True,
+                deploy_delta_path_count=0,
+            ),
+            normalize_final_cas_failure_report(
+                reference_merged,
+                sandbox=self.reference,
+                binary=self.oracle,
+                rust_side=False,
+                source_initial_claims=self.source_initial_claims,
+                source_final_cas_claims=self.source_final_cas_incomplete_claims,
+                merged_stdout=True,
+                deploy_delta_path_count=0,
+            ),
+            "no-content final remote CAS mismatch merged report",
+        )
+
+        rust_runtime = self.rust.runtime_root(run_id)
+        reference_runtime = self.reference.runtime_root(run_id)
+        rust_report = (rust_runtime / "reports" / "deploy.json").read_bytes()
+        reference_report = (
+            reference_runtime / "reports" / "deploy.json"
+        ).read_bytes()
+        assert_safe_equal(
+            self,
+            normalize_final_cas_failure_report(
+                json.loads(rust_report),
+                sandbox=self.rust,
+                binary=composer_binary(),
+                rust_side=True,
+                source_initial_claims=self.source_initial_claims,
+                source_final_cas_claims=self.source_final_cas_incomplete_claims,
+                merged_stdout=False,
+                deploy_delta_path_count=0,
+            ),
+            normalize_final_cas_failure_report(
+                json.loads(reference_report),
+                sandbox=self.reference,
+                binary=self.oracle,
+                rust_side=False,
+                source_initial_claims=self.source_initial_claims,
+                source_final_cas_claims=self.source_final_cas_incomplete_claims,
+                merged_stdout=False,
+                deploy_delta_path_count=0,
+            ),
+            "no-content final remote CAS mismatch persisted report",
+        )
+        assert_safe_equal(
+            self,
+            normalize_execution_failure_manifest(
+                json.loads((rust_runtime / "run-manifest.json").read_bytes()),
+                sandbox=self.rust,
+                report_bytes=rust_report,
+                rust_side=True,
+                source_claims=self.source_final_cas_incomplete_claims,
+                neutral_claims=NEUTRAL_FINAL_CAS_INCOMPLETE_CLAIMS,
+                expected_rust_error=FINAL_CAS_ERROR,
+                fixed_claim_index=2,
+            ),
+            normalize_execution_failure_manifest(
+                json.loads(
+                    (reference_runtime / "run-manifest.json").read_bytes()
+                ),
+                sandbox=self.reference,
+                report_bytes=reference_report,
+                rust_side=False,
+                source_claims=self.source_final_cas_incomplete_claims,
+                neutral_claims=NEUTRAL_FINAL_CAS_INCOMPLETE_CLAIMS,
+                expected_rust_error=FINAL_CAS_ERROR,
+                fixed_claim_index=2,
+            ),
+            "no-content final remote CAS mismatch runtime manifest",
+        )
+
+        rust_events = normalize_full_events(
+            self.rust.events(), self.rust, composer_binary(), rust_side=True
+        )
+        reference_events = normalize_full_events(
+            self.reference.events(), self.reference, self.oracle, rust_side=False
+        )
+        assert_safe_equal(
+            self,
+            rust_events,
+            reference_events,
+            "no-content final remote CAS mismatch child order",
+        )
+        self.assertEqual(len(rust_events), 126)
+        rust_inventory = artifact_inventory(self.rust.root / "dist" / "alpha-store")
+        reference_inventory = artifact_inventory(
+            self.reference.root / "dist" / "alpha-store"
+        )
+        self.assertEqual(rust_inventory, reference_inventory)
+        self.assertEqual(
+            artifact_root_sha256(rust_inventory),
+            artifact_root_sha256(reference_inventory),
+        )
+        self.assertEqual(runtime_files(rust_runtime), runtime_files(reference_runtime))
 
     def test_no_content_delivery_passes_with_exact_claim_and_child_order(self) -> None:
         run_id = "deploy-cli-no-content-differential"
@@ -3799,6 +3933,7 @@ def normalize_final_cas_failure_report(
     source_final_cas_claims: list[str],
     merged_stdout: bool,
     remote_unavailable: bool = False,
+    deploy_delta_path_count: int = 1,
 ) -> dict[str, object]:
     normalized = normalize_execution_failure_base(
         value,
@@ -3829,7 +3964,7 @@ def normalize_final_cas_failure_report(
         if "output" in push:
             raise AssertionError("Rust final-CAS prefix exposed push output")
         if (
-            push.get("deploy_delta_path_count") != 1
+            push.get("deploy_delta_path_count") != deploy_delta_path_count
             or push.get("deploy_delta_paths_withheld") is not False
         ):
             raise AssertionError("Rust final-CAS push projection drifted")
@@ -3837,7 +3972,7 @@ def normalize_final_cas_failure_report(
         raw = push.pop("output", None)
         if not isinstance(raw, str):
             raise AssertionError("source final-CAS push output shape drifted")
-        push["deploy_delta_path_count"] = 1
+        push["deploy_delta_path_count"] = deploy_delta_path_count
         push["deploy_delta_paths_withheld"] = False
 
     safe_failure: dict[str, object] = {

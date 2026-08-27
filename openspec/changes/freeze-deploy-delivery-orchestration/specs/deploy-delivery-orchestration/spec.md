@@ -1021,7 +1021,7 @@ Evidence语义 MUST保持下列层级独立：
 9. Publish；
 10. Live。
 
-`readback_verified`只能证明已pull并逐byte验证的paths和final remote CAS，不证明Publish或Live。No-content deploy必须额外声明本轮theme tree无内容变化、不能声称Connector发生内容写入。Theme Check mode none必须声明未请求；post Theme Check失败即使readback通过也保持incomplete并保留已发生的push/readback事实。Operator-declared connected branch始终保留限制，直到存在独立canonical Connector binding readback；本change不得伪造该能力。
+`readback_verified`只能证明已pull的scoped paths通过逐byte验证；final remote CAS由readback step evidence另行表达，CAS failure仍可保留该deployment status但阻断overall passed。它不证明Publish或Live。No-content deploy在passed与post-Theme-Check-failed reducer中声明本轮theme tree无内容变化、不能声称Connector发生内容写入；source final-CAS failure reducer改选final-CAS base并丢弃该专项限制，这一疑似缺陷按原行为冻结而不是静默修复。Theme Check mode none必须声明未请求；post Theme Check失败即使readback通过也保持incomplete并保留已发生的push/readback事实。Operator-declared connected branch始终保留限制，直到存在独立canonical Connector binding readback；本change不得伪造该能力。
 
 #### Scenario: full non-Live delivery evidence
 - **GIVEN** artifact、lineage、push CAS、target、readback全部passed
@@ -1057,6 +1057,11 @@ Evidence语义 MUST保持下列层级独立：
 - **GIVEN** governed push/readback已passed且push evidence证明theme tree无内容变化，随后post Theme Check text child以positive exit失败
 - **WHEN** final report与runtime manifest应用closed reducer
 - **THEN** no-content limitation exact位于post-theme-check-failed base之前，两项事实都保留；push delta为changed=false/count0/empty paths，overall=`incomplete`、deployment=`readback_verified`、Theme Check=`failed`且top-level保留child exit。任一限制覆盖另一项、把no-content误当skip push/readback、改回passed或重排conditional limitations的mutants失败
+
+#### Scenario: no-content与final-CAS failure使用source替换式reducer
+- **GIVEN** push evidence证明theme tree无内容变化，Shopify scoped readback已逐bytepassed，但最终remote CAS mismatch
+- **WHEN** failed-readback reducer生成report与runtime manifest
+- **THEN** push evidence仍为changed=false/count0/empty paths，overall=`incomplete`且deployment=`readback_verified`；Cannot Claim exact使用final-CAS base与实际conditional limitations，不保留no-content limitation。实现不得据此改写push事实、跳过readback或升级成功，也不得在忠实重写中自行把no-content重新插入该source vector；该事实丢失只可由独立hardening change改变
 
 #### Scenario: no readback no remote success claim
 - **GIVEN** dry-run、push-only、push ambiguity或readback failure

@@ -121,7 +121,7 @@ Origin equality仍只是离散sample；pull/fetch/push/ls-remote都继续使用l
 
 这套顺序是同步straight-line workflow，不新增长期状态机。Report状态只投影已经发生的steps：local failure=`failed`，可能已远程生效但证据不完整=`incomplete`，full commit/push/readback=`passed`。
 
-Step evidence不是runner内部observation log。Source在readback早期、artifact ShellAdapter构造result前的command/load/decode/first-governance、lineage report消费、push precommand与Theme Check pre-ratchet failure返回empty domain evidence；sync则随source返回点保留增长prefix。Artifact successful RunStep evidence却会在high-level检查structured report前先写入report step，所以missing report或second governance failure保留closed 5-key artifact result；push ambiguous/post-binding、readback final-CAS、Theme Check actual ratchet failure也保留各自完整late evidence。No-content与post Theme Check failure是可叠加事实：reducer先放no-content limitation再放post-failure base，不能用单一“最终失败原因”覆盖。Credential清理只删除或固定投影source已有字段，不授权把attempts、delta、arbitrary result map或已加载report内容补进原本empty的failure shape。
+Step evidence不是runner内部observation log。Source在readback早期、artifact ShellAdapter构造result前的command/load/decode/first-governance、lineage report消费、push precommand与Theme Check pre-ratchet failure返回empty domain evidence；sync则随source返回点保留增长prefix。Artifact successful RunStep evidence却会在high-level检查structured report前先写入report step，所以missing report或second governance failure保留closed 5-key artifact result；push ambiguous/post-binding、readback final-CAS、Theme Check actual ratchet failure也保留各自完整late evidence。No-content与post Theme Check failure是可叠加事实：reducer先放no-content limitation再放post-failure base，不能用单一“最终失败原因”覆盖。Final-CAS failure却按source直接选择failed-readback base，仅把closed conditional limitations带回，因此会丢掉此前的no-content limitation；本change忠实冻结这一疑似缺陷并列入独立hardening review，不在Rust中静默统一两种reducer。Credential清理只删除或固定投影source已有字段，不授权把attempts、delta、arbitrary result map或已加载report内容补进原本empty的failure shape。
 
 Executor SourceCommit又是独立stdout-only Output family：使用executor context和adapter root-or-dot，before/after按source分支调用，success stderr丢弃。它不能借用runtime provenance、source gate或connected HEAD结果，也不能统一成CombinedOutput。
 
@@ -221,7 +221,7 @@ Cannot Claim由执行阶段收窄而不是清空：push后仍无readback，readb
 - Deploy report reader有pre/open/post inode+metadata gate，而evaluation reader只有pre-Lstat与content hash/canonical gate；后者保留Lstat→Open replacement acceptance window，公开声明不能把它误写成uniform race-free reader。
 - PTY、network timeout与remote-ref readback有platform差异；实现只声称tested Unix/direct-child行为，不声称descendant cleanup或host-crash durability。
 - Signal context只覆盖Plan后executor的ctx-aware call sites；pre-Plan与明确Background例外不保证graceful cancellation。本change通过injectable context seam验证分层，不执行真实OS signal注入，故actual signal timing仍为Cannot Claim。
-- No-content deploy可能产生passed readback但没有本轮内容delta；report必须保留no-content Cannot Claim。
+- No-content deploy可能产生passed readback但没有本轮内容delta；passed与post-Theme-Check-failed reducer保留no-content Cannot Claim，但source final-CAS failure reducer会丢弃它。是否让所有failure vector统一保留该事实属于独立hardening change，不能在忠实重写中静默修复。
 
 ## Migration Plan
 
