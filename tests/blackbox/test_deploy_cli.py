@@ -1,0 +1,534 @@
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import sys
+import time
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from deploy_cli_test_support import (
+    CONNECTED_HEAD,
+    DEPLOY_BRANCH,
+    DeploySandbox,
+    SELECTED_ENV_KEYS,
+    SYNTHETIC_CLI_CREDENTIAL_SENTINEL,
+    SYNTHETIC_CREDENTIAL_SENTINEL,
+    SYNTHETIC_RAW_OUTPUT_SENTINEL,
+    SYNTHETIC_REMOTE_CREDENTIAL_SENTINEL,
+)
+
+
+class DeployBlackBoxTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.sandbox = DeploySandbox()
+
+    def tearDown(self) -> None:
+        self.sandbox.close()
+
+    def test_dry_json_is_canonical_and_has_zero_remote_tool_families(self) -> None:
+        completed = self.sandbox.run_deploy(
+            "python-dry",
+            source_class="dev",
+            dry_run=True,
+            configured=False,
+            json_output=True,
+        )
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(completed.stderr, "")
+        report = json.loads(completed.stdout)
+        self.assertEqual(completed.stdout, self.sandbox.canonical_json(report))
+        self.assertEqual(report["capability"], "deploy")
+        self.assertEqual(report["run_id"], "python-dry")
+        self.assertFalse(report["remote_write"])
+        self.assertEqual(
+            report["target_resolution"]["summary"],
+            "target resolution not executed in dry-run",
+        )
+        self.assertEqual(self.sandbox.tool_names(), ["git"] * 9)
+        self.sandbox.assert_process_basics(self, expected_git_calls=9)
+        self.sandbox.assert_initial_invocations(
+            self,
+            source_class="dev",
+            include_shopify=False,
+            connected_git_calls=0,
+        )
+        self.assertFalse((self.sandbox.root / "dist" / "alpha-store").exists())
+        self.sandbox.assert_no_remote_mutation_argv(self)
+
+    def test_missing_selector_and_connected_branch_stop_at_exact_early_gates(self) -> None:
+        cases = [
+            ("python-missing-selector", False, "target-identity-validation"),
+            (
+                "python-missing-connected-branch",
+                True,
+                "target-connected-branch-validation",
+            ),
+        ]
+        for run_id, add_selector, expected_phase in cases:
+            with self.subTest(run_id=run_id):
+                self.sandbox.reset_observations()
+                completed = self.sandbox.run_deploy(
+                    run_id,
+                    configured=False,
+                    target_theme_id="42" if add_selector else None,
+                )
+
+                self.assertEqual(completed.returncode, 1)
+                self.assertEqual(completed.stdout, "")
+                report = self.sandbox.report(run_id)
+                self.assertEqual(report["phase"], expected_phase)
+                self.assertEqual(self.sandbox.tool_names(), ["git"] * 9)
+                self.sandbox.assert_process_basics(self, expected_git_calls=9)
+                self.sandbox.assert_initial_invocations(
+                    self,
+                    source_class="main",
+                    include_shopify=False,
+                    connected_git_calls=0,
+                )
+                self.sandbox.assert_no_remote_mutation_argv(self)
+
+    def test_target_list_exit_23_maps_to_one_and_withholds_all_child_bytes(self) -> None:
+        self.sandbox.environment["COMPOSER_DEPLOY_SHOPIFY_FAIL"] = "1"
+        completed = self.sandbox.run_deploy("python-target-list-23")
+
+        self.assertEqual(completed.returncode, 1)
+        self.assertEqual(completed.stdout, "")
+        self.assertEqual(self.sandbox.tool_names(), ["git"] * 9 + ["shopify"])
+        self.assertEqual(
+            self.sandbox.report("python-target-list-23")["phase"],
+            "target-resolution",
+        )
+        self.sandbox.assert_process_basics(
+            self,
+            expected_git_calls=9,
+            expected_shopify_calls=1,
+        )
+        self.sandbox.assert_initial_invocations(
+            self,
+            source_class="main",
+            include_shopify=True,
+            connected_git_calls=0,
+        )
+        self.sandbox.assert_sentinel_absent(
+            self,
+            "python-target-list-23",
+            completed,
+            SYNTHETIC_CREDENTIAL_SENTINEL,
+        )
+        self.sandbox.assert_no_remote_mutation_argv(self)
+
+    def test_lineage_child_exit_23_is_preserved_and_stops_at_call_14(self) -> None:
+        self.sandbox.environment["COMPOSER_DEPLOY_GIT_FAIL_CALL"] = "14"
+        completed = self.sandbox.run_deploy("python-lineage-parent-23")
+
+        self.assertEqual(completed.returncode, 23)
+        self.assertEqual(completed.stdout, "")
+        self.assertEqual(self.sandbox.tool_names(), ["git"] * 9 + ["shopify"] + ["git"] * 5)
+        self.assertEqual(
+            self.sandbox.report("python-lineage-parent-23")["phase"],
+            "deploy-lineage-parent-resolution",
+        )
+        self.sandbox.assert_process_basics(
+            self,
+            expected_git_calls=14,
+            expected_shopify_calls=1,
+        )
+        self.sandbox.assert_initial_invocations(
+            self,
+            source_class="main",
+            include_shopify=True,
+            connected_git_calls=5,
+        )
+        self.sandbox.assert_sentinel_absent(
+            self,
+            "python-lineage-parent-23",
+            completed,
+            SYNTHETIC_CREDENTIAL_SENTINEL,
+        )
+        self.sandbox.assert_no_remote_mutation_argv(self)
+
+    def test_full_fake_execution_locks_order_cwd_env_push_and_readback_files(self) -> None:
+        completed = self.sandbox.run_deploy("python-full", json_output=True)
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(completed.stderr, "")
+        merged = json.loads(completed.stdout)
+        self.assertEqual(completed.stdout, self.sandbox.canonical_json(merged))
+        self.assertEqual(merged["status"], "passed")
+        self.assertEqual(merged["deployment_status"], "readback_verified")
+
+        runtime = self.sandbox.runtime_root("python-full")
+        report_path = runtime / "reports" / "deploy.json"
+        report_bytes = report_path.read_bytes()
+        report = json.loads(report_bytes)
+        self.assertFalse(report["plan"]["publish_invoked"])
+        self.assertEqual(
+            report_bytes,
+            self.sandbox.canonical_json(report).encode(),
+        )
+        steps = {step["id"]: step for step in report["steps"]}
+        self.assertEqual(set(steps), {
+            "deploy-branch-sync",
+            "artifact",
+            "artifact-lineage-merge",
+            "push",
+            "readback",
+        })
+        self.assertTrue(all(step["status"] == "passed" for step in steps.values()))
+        self.assertEqual(steps["artifact-lineage-merge"]["evidence"]["outcome"], "reused")
+        self.assertEqual(steps["push"]["evidence"]["push_result"], "up_to_date")
+        self.assertEqual(steps["push"]["evidence"]["remote_sha"], CONNECTED_HEAD)
+        self.assertEqual(steps["readback"]["evidence"]["readback_attempts"], 1)
+        self.assertEqual(
+            steps["readback"]["evidence"]["final_remote_cas_status"],
+            "passed",
+        )
+
+        manifest = json.loads((runtime / "run-manifest.json").read_bytes())
+        self.assertEqual(manifest["status"], "succeeded")
+        self.assertEqual(manifest["artifacts"], [
+            {
+                "content_type": "application/json",
+                "evidence_eligibility": "feature-evidence",
+                "path": "reports/deploy.json",
+                "role": "report",
+                "sensitivity": "passed",
+                "sha256": hashlib.sha256(report_bytes).hexdigest(),
+                "size_bytes": len(report_bytes),
+            }
+        ])
+        self.assertEqual(
+            sorted(
+                path.relative_to(self.sandbox.root / "dist" / "alpha-store").as_posix()
+                for path in (self.sandbox.root / "dist" / "alpha-store").rglob("*")
+                if path.is_file()
+            ),
+            [
+                "config/settings_schema.json",
+                "layout/theme.liquid",
+                "snippets/fixture.liquid",
+                "templates/product.json",
+            ],
+        )
+
+        events = self.sandbox.events()
+        self.assertEqual(len(events), 144)
+        self.assertEqual([event["sequence"] for event in events], list(range(1, 145)))
+        self.assertEqual(sum(event["tool"] == "git" for event in events), 141)
+        self.assertEqual(sum(event["tool"] == "shopify" for event in events), 3)
+        self.assertTrue(all(set(event["env"]) == set(SELECTED_ENV_KEYS) for event in events))
+        data_events = [event for event in events if event["stdin"] == "data"]
+        self.assertEqual([event["call"] for event in data_events], [65, 68, 84, 87, 112, 115])
+        self.assertTrue(
+            all(
+                event["tool"] == "git"
+                and event["argv"][-2:] == ["interpret-trailers", "--parse"]
+                for event in data_events
+            )
+        )
+
+        git = {event["call"]: event for event in events if event["tool"] == "git"}
+        self.assertTrue(all(git[call]["cwd"] == str(self.sandbox.root) for call in range(32, 42)))
+        self.assertTrue(all(git[call]["cwd"] == str(self.sandbox.root) for call in range(48, 83)))
+
+        sync_pull = git[21]
+        self.assertEqual(
+            sync_pull["argv"],
+            [
+                "-C",
+                str(self.sandbox.connected),
+                "pull",
+                "--no-rebase",
+                "--no-edit",
+                "origin",
+                DEPLOY_BRANCH,
+            ],
+        )
+        self.assertEqual(sync_pull["cwd"], str(self.sandbox.caller_cwd))
+        self.assertTrue(sync_pull["combined_output"])
+        self.assertEqual(sync_pull["env"]["GIT_TERMINAL_PROMPT"], "0")
+        self.assertEqual(sync_pull["env"]["GCM_INTERACTIVE"], "never")
+        self.assertEqual(sync_pull["env"]["GIT_MERGE_AUTOEDIT"], "no")
+        self.assertEqual(sync_pull["env"]["GIT_EDITOR"], "true")
+        self.assertEqual(sync_pull["env"]["GIT_SEQUENCE_EDITOR"], "true")
+
+        push = git[134]
+        exact_ref = f"refs/heads/{DEPLOY_BRANCH}"
+        self.assertEqual(
+            push["argv"],
+            [
+                "-C",
+                str(self.sandbox.connected),
+                "push",
+                "origin",
+                f"{CONNECTED_HEAD}:{exact_ref}",
+            ],
+        )
+        self.assertEqual(push["cwd"], str(self.sandbox.root))
+        self.assertTrue(push["combined_output"])
+        self.assertEqual(push["env"]["GIT_TERMINAL_PROMPT"], "0")
+        self.assertEqual(push["env"]["GCM_INTERACTIVE"], "never")
+        self.assertEqual(push["env"]["GIT_SSH_COMMAND"], "ssh -F /synthetic/config -o BatchMode=no")
+        exact_remote_argv = [
+            "-C",
+            str(self.sandbox.connected),
+            "ls-remote",
+            "--refs",
+            "origin",
+            exact_ref,
+        ]
+        exact_remote_events = [event for event in events if event["argv"] == exact_remote_argv]
+        self.assertEqual(len(exact_remote_events), 3)
+        push_index = events.index(push)
+        self.assertLess(events.index(exact_remote_events[0]), push_index)
+        self.assertEqual(events[push_index + 1], exact_remote_events[1])
+        self.assertGreater(events.index(exact_remote_events[2]), push_index + 1)
+
+        shopify = [event for event in events if event["tool"] == "shopify"]
+        self.assertEqual([event["call"] for event in shopify], [1, 2, 3])
+        self.assertEqual(shopify[0]["argv"], shopify[1]["argv"])
+        pull = shopify[2]
+        self.assertEqual(
+            pull["argv"][:10],
+            [
+                "theme",
+                "pull",
+                "--store",
+                "example.myshopify.com",
+                "--theme",
+                "42",
+                "--only",
+                "layout/theme.liquid",
+                "--path",
+                pull["argv"][9],
+            ],
+        )
+        self.assertEqual(pull["argv"][10:], ["--force"])
+        self.assertFalse(Path(pull["argv"][9]).exists())
+        self.assertEqual(pull["cwd"], str(self.sandbox.caller_cwd))
+        self.assertTrue(pull["combined_output"])
+        self.assertTrue(all("publish" not in event["argv"] for event in events))
+
+        raw_child_bytes = f"  {SYNTHETIC_RAW_OUTPUT_SENTINEL}  \n".encode()
+        for sentinel in (
+            SYNTHETIC_REMOTE_CREDENTIAL_SENTINEL,
+            SYNTHETIC_CLI_CREDENTIAL_SENTINEL,
+            SYNTHETIC_RAW_OUTPUT_SENTINEL,
+            hashlib.sha256(raw_child_bytes).hexdigest(),
+        ):
+            self.sandbox.assert_sentinel_absent(
+                self,
+                "python-full",
+                completed,
+                sentinel,
+            )
+
+    def test_eventual_readback_retries_mismatch_then_completes_without_stopping(self) -> None:
+        self.sandbox.environment["COMPOSER_DEPLOY_PULL_SCENARIO"] = "eventual"
+        completed = self.sandbox.run_deploy("python-eventual", json_output=True)
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(completed.stderr, "")
+        report = self.sandbox.report("python-eventual")
+        self.assertEqual(report["status"], "passed")
+        readback = next(step for step in report["steps"] if step["id"] == "readback")
+        self.assertEqual(readback["status"], "passed")
+        self.assertEqual(readback["evidence"]["readback_attempts"], 2)
+        self.assertEqual(readback["evidence"]["readback_poll_interval"], "5s")
+        self.assertEqual(readback["evidence"]["final_remote_cas_status"], "passed")
+
+        events = self.sandbox.events()
+        pulls = [
+            event
+            for event in events
+            if event["tool"] == "shopify"
+            and event["argv"][:2] == ["theme", "pull"]
+        ]
+        self.assertEqual(len(events), 145)
+        self.assertEqual(len(pulls), 2)
+        roots = [Path(event["argv"][event["argv"].index("--path") + 1]) for event in pulls]
+        self.assertNotEqual(roots[0], roots[1])
+        self.assertTrue(all(not root.exists() for root in roots))
+        self.assertLess(events.index(pulls[0]), events.index(pulls[1]))
+        self.sandbox.assert_sentinel_absent(
+            self,
+            "python-eventual",
+            completed,
+            SYNTHETIC_CLI_CREDENTIAL_SENTINEL,
+        )
+
+    def test_live_confirmation_and_pre_theme_check_gates_stop_before_connected_git(self) -> None:
+        self.sandbox.environment["COMPOSER_DEPLOY_THEME_ROLE"] = "main"
+        cases = [
+            ("python-live-missing", [], "live-confirmation-gate"),
+            (
+                "python-live-wrong",
+                ["--confirm-live", "41"],
+                "live-confirmation-gate",
+            ),
+            (
+                "python-live-post",
+                ["--confirm-live", "42", "--theme-check-mode", "post"],
+                "live-theme-check-gate",
+            ),
+        ]
+        for run_id, arguments, expected_phase in cases:
+            with self.subTest(run_id=run_id):
+                self.sandbox.reset_observations()
+                completed = self.sandbox.run_deploy(
+                    run_id,
+                    extra_arguments=arguments,
+                )
+
+                self.assertEqual(completed.returncode, 1)
+                self.assertEqual(completed.stdout, "")
+                self.assertEqual(self.sandbox.report(run_id)["phase"], expected_phase)
+                self.assertEqual(self.sandbox.tool_names(), ["git"] * 9 + ["shopify"])
+                self.sandbox.assert_initial_invocations(
+                    self,
+                    source_class="main",
+                    include_shopify=True,
+                    connected_git_calls=0,
+                )
+                self.sandbox.assert_no_remote_mutation_argv(self)
+
+    def test_sync_pull_exit_23_is_preserved_after_remote_and_conflict_prefix(self) -> None:
+        self.sandbox.environment["COMPOSER_DEPLOY_GIT_FAIL_CALL"] = "21"
+        started = time.monotonic()
+        completed = self.sandbox.run_deploy("python-sync-23", json_output=True)
+
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(completed.returncode, 23)
+        merged = json.loads(completed.stdout)
+        self.assertEqual(completed.stdout, self.sandbox.canonical_json(merged))
+        report = self.sandbox.report("python-sync-23")
+        sync = report["steps"][0]
+        self.assertEqual(sync["id"], "deploy-branch-sync")
+        self.assertEqual(sync["status"], "failed")
+        self.assertEqual(sync["evidence"]["exit_status"], 23)
+        self.assertEqual(sync["evidence"]["failure_phase"], "pull")
+        self.assertEqual(sync["evidence"]["conflict_paths"], [])
+        self.assertEqual(sync["evidence"]["remote_head_after_pull"], CONNECTED_HEAD)
+
+        events = self.sandbox.events()
+        self.assertEqual(len(events), 25)
+        self.assertEqual(sum(event["tool"] == "git" for event in events), 24)
+        self.assertEqual(sum(event["tool"] == "shopify" for event in events), 1)
+        git = {event["call"]: event for event in events if event["tool"] == "git"}
+        prefix = ["-C", str(self.sandbox.connected)]
+        self.assertEqual(
+            git[21]["argv"],
+            [
+                *prefix,
+                "pull",
+                "--no-rebase",
+                "--no-edit",
+                "origin",
+                DEPLOY_BRANCH,
+            ],
+        )
+        self.assertEqual(
+            git[22]["argv"],
+            [*prefix, "rev-parse", f"origin/{DEPLOY_BRANCH}"],
+        )
+        self.assertEqual(
+            git[23]["argv"],
+            [*prefix, "diff", "--name-only", "--diff-filter=U", "-z"],
+        )
+        self.assertTrue(all(git[call]["cwd"] == str(self.sandbox.caller_cwd) for call in (21, 22, 23)))
+        self.assertFalse(any("push" in event["argv"] for event in events))
+        self.sandbox.assert_sentinel_absent(
+            self,
+            "python-sync-23",
+            completed,
+            SYNTHETIC_CREDENTIAL_SENTINEL,
+        )
+
+    def test_push_exit_23_keeps_ambiguous_fact_after_immediate_remote_readback(self) -> None:
+        for scenario, expected_binding, expected_remote in [
+            (
+                "post-push-mismatch",
+                "deploy_merge_not_confirmed",
+                "f" * 40,
+            ),
+            ("post-push-unavailable", "readback_failed", None),
+        ]:
+            with self.subTest(scenario=scenario):
+                sandbox = DeploySandbox()
+                try:
+                    sandbox.environment["COMPOSER_DEPLOY_GIT_FAIL_CALL"] = "134"
+                    sandbox.environment["COMPOSER_DEPLOY_REMOTE_SCENARIO"] = scenario
+                    started = time.monotonic()
+                    completed = sandbox.run_deploy(
+                        f"python-{scenario}",
+                        json_output=True,
+                    )
+
+                    self.assertLess(time.monotonic() - started, 20)
+                    self.assertEqual(completed.returncode, 23)
+                    report = sandbox.report(f"python-{scenario}")
+                    push = next(step for step in report["steps"] if step["id"] == "push")
+                    self.assertEqual(report["status"], "incomplete")
+                    self.assertEqual(report["deployment_status"], "failed")
+                    self.assertEqual(push["status"], "failed")
+                    evidence = push["evidence"]
+                    self.assertEqual(evidence["exit_status"], 23)
+                    self.assertEqual(evidence["failure_phase"], "push-command")
+                    self.assertEqual(evidence["push_command_status"], "ambiguous")
+                    self.assertFalse(evidence["push_command_succeeded"])
+                    self.assertTrue(evidence["remote_binding_readback_attempted"])
+                    self.assertEqual(evidence["remote_binding_status"], expected_binding)
+                    if expected_remote is None:
+                        self.assertNotIn("remote_sha", evidence)
+                    else:
+                        self.assertEqual(evidence["remote_sha"], expected_remote)
+
+                    events = sandbox.events()
+                    self.assertEqual(len(events), 138)
+                    self.assertEqual(sum(event["tool"] == "git" for event in events), 136)
+                    self.assertEqual(sum(event["tool"] == "shopify" for event in events), 2)
+                    git = {event["call"]: event for event in events if event["tool"] == "git"}
+                    self.assertEqual(
+                        git[134]["argv"],
+                        [
+                            "-C",
+                            str(sandbox.connected),
+                            "push",
+                            "origin",
+                            f"{CONNECTED_HEAD}:refs/heads/{DEPLOY_BRANCH}",
+                        ],
+                    )
+                    self.assertEqual(git[134]["cwd"], str(sandbox.root))
+                    self.assertEqual(
+                        git[135]["argv"],
+                        [
+                            "-C",
+                            str(sandbox.connected),
+                            "ls-remote",
+                            "--refs",
+                            "origin",
+                            f"refs/heads/{DEPLOY_BRANCH}",
+                        ],
+                    )
+                    self.assertFalse(
+                        any(
+                            event["tool"] == "shopify"
+                            and event["argv"][:2] == ["theme", "pull"]
+                            for event in events
+                        )
+                    )
+                    sandbox.assert_sentinel_absent(
+                        self,
+                        f"python-{scenario}",
+                        completed,
+                        SYNTHETIC_CREDENTIAL_SENTINEL,
+                    )
+                finally:
+                    sandbox.close()
+
+if __name__ == "__main__":
+    unittest.main()

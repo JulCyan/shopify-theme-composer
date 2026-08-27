@@ -313,6 +313,7 @@ fn up_to_date_still_runs_one_push_and_one_post_ref_lookup() {
     assert_eq!(result.evidence["deploy_content_changed"], false);
     assert_eq!(result.evidence["deploy_delta_path_count"], 0);
     let events = events.borrow();
+    assert_eq!(events.len(), 8);
     assert_eq!(
         events
             .iter()
@@ -328,6 +329,31 @@ fn up_to_date_still_runs_one_push_and_one_post_ref_lookup() {
             )
             .count(),
         2
+    );
+    assert_push_call(
+        &events[6],
+        PushGitKind::Push,
+        &["push", "origin", &format!("{DEPLOY}:refs/heads/{BRANCH}")],
+        PushGitFamily::CombinedOutput,
+        PushGitEnvironment::NonInteractive,
+        Some(NETWORK_GIT_TIMEOUT),
+        Some(NETWORK_GIT_WAIT_DELAY),
+        Some(Path::new("/synthetic/project-root")),
+    );
+    assert_push_call(
+        &events[7],
+        PushGitKind::RemoteRef,
+        &[
+            "ls-remote",
+            "--refs",
+            "origin",
+            &format!("refs/heads/{BRANCH}"),
+        ],
+        PushGitFamily::StdoutOutput,
+        PushGitEnvironment::NonInteractive,
+        Some(REMOTE_REF_TIMEOUT),
+        Some(NETWORK_GIT_WAIT_DELAY),
+        None,
     );
 }
 
@@ -842,20 +868,27 @@ mod system_process_contract {
             PathBuf::from(std::env::var_os("FAKE_PUSH_PROJECT").expect("fake project root"));
         let mut runner = SystemPushGitRunner;
         let context = PushProcessContext::background();
-        if scenario == "cancel-before" {
+        let cancellation = if scenario == "cancel-before" {
             context.cancel();
+            None
         } else if scenario == "cancel-after" || scenario == "cancel-held-pipe" {
             let cancellation = context.clone();
             let ready =
                 PathBuf::from(std::env::var_os("FAKE_PUSH_READY").expect("fake push ready path"));
-            std::thread::spawn(move || {
-                let deadline = Instant::now() + Duration::from_secs(2);
+            Some(std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
                 while !ready.exists() && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(5));
                 }
+                assert!(
+                    ready.exists(),
+                    "fake push child did not reach its ready seam"
+                );
                 cancellation.cancel();
-            });
-        }
+            }))
+        } else {
+            None
+        };
         let call = PushGitCall {
             root,
             arguments: [
@@ -890,6 +923,9 @@ mod system_process_contract {
         };
         let started = Instant::now();
         let output = PushGitRunner::run(&mut runner, call);
+        if let Some(cancellation) = cancellation {
+            cancellation.join().expect("join push cancellation trigger");
+        }
         match scenario.as_str() {
             "success" => {
                 assert_eq!(output.error, None);
@@ -906,11 +942,11 @@ mod system_process_contract {
             }
             "cancel-after" => {
                 assert_eq!(output.error, Some(PushProcessError::Exit(Some(-1))));
-                assert!(started.elapsed() < Duration::from_secs(5));
+                assert!(started.elapsed() < Duration::from_secs(8));
             }
             "cancel-held-pipe" => {
                 assert_eq!(output.error, Some(PushProcessError::Exit(Some(-1))));
-                assert!(started.elapsed() < Duration::from_secs(5));
+                assert!(started.elapsed() < Duration::from_secs(8));
             }
             "missing" => {
                 assert_eq!(output.error, Some(PushProcessError::Start));

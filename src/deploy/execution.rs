@@ -41,7 +41,7 @@ use super::readback::{
     validate_frozen_deploy_binding_with_runner,
 };
 use super::runtime::Run;
-use super::source_gate::{SourceBranchGateStatus, inspect_source_branch_gate_with_git};
+use super::source_gate::{SourceBranchGateStatus, inspect_source_branch_gate_with_git_and_context};
 use super::sync::{
     SyncGitRunner, SyncProcessContext, synchronize_deploy_branch_with_runner_and_context,
 };
@@ -275,6 +275,7 @@ pub trait ExecutionAdapter {
 pub struct ExecutionProcessCall {
     pub command: Vec<OsString>,
     pub cwd: Option<PathBuf>,
+    pub context: ConnectedProcessContext,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -283,6 +284,8 @@ pub enum ExecutionProcessError {
     Nonzero(Option<i32>),
     Wait,
     Capture,
+    Cancelled,
+    CancelledBeforeSpawn,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -343,6 +346,14 @@ impl ExecutionProcessContext {
         self.target.cancel();
         self.push.cancel();
         self.sync.cancel();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.source.is_cancelled()
+            && self.target.is_cancelled()
+            && self.push.is_cancelled()
+            && self.sync.is_cancelled()
     }
 }
 
@@ -681,7 +692,12 @@ where
         } else {
             &self.root
         };
-        let fresh = inspect_source_branch_gate_with_git(root, &frozen.expected_branch, "git");
+        let fresh = inspect_source_branch_gate_with_git_and_context(
+            root,
+            &frozen.expected_branch,
+            "git",
+            &self.context.source,
+        );
         if let Some(error) = fresh.error {
             return Err(ExecutionError::with_exit_code(
                 "authoritative source branch revalidation failed",
@@ -726,7 +742,13 @@ where
         plan: &Plan,
     ) -> (ExecutionStepResult, Option<ExecutionError>) {
         if step.id == StepId::Artifact {
-            let outcome = run_artifact_step(&mut self.process_runner, &self.root, step, plan);
+            let outcome = run_artifact_step(
+                &mut self.process_runner,
+                &self.root,
+                step,
+                plan,
+                self.context.source.clone(),
+            );
             if let Some(report) = outcome.0.artifact_report.as_ref() {
                 self.artifact_report = Some(report.clone());
             }
@@ -739,6 +761,7 @@ where
                 step,
                 plan,
                 self.artifact_report.as_ref(),
+                self.context.source.clone(),
             );
             if let Some(report) = outcome.0.lineage_report.as_ref() {
                 self.lineage_report = Some(report.clone());
@@ -908,16 +931,21 @@ fn run_artifact_step<Runner: ExecutionProcessRunner>(
     adapter_root: &Path,
     step: &Step,
     plan: &Plan,
+    context: ConnectedProcessContext,
 ) -> (ExecutionStepResult, Option<ExecutionError>) {
     let output = runner.run(ExecutionProcessCall {
         command: step.command.iter().map(OsString::from).collect(),
         cwd: (!adapter_root.as_os_str().is_empty()).then(|| adapter_root.to_path_buf()),
+        context,
     });
     if let Some(process_error) = output.error {
         let (category, exit_status) = match process_error {
             ExecutionProcessError::Start => ("start", None),
             ExecutionProcessError::Nonzero(status) => ("nonzero", status),
             ExecutionProcessError::Wait | ExecutionProcessError::Capture => ("io", None),
+            ExecutionProcessError::Cancelled | ExecutionProcessError::CancelledBeforeSpawn => {
+                ("cancelled", None)
+            }
         };
         return artifact_step_failure(
             "command",
@@ -954,6 +982,7 @@ fn run_lineage_step<Runner: ExecutionProcessRunner>(
     step: &Step,
     plan: &Plan,
     artifact_report: Option<&DeployArtifactReport>,
+    context: ConnectedProcessContext,
 ) -> (ExecutionStepResult, Option<ExecutionError>) {
     if artifact_report.is_none() {
         return lineage_step_failure(
@@ -966,12 +995,16 @@ fn run_lineage_step<Runner: ExecutionProcessRunner>(
     let output = runner.run(ExecutionProcessCall {
         command: step.command.iter().map(OsString::from).collect(),
         cwd: (!adapter_root.as_os_str().is_empty()).then(|| adapter_root.to_path_buf()),
+        context,
     });
     if let Some(process_error) = output.error {
         let (category, exit_status) = match process_error {
             ExecutionProcessError::Start => ("start", None),
             ExecutionProcessError::Nonzero(status) => ("nonzero", status),
             ExecutionProcessError::Wait | ExecutionProcessError::Capture => ("io", None),
+            ExecutionProcessError::Cancelled | ExecutionProcessError::CancelledBeforeSpawn => {
+                ("cancelled", None)
+            }
         };
         return lineage_step_failure(
             "command",
@@ -1580,6 +1613,12 @@ fn run_system_execution_process(call: ExecutionProcessCall) -> ExecutionProcessO
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
 
+    if call.context.is_cancelled() {
+        return ExecutionProcessOutput::failed(
+            ExecutionProcessError::CancelledBeforeSpawn,
+            Vec::new(),
+        );
+    }
     let Some((program, arguments)) = call.command.split_first() else {
         return ExecutionProcessOutput::failed(ExecutionProcessError::Start, Vec::new());
     };
@@ -1614,8 +1653,8 @@ fn run_system_execution_process(call: ExecutionProcessCall) -> ExecutionProcessO
         let mut captured = Vec::new();
         reader.read_to_end(&mut captured).map(|_| captured)
     });
-    let status = match child.wait() {
-        Ok(status) => status,
+    let (status, cancelled) = match wait_for_execution_child(&mut child, &call.context) {
+        Ok(result) => result,
         Err(_) => {
             return ExecutionProcessOutput::failed(ExecutionProcessError::Wait, Vec::new());
         }
@@ -1626,6 +1665,9 @@ fn run_system_execution_process(call: ExecutionProcessCall) -> ExecutionProcessO
             return ExecutionProcessOutput::failed(ExecutionProcessError::Capture, Vec::new());
         }
     };
+    if cancelled {
+        return ExecutionProcessOutput::failed(ExecutionProcessError::Cancelled, bytes);
+    }
     if status.success() {
         ExecutionProcessOutput::success(bytes)
     } else {
@@ -1636,8 +1678,51 @@ fn run_system_execution_process(call: ExecutionProcessCall) -> ExecutionProcessO
     }
 }
 
+#[cfg(unix)]
+fn wait_for_execution_child(
+    child: &mut std::process::Child,
+    context: &ConnectedProcessContext,
+) -> Result<(std::process::ExitStatus, bool), ExecutionProcessError> {
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::time::Duration;
+
+    use rustix::process::{Pid, Signal, kill_process};
+
+    let Some(pid) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(ExecutionProcessError::Start);
+    };
+    let (completed, watchdog) = mpsc::channel();
+    let context = context.clone();
+    let cancellation = std::thread::spawn(move || {
+        loop {
+            if context.is_cancelled() {
+                let _ = kill_process(pid, Signal::KILL);
+                return true;
+            }
+            match watchdog.recv_timeout(Duration::from_millis(10)) {
+                Ok(()) | Err(RecvTimeoutError::Disconnected) => return false,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+    });
+    let status = child.wait().map_err(|_| ExecutionProcessError::Wait);
+    let _ = completed.send(());
+    let cancelled = cancellation
+        .join()
+        .map_err(|_| ExecutionProcessError::Wait)?;
+    status.map(|status| (status, cancelled))
+}
+
 #[cfg(not(unix))]
 fn run_system_execution_process(call: ExecutionProcessCall) -> ExecutionProcessOutput {
+    if call.context.is_cancelled() {
+        return ExecutionProcessOutput::failed(
+            ExecutionProcessError::CancelledBeforeSpawn,
+            Vec::new(),
+        );
+    }
     let Some((program, arguments)) = call.command.split_first() else {
         return ExecutionProcessOutput::failed(ExecutionProcessError::Start, Vec::new());
     };

@@ -5,13 +5,16 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 
 use serde::Serialize;
+use signal_hook::consts::signal::{SIGINT, SIGTERM};
+use signal_hook::iterator::{Handle as SignalHandle, Signals};
 
 use crate::project::resolve_project_store;
 
 use super::connected::SystemConnectedGitRunner;
 use super::encoding::{RuntimeTrace, encode_struct, encode_with_runtime};
 use super::execution::{
-    ExecutionReport, ExecutionStatus, SystemExecutionAdapter, execute_with_adapter,
+    ExecutionProcessContext, ExecutionReport, ExecutionStatus, SystemExecutionAdapter,
+    SystemExecutionProcessRunner, execute_with_adapter,
 };
 use super::options::{
     SourceClass, derive_scoped_feature_slug_with_git, parse_deploy_arguments, resolve_source_scope,
@@ -30,6 +33,78 @@ use super::target::{RequestOptions, Resolution, SystemThemeListRunner, new_reque
 
 const REPORT_NAME: &str = "deploy.json";
 const CAPABILITY: &str = "deploy";
+
+trait ExecutionSignalRegistrar {
+    type Guard;
+
+    fn register(&mut self) -> Result<(ExecutionProcessContext, Self::Guard), DeployError>;
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct SystemExecutionSignalRegistrar;
+
+struct SystemExecutionSignalGuard {
+    handle: SignalHandle,
+    listener: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for SystemExecutionSignalGuard {
+    fn drop(&mut self) {
+        self.handle.close();
+        if let Some(listener) = self.listener.take() {
+            let _ = listener.join();
+        }
+    }
+}
+
+impl ExecutionSignalRegistrar for SystemExecutionSignalRegistrar {
+    type Guard = SystemExecutionSignalGuard;
+
+    fn register(&mut self) -> Result<(ExecutionProcessContext, Self::Guard), DeployError> {
+        let mut signals = Signals::new([SIGINT, SIGTERM]).map_err(|_| {
+            DeployError::new(
+                "deploy-signal-registration-failed: unable to register SIGINT/SIGTERM cancellation; retry the deploy",
+            )
+        })?;
+        let handle = signals.handle();
+        let context = ExecutionProcessContext::background();
+        let listener_context = context.clone();
+        let listener = match std::thread::Builder::new()
+            .name("deploy-signal-listener".to_owned())
+            .spawn(move || {
+                for _signal in signals.forever() {
+                    listener_context.cancel();
+                }
+            }) {
+            Ok(listener) => listener,
+            Err(_) => {
+                handle.close();
+                return Err(DeployError::new(
+                    "deploy-signal-registration-failed: unable to start the SIGINT/SIGTERM cancellation listener; retry the deploy",
+                ));
+            }
+        };
+        Ok((
+            context,
+            SystemExecutionSignalGuard {
+                handle,
+                listener: Some(listener),
+            },
+        ))
+    }
+}
+
+fn with_registered_execution_context<Registrar, Execute, Output>(
+    registrar: &mut Registrar,
+    execute: Execute,
+) -> Result<(Output, Registrar::Guard), DeployError>
+where
+    Registrar: ExecutionSignalRegistrar,
+    Execute: FnOnce(ExecutionProcessContext) -> Output,
+{
+    let (context, guard) = registrar.register()?;
+    Ok((execute(context), guard))
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DeployError {
@@ -174,6 +249,17 @@ impl EarlyFailurePhase {
 }
 
 pub fn run_deploy_arguments(arguments: Vec<OsString>) -> Result<DeployOutput, DeployError> {
+    let mut registrar = SystemExecutionSignalRegistrar;
+    run_deploy_arguments_with_registrar(arguments, &mut registrar)
+}
+
+fn run_deploy_arguments_with_registrar<Registrar>(
+    arguments: Vec<OsString>,
+    registrar: &mut Registrar,
+) -> Result<DeployOutput, DeployError>
+where
+    Registrar: ExecutionSignalRegistrar,
+{
     let parsed = parse_deploy_arguments(arguments).map_err(display_error)?;
     let options = validate_pre_registry(parsed).map_err(display_error)?;
     let selected = resolve_project_store(&options.root, &options.store).map_err(display_error)?;
@@ -405,6 +491,7 @@ pub fn run_deploy_arguments(arguments: Vec<OsString>) -> Result<DeployOutput, De
             plan,
             options.json,
             runtime_claims,
+            registrar,
         );
     }
 
@@ -466,15 +553,26 @@ pub fn render_execution_human(output: &DeployOutput) -> String {
     rendered
 }
 
-fn finish_execution_attempt(
+fn finish_execution_attempt<Registrar>(
     runtime: &mut Run,
     store: &str,
     plan: Plan,
     json_requested: bool,
     runtime_claims: Vec<String>,
-) -> Result<DeployOutput, DeployError> {
-    let mut adapter = SystemExecutionAdapter::new(plan.project_root.clone());
-    let outcome = execute_with_adapter(plan, &mut adapter);
+    registrar: &mut Registrar,
+) -> Result<DeployOutput, DeployError>
+where
+    Registrar: ExecutionSignalRegistrar,
+{
+    let (outcome, _signal_guard) = with_registered_execution_context(registrar, |context| {
+        let mut adapter = SystemExecutionAdapter::with_runners_and_context(
+            plan.project_root.clone(),
+            SystemConnectedGitRunner,
+            SystemExecutionProcessRunner,
+            context,
+        );
+        execute_with_adapter(plan, &mut adapter)
+    })?;
     let operation_error = outcome
         .error
         .as_ref()
@@ -806,6 +904,7 @@ mod tests {
     use std::fs;
     use std::path::Path;
     use std::path::PathBuf;
+    use std::process::Command;
     use std::rc::Rc;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -814,6 +913,173 @@ mod tests {
     use crate::deploy::runtime::{
         RunOptions, RuntimeClock, RuntimeError, RuntimeInstant, RuntimeManifestWriter,
     };
+
+    struct FakeSignalRegistrar {
+        calls: Rc<RefCell<Vec<&'static str>>>,
+        cancel_before_handoff: bool,
+        fail_registration: bool,
+    }
+
+    struct FakeSignalGuard {
+        calls: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl Drop for FakeSignalGuard {
+        fn drop(&mut self) {
+            self.calls.borrow_mut().push("drop");
+        }
+    }
+
+    impl ExecutionSignalRegistrar for FakeSignalRegistrar {
+        type Guard = FakeSignalGuard;
+
+        fn register(&mut self) -> Result<(ExecutionProcessContext, Self::Guard), DeployError> {
+            self.calls.borrow_mut().push("register");
+            if self.fail_registration {
+                return Err(DeployError::new("synthetic signal registration failure"));
+            }
+            let context = ExecutionProcessContext::background();
+            if self.cancel_before_handoff {
+                context.cancel();
+            }
+            Ok((
+                context,
+                FakeSignalGuard {
+                    calls: Rc::clone(&self.calls),
+                },
+            ))
+        }
+    }
+
+    fn fake_signal_registrar(calls: Rc<RefCell<Vec<&'static str>>>) -> FakeSignalRegistrar {
+        FakeSignalRegistrar {
+            calls,
+            cancel_before_handoff: false,
+            fail_registration: false,
+        }
+    }
+
+    #[test]
+    fn execution_context_registration_precedes_handoff_and_guard_outlives_execution() {
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let mut registrar = fake_signal_registrar(Rc::clone(&calls));
+        registrar.cancel_before_handoff = true;
+        let execute_calls = Rc::clone(&calls);
+
+        let (value, guard) = with_registered_execution_context(&mut registrar, move |context| {
+            execute_calls.borrow_mut().push("execute");
+            assert!(context.is_cancelled());
+            17
+        })
+        .expect("register synthetic execution context");
+
+        assert_eq!(value, 17);
+        assert_eq!(*calls.borrow(), ["register", "execute"]);
+        drop(guard);
+        assert_eq!(*calls.borrow(), ["register", "execute", "drop"]);
+    }
+
+    #[test]
+    fn registration_failure_prevents_executor_handoff() {
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let mut registrar = fake_signal_registrar(Rc::clone(&calls));
+        registrar.fail_registration = true;
+        let execute_calls = Rc::clone(&calls);
+
+        let result = with_registered_execution_context(&mut registrar, move |_| {
+            execute_calls.borrow_mut().push("execute");
+        });
+
+        assert!(result.is_err());
+        assert_eq!(*calls.borrow(), ["register"]);
+    }
+
+    #[test]
+    fn pre_plan_failure_and_successful_dry_plan_never_register_execution_signals() {
+        let early_calls = Rc::new(RefCell::new(Vec::new()));
+        let mut early = fake_signal_registrar(Rc::clone(&early_calls));
+        let error =
+            run_deploy_arguments_with_registrar(vec![OsString::from("--store")], &mut early)
+                .expect_err("missing scalar value stops before Plan");
+        assert!(error.to_string().contains("flag needs an argument"));
+        assert!(early_calls.borrow().is_empty());
+
+        let temporary = tempfile::tempdir().expect("create dry signal fixture");
+        let root = temporary.path().join("project");
+        let remote = temporary.path().join("remote.git");
+        fs::create_dir(&root).expect("create dry project root");
+        fs::copy(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/minimal-project/stores-config.yaml"),
+            root.join("stores-config.yaml"),
+        )
+        .expect("copy neutral store registry");
+        fs::write(root.join(".gitignore"), b".runtime/\ndist/\n")
+            .expect("write dry fixture ignores");
+        git_success(
+            None,
+            &["init", "--bare", remote.to_str().expect("UTF-8 remote")],
+        );
+        git_success(
+            None,
+            &["init", "-b", "main", root.to_str().expect("UTF-8 project")],
+        );
+        git_success(Some(&root), &["config", "user.name", "Synthetic User"]);
+        git_success(
+            Some(&root),
+            &["config", "user.email", "synthetic@example.invalid"],
+        );
+        git_success(Some(&root), &["add", "."]);
+        git_success(Some(&root), &["commit", "-m", "fixture"]);
+        git_success(
+            Some(&root),
+            &[
+                "remote",
+                "add",
+                "origin",
+                remote.to_str().expect("UTF-8 remote"),
+            ],
+        );
+        git_success(Some(&root), &["push", "-u", "origin", "main"]);
+
+        let dry_calls = Rc::new(RefCell::new(Vec::new()));
+        let mut dry = fake_signal_registrar(Rc::clone(&dry_calls));
+        let output = run_deploy_arguments_with_registrar(
+            vec![
+                OsString::from("--root"),
+                root.into_os_string(),
+                OsString::from("--store"),
+                OsString::from("alpha-store"),
+                OsString::from("--source-class"),
+                OsString::from("main"),
+                OsString::from("--run-id"),
+                OsString::from("signal-dry"),
+                OsString::from("--dry-run"),
+                OsString::from("--json"),
+            ],
+            &mut dry,
+        )
+        .expect("successful dry deploy Plan");
+        assert!(!output.plan.remote_write);
+        assert!(output.execution_report.is_none());
+        assert!(dry_calls.borrow().is_empty());
+    }
+
+    fn git_success(root: Option<&Path>, arguments: &[&str]) {
+        let mut command = Command::new("git");
+        if let Some(root) = root {
+            command.arg("-C").arg(root);
+        }
+        let output = command
+            .args(arguments)
+            .output()
+            .expect("start local fixture Git");
+        assert!(
+            output.status.success(),
+            "fixture Git failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 
     #[test]
     fn early_failure_phase_domain_is_closed_and_exact() {

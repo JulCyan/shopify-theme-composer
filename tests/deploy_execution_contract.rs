@@ -2910,7 +2910,7 @@ impl PushGitRunner for GitRunner {
 }
 
 #[test]
-fn system_execution_adapter_runs_connected_sync_then_stops_on_artifact_start_failure() {
+fn system_execution_adapter_preserves_background_validation_then_cancels_artifact_before_spawn() {
     let temporary = tempfile::tempdir().expect("create system execution fixture");
     let project = temporary.path().join("project");
     let connected = temporary.path().join("connected");
@@ -3020,11 +3020,14 @@ fn system_execution_adapter_runs_connected_sync_then_stops_on_artifact_start_fai
         outcome.report.steps[1].evidence,
         Some(serde_json::json!({
             "failure_phase": "command",
-            "process_category": "start",
+            "process_category": "cancelled",
         }))
     );
     assert_eq!(
-        outcome.error.expect("artifact start failure").to_string(),
+        outcome
+            .error
+            .expect("artifact cancellation failure")
+            .to_string(),
         "artifact child process failed"
     );
     let encoded = encode_struct(&outcome.report).expect("encode safe execution report");

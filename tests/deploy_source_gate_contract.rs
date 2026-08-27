@@ -4,9 +4,11 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use shopify_theme_composer::deploy::connected::ConnectedProcessContext;
 use shopify_theme_composer::deploy::source_gate::{
     HeadIdentityKind, RevalidationStatus, SourceBranchGateStatus,
-    inspect_source_branch_gate_with_git, revalidation_status,
+    inspect_source_branch_gate_with_git, inspect_source_branch_gate_with_git_and_context,
+    revalidation_status,
 };
 
 const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -204,6 +206,24 @@ fn dev_gate_uses_exact_order_combined_capture_and_unicode15_parsers() {
     );
     let persisted = serde_json::to_string(&inspection.gate).expect("gate JSON");
     assert!(!persisted.contains(SYNTHETIC_TAINT));
+}
+
+#[test]
+fn executor_context_can_cancel_source_revalidation_before_any_child_spawn() {
+    let fake = FakeGit::new(&dev_responses("dev\n", SHA_A, SHA_A, "", "0 0\n"));
+    let context = ConnectedProcessContext::caller();
+    context.cancel();
+
+    let inspection = inspect_source_branch_gate_with_git_and_context(
+        fake.root(),
+        "dev",
+        &fake.executable,
+        &context,
+    );
+
+    assert!(fake.calls().is_empty());
+    assert_eq!(inspection.gate.status, SourceBranchGateStatus::Error);
+    assert!(inspection.error.is_some());
 }
 
 #[test]

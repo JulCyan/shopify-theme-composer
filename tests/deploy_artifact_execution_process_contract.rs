@@ -7,6 +7,7 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 use shopify_theme_composer::composition::tree::{TreeKind, freeze_tree};
@@ -14,9 +15,10 @@ use shopify_theme_composer::deploy::connected::{
     ConnectedGitCall, ConnectedGitRunner, ConnectedProcessError, SystemConnectedGitRunner,
 };
 use shopify_theme_composer::deploy::execution::{
-    ExecutionAdapter, ExecutionError, ExecutionProcessCall, ExecutionProcessContext,
-    ExecutionProcessError, ExecutionProcessOutput, ExecutionProcessRunner, ExecutionStepResult,
-    SystemExecutionAdapter, SystemExecutionProcessRunner,
+    DeploymentStatus, ExecutionAdapter, ExecutionError, ExecutionProcessCall,
+    ExecutionProcessContext, ExecutionProcessError, ExecutionProcessOutput, ExecutionProcessRunner,
+    ExecutionStatus, ExecutionStepResult, SystemExecutionAdapter, SystemExecutionProcessRunner,
+    execute_with_adapter,
 };
 use shopify_theme_composer::deploy::plan::{Plan, Step, StepId, ThemeCheckMode};
 use shopify_theme_composer::deploy::push::{PushGitCall, PushGitOutput, PushGitRunner};
@@ -37,6 +39,30 @@ struct NoGitRunner;
 impl ConnectedGitRunner for NoGitRunner {
     fn run(&mut self, _call: ConnectedGitCall) -> Result<Vec<u8>, ConnectedProcessError> {
         panic!("artifact step must not invoke connected Git")
+    }
+}
+
+struct SequencedGitRunner {
+    calls: Vec<ConnectedGitCall>,
+    outputs: VecDeque<Result<Vec<u8>, ConnectedProcessError>>,
+}
+
+impl ConnectedGitRunner for SequencedGitRunner {
+    fn run(&mut self, call: ConnectedGitCall) -> Result<Vec<u8>, ConnectedProcessError> {
+        self.calls.push(call);
+        self.outputs.pop_front().expect("one sequenced Git output")
+    }
+}
+
+impl SyncGitRunner for SequencedGitRunner {
+    fn run(&mut self, _call: SyncGitCall) -> SyncGitOutput {
+        panic!("artifact-only execution must not invoke sync Git")
+    }
+}
+
+impl PushGitRunner for SequencedGitRunner {
+    fn run(&mut self, _call: PushGitCall) -> PushGitOutput {
+        panic!("artifact-only execution must not invoke push Git")
     }
 }
 
@@ -117,6 +143,7 @@ printf 'stdout-two\n'
             OsString::from("x'y"),
         ],
         cwd: Some(working.clone()),
+        context: shopify_theme_composer::deploy::connected::ConnectedProcessContext::caller(),
     };
 
     let output = SystemExecutionProcessRunner.run(call);
@@ -129,6 +156,97 @@ printf 'stdout-two\n'
             "cwd={}\nstdin=eof\narg=a b\narg=$(not-executed)\narg=x'y\n",
             working.display()
         )
+    );
+}
+
+#[test]
+fn system_process_runner_honors_cancellation_before_spawn_and_after_direct_child_start() {
+    let temporary = tempfile::tempdir().expect("create cancellation fixture");
+    let script = temporary.path().join("blocking executable");
+    write_executable(
+        &script,
+        r#"#!/bin/sh
+set -u
+: > "$1"
+while :; do :; done
+"#,
+    );
+
+    let before_marker = temporary.path().join("before.marker");
+    let before_context =
+        shopify_theme_composer::deploy::connected::ConnectedProcessContext::caller();
+    before_context.cancel();
+    let before = SystemExecutionProcessRunner.run(ExecutionProcessCall {
+        command: vec![
+            script.clone().into_os_string(),
+            before_marker.clone().into_os_string(),
+        ],
+        cwd: Some(temporary.path().to_owned()),
+        context: before_context,
+    });
+    assert_eq!(
+        before.error,
+        Some(ExecutionProcessError::CancelledBeforeSpawn)
+    );
+    assert!(!before_marker.exists());
+
+    let after_marker = temporary.path().join("after.marker");
+    let after_context =
+        shopify_theme_composer::deploy::connected::ConnectedProcessContext::caller();
+    let cancel_context = after_context.clone();
+    let cancel_marker = after_marker.clone();
+    let cancellation = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cancel_marker.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(cancel_marker.exists(), "direct child did not start");
+        cancel_context.cancel();
+    });
+    let started = Instant::now();
+    let after = SystemExecutionProcessRunner.run(ExecutionProcessCall {
+        command: vec![script.into_os_string(), after_marker.into_os_string()],
+        cwd: Some(temporary.path().to_owned()),
+        context: after_context,
+    });
+    cancellation.join().expect("join cancellation trigger");
+    assert_eq!(after.error, Some(ExecutionProcessError::Cancelled));
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "cancelled direct child did not return promptly"
+    );
+}
+
+#[test]
+fn artifact_and_lineage_receive_the_same_cancelled_executor_context() {
+    let run_id = "generic-executor-context";
+    let (_temporary, root, plan, lineage) = produced_lineage_fixture(run_id);
+    let process = RecordingProcessRunner {
+        calls: Vec::new(),
+        outputs: VecDeque::from([
+            ExecutionProcessOutput::success(Vec::new()),
+            ExecutionProcessOutput::success(Vec::new()),
+        ]),
+    };
+    let context = ExecutionProcessContext::background();
+    context.cancel();
+    let mut adapter =
+        SystemExecutionAdapter::with_runners_and_context(root, NoGitRunner, process, context);
+
+    let (artifact, artifact_error) = adapter.run_step(&plan.steps[0], &plan);
+    assert_eq!(artifact_error, None);
+    assert!(artifact.artifact_report.is_some());
+    let (lineage_result, lineage_error) = adapter.run_step(&lineage, &plan);
+    assert_eq!(lineage_error, None);
+    assert!(lineage_result.lineage_report.is_some());
+
+    assert_eq!(adapter.process_runner().calls.len(), 2);
+    assert!(
+        adapter
+            .process_runner()
+            .calls
+            .iter()
+            .all(|call| call.context.is_cancelled())
     );
 }
 
@@ -178,6 +296,55 @@ fn artifact_command_nonzero_preserves_exit_but_withholds_all_child_output() {
             .collect::<Vec<_>>(),
         ["synthetic executable", "deploy-plan", "a b"]
     );
+}
+
+#[test]
+fn artifact_self_child_exit_23_survives_the_serial_executor_and_stops_report_loading() {
+    let temporary = tempfile::tempdir().expect("create serial artifact failure fixture");
+    let root = temporary.path().join("project");
+    fs::create_dir_all(root.join("connected")).expect("create connected fixture root");
+    let plan = artifact_plan(&root, "serial-artifact-23");
+    let origin = plan.connected_origin.clone();
+    let runner = SequencedGitRunner {
+        calls: Vec::new(),
+        outputs: VecDeque::from([
+            Ok(SHA.as_bytes().to_vec()),
+            Ok(plan.deploy_branch.as_bytes().to_vec()),
+            Ok(Vec::new()),
+            Ok(origin.clone()),
+            Ok(origin),
+            Ok(SHA.as_bytes().to_vec()),
+        ]),
+    };
+    let process = RecordingProcessRunner {
+        calls: Vec::new(),
+        outputs: VecDeque::from([ExecutionProcessOutput::failed(
+            ExecutionProcessError::Nonzero(Some(23)),
+            b"synthetic-credential-sentinel".to_vec(),
+        )]),
+    };
+    let mut adapter = SystemExecutionAdapter::with_runners(root, runner, process);
+
+    let outcome = execute_with_adapter(plan, &mut adapter);
+
+    assert_eq!(outcome.report.status, ExecutionStatus::Failed);
+    assert_eq!(outcome.report.deployment_status, DeploymentStatus::Failed);
+    assert_eq!(outcome.report.steps.len(), 1);
+    assert_eq!(
+        outcome.report.steps[0].evidence,
+        Some(serde_json::json!({
+            "exit_status": 23,
+            "failure_phase": "command",
+            "process_category": "nonzero",
+        }))
+    );
+    let error = outcome.error.expect("serial artifact child failure");
+    assert_eq!(error.observed_exit_code(), Some(23));
+    assert_eq!(error.exit_code(), 23);
+    assert_eq!(adapter.process_runner().calls.len(), 1);
+    assert_eq!(adapter.runner().calls.len(), 6);
+    let encoded = serde_json::to_string(&outcome.report).expect("encode safe failure report");
+    assert!(!encoded.contains("synthetic-credential-sentinel"));
 }
 
 #[test]

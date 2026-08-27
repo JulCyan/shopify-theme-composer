@@ -8,6 +8,7 @@ use std::process::{Command, ExitStatus, Stdio};
 
 use serde::Serialize;
 
+use super::connected::ConnectedProcessContext;
 use super::unicode15::is_space;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -205,13 +206,19 @@ enum ProcessError {
     Wait,
     Read,
     Exit(Option<i32>),
+    Cancelled,
+    CancelledBeforeSpawn,
 }
 
 impl ProcessError {
     fn exit_status(&self) -> Option<i32> {
         match self {
             Self::Exit(status) => *status,
-            Self::Start | Self::Wait | Self::Read => None,
+            Self::Start
+            | Self::Wait
+            | Self::Read
+            | Self::Cancelled
+            | Self::CancelledBeforeSpawn => None,
         }
     }
 }
@@ -226,10 +233,30 @@ pub fn inspect_source_branch_gate_with_git(
     expected_branch: &str,
     git: impl AsRef<OsStr>,
 ) -> SourceBranchGateInspection {
+    inspect_source_branch_gate_with_git_and_context(
+        root,
+        expected_branch,
+        git,
+        &ConnectedProcessContext::background(),
+    )
+}
+
+pub fn inspect_source_branch_gate_with_git_and_context(
+    root: &Path,
+    expected_branch: &str,
+    git: impl AsRef<OsStr>,
+    context: &ConnectedProcessContext,
+) -> SourceBranchGateInspection {
     let mut memory = MemoryGate::new(expected_branch);
     let git = git.as_ref();
 
-    let current = match git_output(git, root, &["branch", "--show-current"], "current-branch") {
+    let current = match git_output(
+        git,
+        root,
+        &["branch", "--show-current"],
+        "current-branch",
+        context,
+    ) {
         Ok(output) => output,
         Err(error) => return failed(memory, error),
     };
@@ -247,11 +274,11 @@ pub fn inspect_source_branch_gate_with_git(
     if scoped_source(expected_branch) {
         fetch_arguments.push("main");
     }
-    if let Err(error) = git_output(git, root, &fetch_arguments, "fetch") {
+    if let Err(error) = git_output(git, root, &fetch_arguments, "fetch", context) {
         return failed(memory, error);
     }
 
-    let head = match git_output(git, root, &["rev-parse", "HEAD"], "head") {
+    let head = match git_output(git, root, &["rev-parse", "HEAD"], "head", context) {
         Ok(output) => output,
         Err(error) => return failed(memory, error),
     };
@@ -259,7 +286,13 @@ pub fn inspect_source_branch_gate_with_git(
     memory.head_observed = true;
 
     let origin_ref = memory.origin_ref.clone();
-    let origin_head = match git_output(git, root, &["rev-parse", &origin_ref], "origin-head") {
+    let origin_head = match git_output(
+        git,
+        root,
+        &["rev-parse", &origin_ref],
+        "origin-head",
+        context,
+    ) {
         Ok(output) => output,
         Err(error) => return failed(memory, error),
     };
@@ -271,6 +304,7 @@ pub fn inspect_source_branch_gate_with_git(
         root,
         &["status", "--porcelain", "--untracked-files=all"],
         "worktree-status",
+        context,
     ) {
         Ok(output) => output,
         Err(error) => return failed(memory, error),
@@ -283,6 +317,7 @@ pub fn inspect_source_branch_gate_with_git(
         root,
         &["rev-list", "--left-right", "--count", &divergence_spec],
         "divergence",
+        context,
     ) {
         Ok(output) => output,
         Err(error) => return failed(memory, error),
@@ -317,7 +352,13 @@ pub fn inspect_source_branch_gate_with_git(
     memory.behind_count = behind;
 
     if scoped_source(expected_branch) {
-        let main_head = match git_output(git, root, &["rev-parse", "origin/main"], "main-head") {
+        let main_head = match git_output(
+            git,
+            root,
+            &["rev-parse", "origin/main"],
+            "main-head",
+            context,
+        ) {
             Ok(output) => output,
             Err(error) => return failed(memory, error),
         };
@@ -328,6 +369,7 @@ pub fn inspect_source_branch_gate_with_git(
             git,
             root,
             &["merge-base", "--is-ancestor", "origin/main", "HEAD"],
+            context,
         ) {
             Ok(output) => output,
             Err(error) => {
@@ -463,9 +505,10 @@ fn git_output(
     root: &Path,
     arguments: &[&str],
     phase: &'static str,
+    context: &ConnectedProcessContext,
 ) -> Result<Vec<u8>, SourceGateError> {
-    let output =
-        run_git(git, root, arguments).map_err(|error| SourceGateError::process(phase, error))?;
+    let output = run_git(git, root, arguments, context)
+        .map_err(|error| SourceGateError::process(phase, error))?;
     if !output.status.success() {
         return Err(SourceGateError::process(
             phase,
@@ -476,9 +519,22 @@ fn git_output(
 }
 
 #[cfg(unix)]
-fn run_git(git: &OsStr, root: &Path, arguments: &[&str]) -> Result<CombinedOutput, ProcessError> {
+fn run_git(
+    git: &OsStr,
+    root: &Path,
+    arguments: &[&str],
+    context: &ConnectedProcessContext,
+) -> Result<CombinedOutput, ProcessError> {
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::time::Duration;
+
+    use rustix::process::{Pid, Signal, kill_process};
+
+    if context.is_cancelled() {
+        return Err(ProcessError::CancelledBeforeSpawn);
+    }
 
     let (mut reader, writer) = UnixStream::pair().map_err(|_| ProcessError::Start)?;
     let stderr = writer.try_clone().map_err(|_| ProcessError::Start)?;
@@ -491,18 +547,50 @@ fn run_git(git: &OsStr, root: &Path, arguments: &[&str]) -> Result<CombinedOutpu
         .stderr(Stdio::from(OwnedFd::from(stderr)))
         .spawn()
         .map_err(|_| ProcessError::Start)?;
+    let Some(pid) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(ProcessError::Start);
+    };
+    let (completed, watchdog) = mpsc::channel();
+    let cancellation_context = context.clone();
+    let cancellation = std::thread::spawn(move || {
+        loop {
+            if cancellation_context.is_cancelled() {
+                let _ = kill_process(pid, Signal::KILL);
+                return true;
+            }
+            match watchdog.recv_timeout(Duration::from_millis(10)) {
+                Ok(()) | Err(RecvTimeoutError::Disconnected) => return false,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+    });
     let mut bytes = Vec::new();
     let read_result = reader.read_to_end(&mut bytes);
     let wait_result = child.wait();
+    let _ = completed.send(());
+    let cancelled = cancellation.join().map_err(|_| ProcessError::Wait)?;
     if read_result.is_err() {
         return Err(ProcessError::Read);
     }
     let status = wait_result.map_err(|_| ProcessError::Wait)?;
+    if cancelled {
+        return Err(ProcessError::Cancelled);
+    }
     Ok(CombinedOutput { status, bytes })
 }
 
 #[cfg(not(unix))]
-fn run_git(git: &OsStr, root: &Path, arguments: &[&str]) -> Result<CombinedOutput, ProcessError> {
+fn run_git(
+    git: &OsStr,
+    root: &Path,
+    arguments: &[&str],
+    context: &ConnectedProcessContext,
+) -> Result<CombinedOutput, ProcessError> {
+    if context.is_cancelled() {
+        return Err(ProcessError::CancelledBeforeSpawn);
+    }
     let output = Command::new(git)
         .arg("-C")
         .arg(root)
