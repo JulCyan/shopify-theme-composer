@@ -81,6 +81,10 @@ POST_THEME_CHECK_FAILURE_CLAIMS = [
     "Theme Check executable identity samples do not bind intervening child executions",
     "Theme Check temporary snapshot cleanup outcome is not observable",
 ]
+NO_CONTENT_POST_THEME_CHECK_FAILURE_CLAIMS = [
+    NO_CONTENT_CLAIM,
+    *POST_THEME_CHECK_FAILURE_CLAIMS,
+]
 PRE_THEME_CHECK_FAILURE_CLAIMS = [
     "deploy branch push has not been executed",
     "Shopify Connector readback has not been executed",
@@ -815,6 +819,48 @@ class DeployBlackBoxTests(unittest.TestCase):
         self.assertEqual(
             manifest["error"],
             "Theme Check text child failed; inspect Shopify CLI locally and retry",
+        )
+
+    def test_no_content_post_theme_check_failure_preserves_both_limitations(self) -> None:
+        theme_check_config = self.sandbox.root / "config" / "theme-check.deploy.yml"
+        theme_check_config.parent.mkdir(parents=True, exist_ok=True)
+        theme_check_config.write_text("root: .\n", encoding="utf-8")
+        self.sandbox.environment["COMPOSER_DEPLOY_NO_CONTENT"] = "1"
+        self.sandbox.environment["COMPOSER_DEPLOY_SHOPIFY_FAIL_CALLS"] = "5"
+
+        completed = self.sandbox.run_deploy(
+            "python-no-content-post-theme-check-failure",
+            json_output=True,
+            extra_arguments=["--theme-check-mode", "post"],
+        )
+
+        self.assertEqual(completed.returncode, 23)
+        report = self.sandbox.report("python-no-content-post-theme-check-failure")
+        self.assertEqual(report["status"], "incomplete")
+        self.assertEqual(report["deployment_status"], "readback_verified")
+        self.assertEqual(report["theme_check_status"], "failed")
+        push = next(step for step in report["steps"] if step["id"] == "push")
+        self.assertFalse(push["evidence"]["deploy_content_changed"])
+        self.assertEqual(push["evidence"]["deploy_delta_path_count"], 0)
+        self.assertEqual(push["evidence"]["deploy_delta_paths"], [])
+        self.assertEqual(
+            report["cannot_claim"],
+            NO_CONTENT_POST_THEME_CHECK_FAILURE_CLAIMS,
+        )
+        self.assertEqual(len(self.sandbox.events()), 134)
+
+        manifest = json.loads(
+            (
+                self.sandbox.runtime_root(
+                    "python-no-content-post-theme-check-failure"
+                )
+                / "run-manifest.json"
+            ).read_bytes()
+        )
+        self.assertEqual(manifest["status"], "failed")
+        self.assertEqual(
+            manifest["cannot_claim"],
+            NO_CONTENT_POST_THEME_CHECK_FAILURE_CLAIMS,
         )
 
     def test_pre_theme_check_failure_stops_before_push_and_readback(self) -> None:

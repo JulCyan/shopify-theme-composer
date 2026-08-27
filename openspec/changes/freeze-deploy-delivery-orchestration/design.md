@@ -121,7 +121,7 @@ Origin equality仍只是离散sample；pull/fetch/push/ls-remote都继续使用l
 
 这套顺序是同步straight-line workflow，不新增长期状态机。Report状态只投影已经发生的steps：local failure=`failed`，可能已远程生效但证据不完整=`incomplete`，full commit/push/readback=`passed`。
 
-Step evidence不是runner内部observation log。Source在readback早期、artifact ShellAdapter构造result前的command/load/decode/first-governance、lineage report消费、push precommand与Theme Check pre-ratchet failure返回empty domain evidence；sync则随source返回点保留增长prefix。Artifact successful RunStep evidence却会在high-level检查structured report前先写入report step，所以missing report或second governance failure保留closed 5-key artifact result；push ambiguous/post-binding、readback final-CAS、Theme Check actual ratchet failure也保留各自完整late evidence。Credential清理只删除或固定投影source已有字段，不授权把attempts、delta、arbitrary result map或已加载report内容补进原本empty的failure shape。
+Step evidence不是runner内部observation log。Source在readback早期、artifact ShellAdapter构造result前的command/load/decode/first-governance、lineage report消费、push precommand与Theme Check pre-ratchet failure返回empty domain evidence；sync则随source返回点保留增长prefix。Artifact successful RunStep evidence却会在high-level检查structured report前先写入report step，所以missing report或second governance failure保留closed 5-key artifact result；push ambiguous/post-binding、readback final-CAS、Theme Check actual ratchet failure也保留各自完整late evidence。No-content与post Theme Check failure是可叠加事实：reducer先放no-content limitation再放post-failure base，不能用单一“最终失败原因”覆盖。Credential清理只删除或固定投影source已有字段，不授权把attempts、delta、arbitrary result map或已加载report内容补进原本empty的failure shape。
 
 Executor SourceCommit又是独立stdout-only Output family：使用executor context和adapter root-or-dot，before/after按source分支调用，success stderr丢弃。它不能借用runtime provenance、source gate或connected HEAD结果，也不能统一成CombinedOutput。
 

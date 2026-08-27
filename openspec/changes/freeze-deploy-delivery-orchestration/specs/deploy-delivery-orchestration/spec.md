@@ -1043,6 +1043,11 @@ Evidence语义 MUST保持下列层级独立：
 - **WHEN** finalize
 - **THEN** deployment事实仍为readback_verified，overall status=`incomplete`，明确不能声称Theme Check pass/Publish/Live
 
+#### Scenario: no-content与post Theme Check failure限制同时保留
+- **GIVEN** governed push/readback已passed且push evidence证明theme tree无内容变化，随后post Theme Check text child以positive exit失败
+- **WHEN** final report与runtime manifest应用closed reducer
+- **THEN** no-content limitation exact位于post-theme-check-failed base之前，两项事实都保留；push delta为changed=false/count0/empty paths，overall=`incomplete`、deployment=`readback_verified`、Theme Check=`failed`且top-level保留child exit。任一限制覆盖另一项、把no-content误当skip push/readback、改回passed或重排conditional limitations的mutants失败
+
 #### Scenario: no readback no remote success claim
 - **GIVEN** dry-run、push-only、push ambiguity或readback failure
 - **WHEN** report输出

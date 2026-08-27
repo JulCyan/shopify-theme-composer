@@ -152,6 +152,10 @@ NEUTRAL_POST_THEME_CHECK_FAILURE_CLAIMS = [
     "Theme Check executable identity samples do not bind intervening child executions",
     "Theme Check temporary snapshot cleanup outcome is not observable",
 ]
+NEUTRAL_NO_CONTENT_POST_THEME_CHECK_FAILURE_CLAIMS = [
+    NO_CONTENT_LIMITATION,
+    *NEUTRAL_POST_THEME_CHECK_FAILURE_CLAIMS,
+]
 NEUTRAL_PRE_THEME_CHECK_FAILURE_CLAIMS = [
     *NEUTRAL_INITIAL_CLAIMS,
     ORIGIN_SAMPLE_CLAIM,
@@ -334,6 +338,10 @@ class DeployCliDifferentialTests(unittest.TestCase):
             workflow_source,
             "postThemeCheckFailureCannotClaim",
         )
+        self.source_no_content_post_theme_check_failure_claims = [
+            source_no_content_claim,
+            *self.source_post_theme_check_failure_claims,
+        ]
         self.source_final_cas_incomplete_claims = extract_source_final_cas_claims(
             workflow_source,
             self.source_passed_claims,
@@ -1258,6 +1266,147 @@ class DeployCliDifferentialTests(unittest.TestCase):
             1,
         )
         self.assertTrue(all("publish" not in event.get("argv", []) for event in rust_events))
+
+        rust_inventory = artifact_inventory(self.rust.root / "dist" / "alpha-store")
+        reference_inventory = artifact_inventory(
+            self.reference.root / "dist" / "alpha-store"
+        )
+        self.assertEqual(rust_inventory, reference_inventory)
+        self.assertEqual(
+            artifact_root_sha256(rust_inventory),
+            artifact_root_sha256(reference_inventory),
+        )
+
+    def test_no_content_post_theme_check_failure_keeps_both_claims_in_both(
+        self,
+    ) -> None:
+        run_id = "deploy-cli-no-content-post-theme-check-failure-differential"
+        for sandbox in (self.rust, self.reference):
+            config = sandbox.root / "config" / "theme-check.deploy.yml"
+            config.parent.mkdir(parents=True, exist_ok=True)
+            config.write_text("root: .\n", encoding="utf-8")
+            sandbox.environment["COMPOSER_DEPLOY_NO_CONTENT"] = "1"
+            sandbox.environment["COMPOSER_DEPLOY_SHOPIFY_FAIL_CALLS"] = "5"
+
+        rust = self.rust.run_deploy(
+            run_id,
+            binary=composer_binary(),
+            json_output=True,
+            extra_arguments=["--theme-check-mode", "post"],
+        )
+        reference = self.reference.run_deploy(
+            run_id,
+            binary=self.oracle,
+            json_output=True,
+            extra_arguments=["--theme-check-mode", "post"],
+        )
+
+        self.assertEqual((rust.returncode, reference.returncode), (23, 23))
+        assert_safe_equal(
+            self,
+            normalize_post_theme_check_failure_report(
+                json.loads(rust.stdout),
+                sandbox=self.rust,
+                binary=composer_binary(),
+                rust_side=True,
+                source_initial_claims=self.source_initial_claims,
+                source_post_claims=self.source_no_content_post_theme_check_failure_claims,
+                neutral_post_claims=NEUTRAL_NO_CONTENT_POST_THEME_CHECK_FAILURE_CLAIMS,
+                deploy_delta_path_count=0,
+                fixed_claim_index=4,
+                merged_stdout=True,
+            ),
+            normalize_post_theme_check_failure_report(
+                json.loads(reference.stdout),
+                sandbox=self.reference,
+                binary=self.oracle,
+                rust_side=False,
+                source_initial_claims=self.source_initial_claims,
+                source_post_claims=self.source_no_content_post_theme_check_failure_claims,
+                neutral_post_claims=NEUTRAL_NO_CONTENT_POST_THEME_CHECK_FAILURE_CLAIMS,
+                deploy_delta_path_count=0,
+                fixed_claim_index=4,
+                merged_stdout=True,
+            ),
+            "no-content post Theme Check failure merged report",
+        )
+
+        rust_runtime = self.rust.runtime_root(run_id)
+        reference_runtime = self.reference.runtime_root(run_id)
+        rust_report = (rust_runtime / "reports" / "deploy.json").read_bytes()
+        reference_report = (
+            reference_runtime / "reports" / "deploy.json"
+        ).read_bytes()
+        assert_safe_equal(
+            self,
+            normalize_post_theme_check_failure_report(
+                json.loads(rust_report),
+                sandbox=self.rust,
+                binary=composer_binary(),
+                rust_side=True,
+                source_initial_claims=self.source_initial_claims,
+                source_post_claims=self.source_no_content_post_theme_check_failure_claims,
+                neutral_post_claims=NEUTRAL_NO_CONTENT_POST_THEME_CHECK_FAILURE_CLAIMS,
+                deploy_delta_path_count=0,
+                fixed_claim_index=4,
+                merged_stdout=False,
+            ),
+            normalize_post_theme_check_failure_report(
+                json.loads(reference_report),
+                sandbox=self.reference,
+                binary=self.oracle,
+                rust_side=False,
+                source_initial_claims=self.source_initial_claims,
+                source_post_claims=self.source_no_content_post_theme_check_failure_claims,
+                neutral_post_claims=NEUTRAL_NO_CONTENT_POST_THEME_CHECK_FAILURE_CLAIMS,
+                deploy_delta_path_count=0,
+                fixed_claim_index=4,
+                merged_stdout=False,
+            ),
+            "no-content post Theme Check failure persisted report",
+        )
+        assert_safe_equal(
+            self,
+            normalize_execution_failure_manifest(
+                json.loads((rust_runtime / "run-manifest.json").read_bytes()),
+                sandbox=self.rust,
+                report_bytes=rust_report,
+                rust_side=True,
+                source_claims=self.source_no_content_post_theme_check_failure_claims,
+                neutral_claims=NEUTRAL_NO_CONTENT_POST_THEME_CHECK_FAILURE_CLAIMS,
+                expected_rust_error=POST_THEME_CHECK_ERROR,
+                fixed_claim_index=4,
+            ),
+            normalize_execution_failure_manifest(
+                json.loads(
+                    (reference_runtime / "run-manifest.json").read_bytes()
+                ),
+                sandbox=self.reference,
+                report_bytes=reference_report,
+                rust_side=False,
+                source_claims=self.source_no_content_post_theme_check_failure_claims,
+                neutral_claims=NEUTRAL_NO_CONTENT_POST_THEME_CHECK_FAILURE_CLAIMS,
+                expected_rust_error=POST_THEME_CHECK_ERROR,
+                fixed_claim_index=4,
+            ),
+            "no-content post Theme Check failure runtime manifest",
+        )
+
+        rust_events = normalize_full_events(
+            self.rust.events(), self.rust, composer_binary(), rust_side=True
+        )
+        reference_events = normalize_full_events(
+            self.reference.events(), self.reference, self.oracle, rust_side=False
+        )
+        assert_safe_equal(
+            self,
+            rust_events,
+            reference_events,
+            "no-content post Theme Check failure child order",
+        )
+        self.assertEqual(len(rust_events), 134)
+        self.assertTrue(all("publish" not in event.get("argv", []) for event in rust_events))
+        self.assertEqual(runtime_files(rust_runtime), runtime_files(reference_runtime))
 
         rust_inventory = artifact_inventory(self.rust.root / "dist" / "alpha-store")
         reference_inventory = artifact_inventory(
@@ -3373,13 +3522,16 @@ def normalize_post_theme_check_failure_report(
     source_initial_claims: list[str],
     source_post_claims: list[str],
     merged_stdout: bool,
+    neutral_post_claims: list[str] = NEUTRAL_POST_THEME_CHECK_FAILURE_CLAIMS,
+    deploy_delta_path_count: int = 1,
+    fixed_claim_index: int = 3,
 ) -> dict[str, object]:
     normalized = normalize_execution_failure_base(
         value,
         rust_side=rust_side,
         source_initial_claims=source_initial_claims,
         source_claims=source_post_claims,
-        neutral_claims=NEUTRAL_POST_THEME_CHECK_FAILURE_CLAIMS,
+        neutral_claims=neutral_post_claims,
         expected_statuses=[
             "passed",
             "passed",
@@ -3400,6 +3552,7 @@ def normalize_post_theme_check_failure_report(
             "theme-check",
         ],
         plan_step_summaries=POST_THEME_CHECK_STEP_SUMMARIES,
+        fixed_claim_index=fixed_claim_index,
     )
     normalize_target_urls(normalized.get("readback"), rust_side=rust_side)
     steps = normalized.get("steps")
@@ -3414,7 +3567,7 @@ def normalize_post_theme_check_failure_report(
         if "output" in push:
             raise AssertionError("Rust post Theme Check failure exposed push output")
         if (
-            push.get("deploy_delta_path_count") != 1
+            push.get("deploy_delta_path_count") != deploy_delta_path_count
             or push.get("deploy_delta_paths_withheld") is not False
         ):
             raise AssertionError("Rust post Theme Check push projection drifted")
@@ -3422,7 +3575,7 @@ def normalize_post_theme_check_failure_report(
         raw = push.pop("output", None)
         if not isinstance(raw, str):
             raise AssertionError("source post Theme Check push output shape drifted")
-        push["deploy_delta_path_count"] = 1
+        push["deploy_delta_path_count"] = deploy_delta_path_count
         push["deploy_delta_paths_withheld"] = False
 
     safe_theme_check_evidence = {
