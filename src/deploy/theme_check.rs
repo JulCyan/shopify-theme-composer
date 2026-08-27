@@ -46,6 +46,7 @@ pub struct ThemeCheckError {
     category: &'static str,
     context: String,
     exit_code: Option<i32>,
+    snapshot_cleanup_registered: bool,
 }
 
 impl ThemeCheckError {
@@ -54,6 +55,7 @@ impl ThemeCheckError {
             category,
             context: context.into(),
             exit_code: None,
+            snapshot_cleanup_registered: false,
         }
     }
 
@@ -65,12 +67,21 @@ impl ThemeCheckError {
         self.exit_code
     }
 
+    pub const fn snapshot_cleanup_registered(&self) -> bool {
+        self.snapshot_cleanup_registered
+    }
+
     fn with_process_failure(mut self, failure: Option<ThemeCheckProcessFailure>) -> Self {
         if let Some(ThemeCheckProcessFailure::Exit(Some(code))) = failure
             && code > 0
         {
             self.exit_code = Some(code);
         }
+        self
+    }
+
+    fn with_snapshot_cleanup_registered(mut self) -> Self {
+        self.snapshot_cleanup_registered = true;
         self
     }
 }
@@ -1989,6 +2000,7 @@ pub struct SystemThemeCheckInputRuntime<
 > {
     baseline_runner: BaselineRunner,
     governed_runner: GovernedRunner,
+    config_read_attempted: bool,
 }
 
 impl<BaselineRunner, GovernedRunner> SystemThemeCheckInputRuntime<BaselineRunner, GovernedRunner> {
@@ -1996,7 +2008,12 @@ impl<BaselineRunner, GovernedRunner> SystemThemeCheckInputRuntime<BaselineRunner
         Self {
             baseline_runner,
             governed_runner,
+            config_read_attempted: false,
         }
+    }
+
+    pub const fn config_read_attempted(&self) -> bool {
+        self.config_read_attempted
     }
 }
 
@@ -2005,6 +2022,7 @@ impl Default for SystemThemeCheckInputRuntime {
         Self {
             baseline_runner: SystemPushGitRunner,
             governed_runner: SystemGovernedReadbackGitRunner,
+            config_read_attempted: false,
         }
     }
 }
@@ -2054,6 +2072,7 @@ where
     }
 
     fn read_config(&mut self, path: &Path) -> Result<Vec<u8>, ThemeCheckError> {
+        self.config_read_attempted = true;
         std::fs::read(path)
             .map_err(|_| ThemeCheckError::new("config-read", "read Theme Check config"))
     }
@@ -2437,7 +2456,7 @@ pub fn freeze_theme_check_snapshot_with_filesystem<Filesystem: ThemeCheckSnapsho
         }),
         Err(error) => {
             best_effort_snapshot_cleanup(&mut filesystem, &parent);
-            Err(error)
+            Err(error.with_snapshot_cleanup_registered())
         }
     }
 }
@@ -3357,4 +3376,634 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 fn path_string(path: &Path) -> String {
     path.to_string_lossy().into_owned()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThemeCheckWorkflowOutcome {
+    pub summary: String,
+    pub evidence: Option<serde_json::Value>,
+    pub cannot_claim: Vec<&'static str>,
+    pub error: Option<ThemeCheckError>,
+}
+
+pub trait ThemeCheckWorkflowRuntime {
+    type Snapshot;
+
+    fn freeze_inputs(
+        &mut self,
+        plan: &Plan,
+        command: &[String],
+        authority: &ThemeCheckCandidateAuthority,
+    ) -> Result<FrozenThemeCheckInputs, ThemeCheckError>;
+
+    fn freeze_snapshot(
+        &mut self,
+        label: &'static str,
+        files: &[FrozenFile],
+        config: &[u8],
+    ) -> Result<Self::Snapshot, ThemeCheckError>;
+
+    fn validate_snapshot_identity(
+        &mut self,
+        label: &'static str,
+        snapshot: &Self::Snapshot,
+        root_sha256: &str,
+        config_sha256: &str,
+    ) -> Result<(), ThemeCheckError>;
+
+    fn sample_identity(
+        &mut self,
+        context: &TargetProcessContext,
+        project_root: &Path,
+    ) -> Result<ThemeCheckCliIdentity, ThemeCheckError>;
+
+    fn run_snapshot(
+        &mut self,
+        label: &'static str,
+        context: &TargetProcessContext,
+        project_root: &Path,
+        canonical_command: &[String],
+        snapshot: &mut Self::Snapshot,
+        plan: &Plan,
+    ) -> Result<ThemeCheckRunResult<ThemeCheckTextSummary, ThemeCheckSnapshot>, ThemeCheckRunError>;
+
+    fn freeze_baseline(
+        &mut self,
+        plan: &Plan,
+        context: &PushProcessContext,
+    ) -> Result<ThemeCheckBaselineInput, ThemeCheckError>;
+
+    fn verify_inputs_stable(
+        &mut self,
+        plan: &Plan,
+        authority: &ThemeCheckCandidateAuthority,
+        frozen: &FrozenThemeCheckInputs,
+    ) -> Result<(), ThemeCheckError>;
+
+    fn cannot_claim(&self) -> Vec<&'static str>;
+}
+
+struct PreparedThemeCheckBaseline<Snapshot> {
+    snapshot: Option<Snapshot>,
+}
+
+struct CompletedThemeCheckBaseline<Snapshot> {
+    run: ThemeCheckRunResult<ThemeCheckTextSummary, ThemeCheckSnapshot>,
+    _snapshot: Snapshot,
+}
+
+struct ConcreteThemeCheckIdentityWorkflow<'a, Runtime: ThemeCheckWorkflowRuntime> {
+    runtime: &'a mut Runtime,
+    plan: &'a Plan,
+    command: &'a [String],
+    authority: &'a ThemeCheckCandidateAuthority,
+    frozen: &'a FrozenThemeCheckInputs,
+    target_context: &'a TargetProcessContext,
+    push_context: &'a PushProcessContext,
+    candidate_snapshot: Option<Runtime::Snapshot>,
+}
+
+impl<Runtime: ThemeCheckWorkflowRuntime> ThemeCheckIdentityWorkflowRuntime
+    for ConcreteThemeCheckIdentityWorkflow<'_, Runtime>
+{
+    type CandidateRun = ThemeCheckRunResult<ThemeCheckTextSummary, ThemeCheckSnapshot>;
+    type Baseline = PreparedThemeCheckBaseline<Runtime::Snapshot>;
+    type BaselineRun = CompletedThemeCheckBaseline<Runtime::Snapshot>;
+
+    fn sample_identity(&mut self) -> Result<ThemeCheckCliIdentity, ThemeCheckError> {
+        self.runtime
+            .sample_identity(self.target_context, &self.plan.project_root)
+    }
+
+    fn run_candidate(&mut self) -> Result<Self::CandidateRun, ThemeCheckError> {
+        let snapshot = self.candidate_snapshot.as_mut().ok_or_else(|| {
+            ThemeCheckError::new(
+                "candidate-snapshot",
+                "frozen Theme Check candidate snapshot is unavailable",
+            )
+        })?;
+        self.runtime
+            .run_snapshot(
+                "candidate",
+                self.target_context,
+                &self.plan.project_root,
+                self.command,
+                snapshot,
+                self.plan,
+            )
+            .map_err(|error| error.error)
+    }
+
+    fn candidate_error_count(&self, candidate: &Self::CandidateRun) -> usize {
+        usize::from(candidate.json_snapshot.error_count() != 0)
+    }
+
+    fn prepare_baseline(&mut self) -> Result<Self::Baseline, ThemeCheckError> {
+        let baseline = self.runtime.freeze_baseline(self.plan, self.push_context)?;
+        if baseline.commit != self.plan.deploy_ref {
+            return Err(ThemeCheckError::new(
+                "baseline-commit",
+                "Theme Check baseline did not use the frozen deploy reference",
+            ));
+        }
+        let snapshot =
+            self.runtime
+                .freeze_snapshot("baseline", &baseline.files, &self.frozen.config_bytes)?;
+        self.runtime.validate_snapshot_identity(
+            "baseline",
+            &snapshot,
+            &baseline.root_sha256,
+            &self.frozen.config_sha256,
+        )?;
+        Ok(PreparedThemeCheckBaseline {
+            snapshot: Some(snapshot),
+        })
+    }
+
+    fn run_baseline(
+        &mut self,
+        baseline: &mut Self::Baseline,
+    ) -> Result<Self::BaselineRun, ThemeCheckError> {
+        let snapshot = baseline.snapshot.as_mut().ok_or_else(|| {
+            ThemeCheckError::new(
+                "baseline-snapshot",
+                "frozen Theme Check baseline snapshot is unavailable",
+            )
+        })?;
+        let run = self
+            .runtime
+            .run_snapshot(
+                "baseline",
+                self.target_context,
+                &self.plan.project_root,
+                self.command,
+                snapshot,
+                self.plan,
+            )
+            .map_err(|error| error.error)?;
+        let snapshot = baseline
+            .snapshot
+            .take()
+            .expect("baseline snapshot is present");
+        Ok(CompletedThemeCheckBaseline {
+            run,
+            _snapshot: snapshot,
+        })
+    }
+
+    fn verify_inputs_stable(&mut self) -> Result<(), ThemeCheckError> {
+        self.runtime
+            .verify_inputs_stable(self.plan, self.authority, self.frozen)
+    }
+}
+
+enum ThemeCheckWorkflowDecision {
+    Passed {
+        summary: String,
+        evidence: serde_json::Value,
+    },
+    Failed {
+        summary: String,
+        evidence: serde_json::Value,
+        error: ThemeCheckError,
+    },
+}
+
+pub fn run_theme_check_workflow_with_runtime<Runtime: ThemeCheckWorkflowRuntime>(
+    plan: &Plan,
+    command: &[String],
+    authority: &ThemeCheckCandidateAuthority,
+    target_context: &TargetProcessContext,
+    push_context: &PushProcessContext,
+    runtime: &mut Runtime,
+) -> ThemeCheckWorkflowOutcome {
+    let decision = run_theme_check_workflow_inner(
+        plan,
+        command,
+        authority,
+        target_context,
+        push_context,
+        runtime,
+    );
+    let cannot_claim = runtime.cannot_claim();
+    match decision {
+        Ok(ThemeCheckWorkflowDecision::Passed { summary, evidence }) => ThemeCheckWorkflowOutcome {
+            summary,
+            evidence: Some(evidence),
+            cannot_claim,
+            error: None,
+        },
+        Ok(ThemeCheckWorkflowDecision::Failed {
+            summary,
+            evidence,
+            error,
+        }) => ThemeCheckWorkflowOutcome {
+            summary,
+            evidence: Some(evidence),
+            cannot_claim,
+            error: Some(error),
+        },
+        Err(error) => ThemeCheckWorkflowOutcome {
+            summary: format!(
+                "Theme Check failed during {}; inspect Shopify CLI locally and retry",
+                error.category()
+            ),
+            evidence: None,
+            cannot_claim,
+            error: Some(error),
+        },
+    }
+}
+
+fn run_theme_check_workflow_inner<Runtime: ThemeCheckWorkflowRuntime>(
+    plan: &Plan,
+    command: &[String],
+    authority: &ThemeCheckCandidateAuthority,
+    target_context: &TargetProcessContext,
+    push_context: &PushProcessContext,
+    runtime: &mut Runtime,
+) -> Result<ThemeCheckWorkflowDecision, ThemeCheckError> {
+    let frozen = runtime.freeze_inputs(plan, command, authority)?;
+    let candidate_snapshot =
+        runtime.freeze_snapshot("candidate", &frozen.candidate.files, &frozen.config_bytes)?;
+    runtime.validate_snapshot_identity(
+        "candidate",
+        &candidate_snapshot,
+        &frozen.candidate.root_sha256,
+        &frozen.config_sha256,
+    )?;
+
+    let mut identity_workflow = ConcreteThemeCheckIdentityWorkflow {
+        runtime,
+        plan,
+        command,
+        authority,
+        frozen: &frozen,
+        target_context,
+        push_context,
+        candidate_snapshot: Some(candidate_snapshot),
+    };
+    let checked = run_theme_check_identity_workflow_with_runtime(&mut identity_workflow)?;
+
+    match checked {
+        ThemeCheckIdentityWorkflowResult::AbsoluteZero {
+            candidate,
+            identity,
+        } => {
+            let evidence = absolute_zero_theme_check_evidence(&frozen, &candidate, &identity);
+            Ok(ThemeCheckWorkflowDecision::Passed {
+                summary: format!(
+                    "Theme Check passed with zero errors across {} inspected files",
+                    candidate.text_summary.inspected_files
+                ),
+                evidence,
+            })
+        }
+        ThemeCheckIdentityWorkflowResult::Ratchet {
+            candidate,
+            baseline,
+            identity,
+        } => {
+            let report = compare_theme_check_snapshots(
+                &candidate.json_snapshot,
+                &baseline.run.json_snapshot,
+            );
+            let evidence = ratchet_theme_check_evidence(
+                &frozen,
+                plan,
+                &candidate,
+                &baseline.run,
+                &identity,
+                &report,
+            );
+            if report.passed {
+                return Ok(ThemeCheckWorkflowDecision::Passed {
+                    summary: format!(
+                        "Theme Check ratchet passed: {} candidate files inspected, {} frozen errors inherited, {} changed files have zero errors",
+                        candidate.text_summary.inspected_files,
+                        report.candidate_errors,
+                        report.changed_files.len()
+                    ),
+                    evidence,
+                });
+            }
+            let error = ThemeCheckError::new(
+                "ratchet",
+                format!(
+                    "Theme Check ratchet found {} blocking errors across {} changed files and {} unchanged mismatches; run Theme Check locally for details",
+                    report.blocking_errors.len(),
+                    report.changed_files.len(),
+                    report.unchanged_mismatch_files.len()
+                ),
+            );
+            Ok(ThemeCheckWorkflowDecision::Failed {
+                summary: format!(
+                    "Theme Check ratchet failed with {} error regressions",
+                    report.blocking_errors.len()
+                ),
+                evidence,
+                error,
+            })
+        }
+    }
+}
+
+fn safe_theme_check_identity(identity: &ThemeCheckCliIdentity) -> serde_json::Value {
+    serde_json::json!({
+        "executable_path": path_string(&identity.executable_path),
+        "executable_sha256": identity.executable_sha256,
+        "version_identity": "matched",
+    })
+}
+
+fn absolute_zero_theme_check_evidence(
+    frozen: &FrozenThemeCheckInputs,
+    candidate: &ThemeCheckRunResult<ThemeCheckTextSummary, ThemeCheckSnapshot>,
+    identity: &ThemeCheckCliIdentity,
+) -> serde_json::Value {
+    serde_json::json!({
+        "policy": THEME_CHECK_ABSOLUTE_ZERO_POLICY,
+        "candidate_inspected_files": candidate.text_summary.inspected_files,
+        "candidate_root_sha256": frozen.candidate.root_sha256,
+        "candidate_source": frozen.candidate.source.as_str(),
+        "candidate_commit": frozen.candidate.commit,
+        "config_sha256": frozen.config_sha256,
+        "config_source": frozen.config_source.as_str(),
+        "config_source_commit": frozen.config_source_commit.clone().unwrap_or_default(),
+        "shopify_cli_identity": safe_theme_check_identity(identity),
+        "candidate_text_status": "parsed",
+        "candidate_json_status": "parsed",
+    })
+}
+
+fn ratchet_theme_check_evidence(
+    frozen: &FrozenThemeCheckInputs,
+    plan: &Plan,
+    candidate: &ThemeCheckRunResult<ThemeCheckTextSummary, ThemeCheckSnapshot>,
+    baseline: &ThemeCheckRunResult<ThemeCheckTextSummary, ThemeCheckSnapshot>,
+    identity: &ThemeCheckCliIdentity,
+    report: &ThemeCheckRatchetReport,
+) -> serde_json::Value {
+    serde_json::json!({
+        "policy": THEME_CHECK_RATCHET_POLICY,
+        "candidate_inspected_files": candidate.text_summary.inspected_files,
+        "candidate_root_sha256": frozen.candidate.root_sha256,
+        "candidate_source": frozen.candidate.source.as_str(),
+        "candidate_commit": frozen.candidate.commit,
+        "config_sha256": frozen.config_sha256,
+        "config_source": frozen.config_source.as_str(),
+        "config_source_commit": frozen.config_source_commit.clone().unwrap_or_default(),
+        "shopify_cli_identity": safe_theme_check_identity(identity),
+        "candidate_text_status": "parsed",
+        "candidate_json_status": "parsed",
+        "baseline_commit": plan.deploy_ref,
+        "baseline_inspected_files": baseline.text_summary.inspected_files,
+        "baseline_root_sha256": report.baseline_root_sha256,
+        "candidate_errors": report.candidate_errors,
+        "baseline_errors": report.baseline_errors,
+        "candidate_warnings": report.candidate_warnings,
+        "baseline_warnings": report.baseline_warnings,
+        "candidate_infos": report.candidate_infos,
+        "baseline_infos": report.baseline_infos,
+        "warning_delta": report.warning_delta,
+        "changed_files": report.changed_files,
+        "removed_files": report.removed_files,
+        "unchanged_mismatch_files": report.unchanged_mismatch_files,
+        "blocking_errors": report.blocking_errors,
+        "baseline_text_status": "parsed",
+        "baseline_json_status": "parsed",
+    })
+}
+
+struct SystemFrozenThemeCheckRunRuntime<'a> {
+    plan: &'a Plan,
+    theme_root: Option<PathBuf>,
+    inspection: Option<FrozenTree>,
+}
+
+impl<'a> SystemFrozenThemeCheckRunRuntime<'a> {
+    fn new(plan: &'a Plan) -> Self {
+        Self {
+            plan,
+            theme_root: None,
+            inspection: None,
+        }
+    }
+}
+
+impl FrozenThemeCheckRunRuntime<FrozenThemeCheckSnapshot<SystemThemeCheckSnapshotFilesystem>>
+    for SystemFrozenThemeCheckRunRuntime<'_>
+{
+    type TextSummary = ThemeCheckTextSummary;
+    type JsonSnapshot = ThemeCheckSnapshot;
+
+    fn build_command(
+        &mut self,
+        canonical_command: &[String],
+        snapshot: &FrozenThemeCheckSnapshot<SystemThemeCheckSnapshotFilesystem>,
+        output: ThemeCheckOutput,
+    ) -> Result<Vec<String>, ThemeCheckError> {
+        self.theme_root = Some(snapshot.theme_root.clone());
+        self.inspection = Some(snapshot.inspection.clone());
+        rewrite_theme_check_command(
+            self.plan,
+            canonical_command,
+            &snapshot.theme_root,
+            &snapshot.config_path,
+            output,
+        )
+    }
+
+    fn run_text(
+        &mut self,
+        context: &TargetProcessContext,
+        project_root: &Path,
+        command: &[String],
+    ) -> Result<ThemeCheckProcessOutput, ThemeCheckError> {
+        run_theme_check_text(context, project_root, command)
+    }
+
+    fn run_json(
+        &mut self,
+        context: &TargetProcessContext,
+        project_root: &Path,
+        command: &[String],
+    ) -> Result<ThemeCheckProcessOutput, ThemeCheckError> {
+        run_theme_check_json(context, project_root, command)
+    }
+
+    fn verify_snapshot(
+        &mut self,
+        snapshot: &mut FrozenThemeCheckSnapshot<SystemThemeCheckSnapshotFilesystem>,
+    ) -> Result<(), ThemeCheckError> {
+        snapshot.verify()
+    }
+
+    fn parse_text(&mut self, body: &[u8]) -> Result<Self::TextSummary, ThemeCheckError> {
+        parse_theme_check_text_summary(body)
+    }
+
+    fn parse_json(&mut self, body: &[u8]) -> Result<Self::JsonSnapshot, ThemeCheckError> {
+        let root = self.theme_root.as_deref().ok_or_else(|| {
+            ThemeCheckError::new("json-state", "frozen Theme Check JSON root is unavailable")
+        })?;
+        let inspection = self.inspection.as_ref().ok_or_else(|| {
+            ThemeCheckError::new(
+                "json-state",
+                "frozen Theme Check JSON inspection is unavailable",
+            )
+        })?;
+        parse_theme_check_snapshot(body, root, inspection)
+    }
+
+    fn verify_consistency(
+        &mut self,
+        text: &Self::TextSummary,
+        text_failure: Option<ThemeCheckProcessFailure>,
+        json: &Self::JsonSnapshot,
+        json_failure: Option<ThemeCheckProcessFailure>,
+    ) -> Result<(), ThemeCheckError> {
+        validate_theme_check_run_consistency(text, text_failure, json, json_failure)
+    }
+}
+
+#[derive(Default)]
+pub struct SystemThemeCheckWorkflowRuntime {
+    input: SystemThemeCheckInputRuntime,
+    baseline_runner: SystemPushGitRunner,
+    snapshot_created: bool,
+    identity_attempted: bool,
+    json_child_started: bool,
+}
+
+impl ThemeCheckWorkflowRuntime for SystemThemeCheckWorkflowRuntime {
+    type Snapshot = FrozenThemeCheckSnapshot<SystemThemeCheckSnapshotFilesystem>;
+
+    fn freeze_inputs(
+        &mut self,
+        plan: &Plan,
+        command: &[String],
+        authority: &ThemeCheckCandidateAuthority,
+    ) -> Result<FrozenThemeCheckInputs, ThemeCheckError> {
+        freeze_theme_check_inputs_with_runtime(plan, command, authority, &mut self.input)
+    }
+
+    fn freeze_snapshot(
+        &mut self,
+        label: &'static str,
+        files: &[FrozenFile],
+        config: &[u8],
+    ) -> Result<Self::Snapshot, ThemeCheckError> {
+        let result = freeze_theme_check_snapshot(label, files, config);
+        if result.is_ok()
+            || result
+                .as_ref()
+                .is_err_and(ThemeCheckError::snapshot_cleanup_registered)
+        {
+            self.snapshot_created = true;
+        }
+        result
+    }
+
+    fn validate_snapshot_identity(
+        &mut self,
+        _label: &'static str,
+        snapshot: &Self::Snapshot,
+        root_sha256: &str,
+        config_sha256: &str,
+    ) -> Result<(), ThemeCheckError> {
+        if snapshot.inspection.root_sha256.as_deref() != Some(root_sha256)
+            || snapshot.config_sha256 != config_sha256
+        {
+            return Err(ThemeCheckError::new(
+                "snapshot-identity",
+                "frozen Theme Check snapshot identity does not match its inputs",
+            ));
+        }
+        Ok(())
+    }
+
+    fn sample_identity(
+        &mut self,
+        context: &TargetProcessContext,
+        project_root: &Path,
+    ) -> Result<ThemeCheckCliIdentity, ThemeCheckError> {
+        self.identity_attempted = true;
+        sample_theme_check_cli_identity(context, project_root)
+    }
+
+    fn run_snapshot(
+        &mut self,
+        _label: &'static str,
+        context: &TargetProcessContext,
+        project_root: &Path,
+        canonical_command: &[String],
+        snapshot: &mut Self::Snapshot,
+        plan: &Plan,
+    ) -> Result<ThemeCheckRunResult<ThemeCheckTextSummary, ThemeCheckSnapshot>, ThemeCheckRunError>
+    {
+        let result = run_frozen_theme_check_with_runtime(
+            context,
+            project_root,
+            canonical_command,
+            snapshot,
+            &mut SystemFrozenThemeCheckRunRuntime::new(plan),
+        );
+        self.json_child_started |= match &result {
+            Ok(run) => run.json_child_started,
+            Err(error) => error.json_child_started,
+        };
+        result
+    }
+
+    fn freeze_baseline(
+        &mut self,
+        plan: &Plan,
+        context: &PushProcessContext,
+    ) -> Result<ThemeCheckBaselineInput, ThemeCheckError> {
+        freeze_theme_check_ratchet_baseline_with_runner(plan, context, &mut self.baseline_runner)
+    }
+
+    fn verify_inputs_stable(
+        &mut self,
+        plan: &Plan,
+        authority: &ThemeCheckCandidateAuthority,
+        frozen: &FrozenThemeCheckInputs,
+    ) -> Result<(), ThemeCheckError> {
+        verify_theme_check_inputs_stable_with_runtime(plan, authority, frozen, &mut self.input)
+    }
+
+    fn cannot_claim(&self) -> Vec<&'static str> {
+        let mut claims = Vec::new();
+        if self.input.config_read_attempted() {
+            claims.push(THEME_CHECK_CONFIG_FILESYSTEM_CANNOT_CLAIM);
+        }
+        if self.identity_attempted {
+            claims.push(THEME_CHECK_EXECUTABLE_IDENTITY_CANNOT_CLAIM);
+        }
+        if self.snapshot_created {
+            claims.push(THEME_CHECK_SNAPSHOT_CLEANUP_CANNOT_CLAIM);
+        }
+        if self.json_child_started {
+            claims.push(THEME_CHECK_JSON_CAPTURE_CANNOT_CLAIM);
+        }
+        claims
+    }
+}
+
+pub fn run_theme_check_workflow(
+    plan: &Plan,
+    command: &[String],
+    authority: &ThemeCheckCandidateAuthority,
+    target_context: &TargetProcessContext,
+    push_context: &PushProcessContext,
+) -> ThemeCheckWorkflowOutcome {
+    run_theme_check_workflow_with_runtime(
+        plan,
+        command,
+        authority,
+        target_context,
+        push_context,
+        &mut SystemThemeCheckWorkflowRuntime::default(),
+    )
 }

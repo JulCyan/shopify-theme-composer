@@ -41,6 +41,7 @@ use super::sync::{
     SyncGitRunner, SyncProcessContext, synchronize_deploy_branch_with_runner_and_context,
 };
 use super::target::{ResolutionStatus, TargetProcessContext, revalidate_shopify_target};
+use super::theme_check::{ThemeCheckCandidateAuthority, run_theme_check_workflow};
 use super::unicode15::trim_space;
 
 const REPORT_STAGE: &str = "Shopify Theme Composer deploy execution";
@@ -142,6 +143,7 @@ impl std::error::Error for ExecutionError {}
 pub struct ExecutionStepResult {
     pub summary: String,
     pub evidence: Option<serde_json::Value>,
+    pub cannot_claim: Vec<String>,
     pub artifact_report: Option<DeployArtifactReport>,
     pub lineage_report: Option<LineageReport>,
     pub push_report: Option<PushSuccessReport>,
@@ -682,6 +684,52 @@ where
                 &self.context.push,
             );
         }
+        if step.id == StepId::ThemeCheck {
+            let Some(lineage) = self.lineage_report.as_ref() else {
+                return unavailable_theme_check_authority(
+                    "Theme Check requires a validated governed lineage result",
+                );
+            };
+            let (Some(deploy_commit), Some(lineage_commit), Some(artifact_commit), Some(outcome)) = (
+                lineage.deploy_commit.as_ref(),
+                lineage.lineage_commit.as_ref(),
+                lineage.artifact_commit.as_ref(),
+                lineage.outcome,
+            ) else {
+                return unavailable_theme_check_authority(
+                    "Theme Check governed lineage identities are incomplete",
+                );
+            };
+            let authority = ThemeCheckCandidateAuthority::GovernedDeployCommit {
+                deploy_commit: deploy_commit.clone(),
+                lineage_commit: lineage_commit.clone(),
+                artifact_commit: artifact_commit.clone(),
+                outcome,
+                context: self.context.push.clone(),
+            };
+            let outcome = run_theme_check_workflow(
+                plan,
+                &step.command,
+                &authority,
+                &self.context.target,
+                &self.context.push,
+            );
+            return (
+                ExecutionStepResult {
+                    summary: outcome.summary,
+                    evidence: outcome.evidence,
+                    cannot_claim: outcome
+                        .cannot_claim
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect(),
+                    ..ExecutionStepResult::default()
+                },
+                outcome.error.map(|error| {
+                    ExecutionError::with_exit_code(error.to_string(), error.exit_code())
+                }),
+            );
+        }
         if step.id == StepId::DeployBranchSync {
             let source_root = if self.root.as_os_str().is_empty() {
                 Path::new(".")
@@ -732,6 +780,18 @@ where
             )),
         )
     }
+}
+
+fn unavailable_theme_check_authority(
+    context: &'static str,
+) -> (ExecutionStepResult, Option<ExecutionError>) {
+    (
+        ExecutionStepResult {
+            summary: "Theme Check failed during input-freeze".to_owned(),
+            ..ExecutionStepResult::default()
+        },
+        Some(ExecutionError::new(context)),
+    )
 }
 
 fn run_artifact_step<Runner: ExecutionProcessRunner>(
@@ -1582,6 +1642,9 @@ pub fn execute_with_adapter<Adapter: ExecutionAdapter>(
             }
         }
         let (mut result, error) = adapter.run_step(&step, &plan);
+        for limitation in &result.cannot_claim {
+            append_limitation_once(&mut report.cannot_claim, limitation);
+        }
         if result.runtime_report_reader_attempted {
             append_limitation_once(
                 &mut report.cannot_claim,
@@ -2408,6 +2471,17 @@ fn update_step_flag(steps: &mut [Step], id: StepId, flag: &str, value: &str) {
 #[cfg(test)]
 mod cannot_claim_contract_tests {
     use super::*;
+
+    #[test]
+    fn theme_check_authority_failure_has_no_pre_ratchet_evidence() {
+        let (result, error) = unavailable_theme_check_authority(
+            "Theme Check requires a validated governed lineage result",
+        );
+
+        assert!(result.evidence.is_none());
+        assert!(result.cannot_claim.is_empty());
+        assert!(error.is_some());
+    }
 
     #[test]
     fn readback_failure_reducer_retains_the_connected_network_sample_limitation_once() {

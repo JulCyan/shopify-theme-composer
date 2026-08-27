@@ -22,6 +22,7 @@ use shopify_theme_composer::deploy::sync::{
 use shopify_theme_composer::deploy::target::{
     RequestedTarget, Resolution, ResolutionStatus, Target,
 };
+use shopify_theme_composer::deploy::theme_check::THEME_CHECK_SNAPSHOT_CLEANUP_CANNOT_CLAIM;
 
 const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -206,6 +207,42 @@ fn step(id: StepId, remote_write: bool) -> Step {
         status: None,
         evidence: None,
     }
+}
+
+#[test]
+fn theme_check_limitations_are_retained_on_failure_before_the_executor_returns() {
+    let mut configured = plan(vec![step(StepId::ThemeCheck, false)]);
+    configured.theme_check_mode = ThemeCheckMode::Post;
+    let mut adapter = FakeAdapter {
+        events: Vec::new(),
+        source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_A.to_owned())]),
+        validation: Some(Ok(())),
+        source_revalidations: VecDeque::new(),
+        artifact_validations: VecDeque::new(),
+        steps: VecDeque::from([(
+            ExecutionStepResult {
+                summary: "Theme Check failed during parser validation".to_owned(),
+                cannot_claim: vec![THEME_CHECK_SNAPSHOT_CLEANUP_CANNOT_CLAIM.to_owned()],
+                ..ExecutionStepResult::default()
+            },
+            Some(ExecutionError::new("synthetic Theme Check failure")),
+        )]),
+    };
+
+    let outcome = execute_with_adapter(configured, &mut adapter);
+
+    assert!(outcome.error.is_some());
+    assert_eq!(outcome.report.theme_check_status, ThemeCheckStatus::Failed);
+    assert!(
+        outcome
+            .report
+            .cannot_claim
+            .contains(&THEME_CHECK_SNAPSHOT_CLEANUP_CANNOT_CLAIM.to_owned())
+    );
+    assert_eq!(
+        outcome.report.steps[0].summary,
+        "Theme Check failed during parser validation"
+    );
 }
 
 #[test]
