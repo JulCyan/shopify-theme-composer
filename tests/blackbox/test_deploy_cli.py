@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -135,6 +136,16 @@ def runtime_source_state_claims(*, dirty: bool, detached: bool) -> list[str]:
         claims.append(RUNTIME_DETACHED_CLAIM)
     claims.append(RUNTIME_PATH_CLAIM)
     return claims
+
+
+def process_exists(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
 class DeployBlackBoxTests(unittest.TestCase):
@@ -1199,6 +1210,78 @@ class DeployBlackBoxTests(unittest.TestCase):
         self.assertTrue(
             all("publish" not in event["argv"] for event in events),
             "Live target execution must not introduce a publish command",
+        )
+        self.sandbox.assert_live_delivery_temp_cleanup(self)
+
+    def test_live_full_fake_delivery_reaps_each_direct_child_before_spawning_next(self) -> None:
+        self.sandbox.environment["COMPOSER_DEPLOY_THEME_ROLE"] = "main"
+        theme_check_config = self.sandbox.root / "config" / "theme-check.deploy.yml"
+        theme_check_config.parent.mkdir(parents=True, exist_ok=True)
+        theme_check_config.write_text("root: .\n", encoding="utf-8")
+
+        process = self.sandbox.start_deploy(
+            "python-live-reap",
+            json_output=True,
+            extra_arguments=["--confirm-live", "42"],
+            reap_barrier=True,
+        )
+        released = 0
+        previous_pid: int | None = None
+        deadline = time.monotonic() + 30
+        stdout: str | None = None
+        stderr: str | None = None
+        try:
+            while process.poll() is None:
+                try:
+                    events = self.sandbox.events()
+                except json.JSONDecodeError:
+                    time.sleep(0.002)
+                    continue
+                if len(events) == released:
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.002)
+                    continue
+
+                self.assertEqual(
+                    len(events),
+                    released + 1,
+                    "more than one fake direct child was present behind the serial barrier",
+                )
+                event = events[released]
+                self.assertEqual(event["sequence"], released + 1)
+                if previous_pid is not None:
+                    self.assertFalse(
+                        process_exists(previous_pid),
+                        "previous fake direct child remained present when the next child started",
+                    )
+                previous_pid = event["pid"]
+                self.assertTrue(
+                    process_exists(previous_pid),
+                    "fake direct child exited before its test-only barrier was released",
+                )
+                self.sandbox.release_reap_barrier(event["sequence"])
+                released += 1
+
+            stdout, stderr = process.communicate(timeout=5)
+        finally:
+            self.sandbox.release_all_reap_barriers()
+            if stdout is None or stderr is None:
+                stdout, stderr = process.communicate(timeout=30)
+
+        self.assertEqual(process.returncode, 0, stderr)
+        self.assertEqual(stderr, "")
+        self.assertEqual(released, 140)
+        self.assertIsNotNone(previous_pid)
+        self.assertFalse(
+            process_exists(previous_pid),
+            "final fake direct child remained present after top-level return",
+        )
+        report = json.loads(stdout)
+        self.assertEqual(report["status"], "passed")
+        self.assertEqual(report["deployment_status"], "readback_verified")
+        self.assertEqual(report["theme_check_status"], "passed")
+        self.assertTrue(
+            all("publish" not in event["argv"] for event in self.sandbox.events())
         )
         self.sandbox.assert_live_delivery_temp_cleanup(self)
 

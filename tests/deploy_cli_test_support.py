@@ -76,6 +76,7 @@ class DeploySandbox:
         self.git_count = temporary_root / "git-count"
         self.shopify_count = temporary_root / "shopify-count"
         self.pull_count = temporary_root / "pull-count"
+        self.reap_barrier = temporary_root / "reap-barrier"
         self._write_fake_git()
         self._write_fake_shopify()
 
@@ -111,6 +112,7 @@ class DeploySandbox:
         }
 
     def close(self) -> None:
+        self.release_all_reap_barriers()
         self._temporary.cleanup()
 
     def _write_executable(self, name: str, body: str) -> None:
@@ -128,6 +130,7 @@ import os
 from pathlib import Path
 import sys
 import tarfile
+import time
 
 SELECTED_ENV_KEYS = [
     "COMPOSER_DEPLOY_INHERITANCE_SENTINEL",
@@ -170,10 +173,19 @@ event = {
     "stdin": "data" if stdin_bytes else "eof",
     "tool": "git",
 }
+barrier_root = os.environ.get("COMPOSER_DEPLOY_REAP_BARRIER")
+if barrier_root:
+    event["pid"] = os.getpid()
 if taint_value:
     event["tainted_argv"] = any(taint_value in value for value in sys.argv[1:])
 with Path(os.environ["COMPOSER_DEPLOY_EVENT_LOG"]).open("a", encoding="utf-8") as log:
     log.write(json.dumps(event, sort_keys=True, separators=(",", ":")) + "\n")
+if barrier_root:
+    barrier = Path(barrier_root)
+    release = barrier / f"{sequence}.release"
+    release_all = barrier / "release-all"
+    while not release.exists() and not release_all.exists():
+        time.sleep(0.001)
 
 fail_calls = {
     value.strip()
@@ -450,6 +462,7 @@ raise SystemExit(exit_status)
 import os
 from pathlib import Path
 import sys
+import time
 
 SELECTED_ENV_KEYS = [
     "COMPOSER_DEPLOY_INHERITANCE_SENTINEL",
@@ -493,8 +506,17 @@ event = {
     "stdin": "pty-not-read" if stdin_bytes is None else ("data" if stdin_bytes else "eof"),
     "tool": "shopify",
 }
+barrier_root = os.environ.get("COMPOSER_DEPLOY_REAP_BARRIER")
+if barrier_root:
+    event["pid"] = os.getpid()
 with Path(os.environ["COMPOSER_DEPLOY_EVENT_LOG"]).open("a", encoding="utf-8") as log:
     log.write(json.dumps(event, sort_keys=True, separators=(",", ":")) + "\n")
+if barrier_root:
+    barrier = Path(barrier_root)
+    release = barrier / f"{sequence}.release"
+    release_all = barrier / "release-all"
+    while not release.exists() and not release_all.exists():
+        time.sleep(0.001)
 
 fail_calls = {
     value.strip()
@@ -568,7 +590,7 @@ raise SystemExit(98)
 ''',
         )
 
-    def run_deploy(
+    def _deploy_invocation(
         self,
         run_id: str,
         *,
@@ -579,7 +601,7 @@ raise SystemExit(98)
         json_output: bool = False,
         target_theme_id: str | None = None,
         extra_arguments: list[str] | None = None,
-    ) -> subprocess.CompletedProcess[str]:
+    ) -> tuple[list[str], dict[str, str]]:
         deploy_branch = f"deploy/{source_class}/store/default"
         arguments = [
             "deploy",
@@ -617,8 +639,32 @@ raise SystemExit(98)
         environment = self.environment.copy()
         environment["COMPOSER_DEPLOY_SOURCE_BRANCH"] = source_class
         environment["COMPOSER_DEPLOY_DEPLOY_BRANCH"] = deploy_branch
+        return [str(binary or composer_binary()), *arguments], environment
+
+    def run_deploy(
+        self,
+        run_id: str,
+        *,
+        binary: Path | None = None,
+        source_class: str = SOURCE_BRANCH,
+        dry_run: bool = False,
+        configured: bool = True,
+        json_output: bool = False,
+        target_theme_id: str | None = None,
+        extra_arguments: list[str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        command, environment = self._deploy_invocation(
+            run_id,
+            binary=binary,
+            source_class=source_class,
+            dry_run=dry_run,
+            configured=configured,
+            json_output=json_output,
+            target_theme_id=target_theme_id,
+            extra_arguments=extra_arguments,
+        )
         return subprocess.run(
-            [str(binary or composer_binary()), *arguments],
+            command,
             cwd=self.caller_cwd,
             env=environment,
             stdin=subprocess.DEVNULL,
@@ -630,6 +676,56 @@ raise SystemExit(98)
             timeout=30,
             check=False,
         )
+
+    def start_deploy(
+        self,
+        run_id: str,
+        *,
+        binary: Path | None = None,
+        source_class: str = SOURCE_BRANCH,
+        dry_run: bool = False,
+        configured: bool = True,
+        json_output: bool = False,
+        target_theme_id: str | None = None,
+        extra_arguments: list[str] | None = None,
+        reap_barrier: bool = False,
+    ) -> subprocess.Popen[str]:
+        command, environment = self._deploy_invocation(
+            run_id,
+            binary=binary,
+            source_class=source_class,
+            dry_run=dry_run,
+            configured=configured,
+            json_output=json_output,
+            target_theme_id=target_theme_id,
+            extra_arguments=extra_arguments,
+        )
+        if reap_barrier:
+            shutil.rmtree(self.reap_barrier, ignore_errors=True)
+            self.reap_barrier.mkdir()
+            environment["COMPOSER_DEPLOY_REAP_BARRIER"] = str(self.reap_barrier)
+        return subprocess.Popen(
+            command,
+            cwd=self.caller_cwd,
+            env=environment,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="strict",
+        )
+
+    def release_reap_barrier(self, sequence: int) -> None:
+        self.reap_barrier.mkdir(exist_ok=True)
+        (self.reap_barrier / f"{sequence}.release").write_text(
+            "release\n", encoding="ascii"
+        )
+
+    def release_all_reap_barriers(self) -> None:
+        if not self.reap_barrier.exists():
+            return
+        (self.reap_barrier / "release-all").write_text("release\n", encoding="ascii")
 
     def reset_observations(self) -> None:
         for path in (

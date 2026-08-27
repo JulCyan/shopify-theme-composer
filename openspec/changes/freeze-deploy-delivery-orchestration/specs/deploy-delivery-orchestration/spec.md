@@ -977,6 +977,11 @@ Theme Check persisted safe projection MUST使用下列closed schema，不能由�
 - **WHEN** top-level process返回passed report
 - **THEN** 两个Theme Check child exact复用同一readonly theme root/config parent，pull使用独立fresh root；测试从actual structured argv取得这些路径并证明snapshot parent、theme/config及pull root均已不存在。Report仍保留两项cleanup outcome Cannot Claim，且zero真实Shopify/auth/network/Git remote/Publish调用；仅检查固定前缀、跳过filesystem absence或因本次成功而删除通用限制的mutants失败
 
+#### Scenario: full fake delivery逐child barrier证明direct-child回收
+- **GIVEN** 完整Live-pre fake delivery的fake Git/Shopify executable启用test-only barrier，每个child在记录sequence与PID后等待自己的release marker；logger仍只读取既定allowlisted env keys
+- **WHEN** monitor按sequence逐个release，并在event n+1出现前检查event n的PID，在top-level return后检查最后一个PID
+- **THEN** exact 140个child串行完成，每个当前PID在自己的release前仍存在，前一PID在后一child出现时已不存在，最后PID在top-level return后不存在；report仍为`passed/readback_verified`且Theme Check passed，argv中zero Publish。Skip PID observation、忽略barrier、提前release-all、只检查最终child、允许相邻child重叠或把test barrier键写入product evidence/logger的mutant失败；该合同不声称descendant cleanup或host-crash durability
+
 ### Requirement: structured deploy report、evidence layers 与Cannot Claim
 
 同一个exact `.runtime/deploy/<store>/<run-id>/reports/deploy.json` MUST按执行边界写入下列三态union，不得为了Rust类型统一而改写source-observable shape：
