@@ -34,6 +34,18 @@ RUNTIME_SOURCE_FALLBACK_CLAIMS = [
     RUNTIME_DETACHED_CLAIM,
     RUNTIME_PATH_CLAIM,
 ]
+ARTIFACT_RUNTIME_REJECTION_CLAIMS = [
+    "deploy branch push has not been executed",
+    "Shopify Connector readback has not been executed",
+    "Shopify theme push or publish has not been executed",
+    "all configured store rollouts have not been completed",
+    "Shopify connected branch is operator-declared and not independently read from Shopify",
+    "OpenSpec-native evidence finalization has not been completed",
+    RUNTIME_PATH_CLAIM,
+    "connected origin identity samples do not bind subsequent Git network children",
+    "runtime manifest and artifact validation symlink preflight does not bind subsequent file reads",
+    "runtime step report final read is not identity-bound to prior artifact validation",
+]
 
 
 def runtime_source_state_claims(*, dirty: bool, detached: bool) -> list[str]:
@@ -259,6 +271,73 @@ class DeployBlackBoxTests(unittest.TestCase):
         self.assertTrue(executor_manifest["source_worktree_dirty"])
         self.assertTrue(executor_manifest["source_detached"])
         self.assertEqual(len(self.sandbox.events()), 126)
+
+    def test_persistent_dirty_detached_stops_at_artifact_runtime_consumer(self) -> None:
+        self.sandbox.environment["COMPOSER_DEPLOY_PERSISTENT_SOURCE_DIRTY"] = "1"
+        self.sandbox.environment["COMPOSER_DEPLOY_PERSISTENT_SOURCE_DETACHED"] = "1"
+
+        completed = self.sandbox.run_deploy(
+            "python-runtime-persistent-dirty-detached",
+            json_output=True,
+        )
+
+        self.assertEqual(completed.returncode, 1)
+        report = self.sandbox.report("python-runtime-persistent-dirty-detached")
+        self.assertEqual(report["status"], "failed")
+        self.assertEqual(
+            [step["status"] for step in report["steps"]],
+            ["passed", "failed", "skipped", "skipped", "skipped"],
+        )
+        self.assertEqual(
+            report["stop_reason"],
+            "artifact failed: deploy-plan runtime is not terminal clean attached evidence",
+        )
+        self.assertEqual(report["cannot_claim"], ARTIFACT_RUNTIME_REJECTION_CLAIMS)
+
+        top_manifest = json.loads(
+            (
+                self.sandbox.runtime_root(
+                    "python-runtime-persistent-dirty-detached"
+                )
+                / "run-manifest.json"
+            ).read_bytes()
+        )
+        self.assertEqual(top_manifest["status"], "failed")
+        self.assertTrue(top_manifest["source_worktree_dirty"])
+        self.assertTrue(top_manifest["source_detached"])
+        self.assertEqual(
+            top_manifest["cannot_claim"], ARTIFACT_RUNTIME_REJECTION_CLAIMS
+        )
+
+        child_runtime = (
+            self.sandbox.root
+            / ".runtime"
+            / "deploy-plan"
+            / "alpha-store"
+            / "python-runtime-persistent-dirty-detached"
+        )
+        child_manifest = json.loads((child_runtime / "run-manifest.json").read_bytes())
+        self.assertEqual(child_manifest["status"], "succeeded")
+        self.assertTrue(child_manifest["source_worktree_dirty"])
+        self.assertTrue(child_manifest["source_detached"])
+        self.assertEqual(
+            child_manifest["cannot_claim"],
+            runtime_source_state_claims(dirty=True, detached=True),
+        )
+        self.assertEqual(len(child_manifest["artifacts"]), 2)
+        self.assertTrue(
+            (child_runtime / "reports" / "deploy-plan.json").is_file()
+        )
+        self.assertFalse(
+            any("push" in event["argv"] for event in self.sandbox.events())
+        )
+        self.assertEqual(len(self.sandbox.events()), 40)
+        self.sandbox.assert_process_basics(
+            self,
+            expected_git_calls=39,
+            expected_shopify_calls=1,
+        )
+        self.sandbox.assert_no_remote_mutation_argv(self)
 
     def test_missing_selector_and_connected_branch_stop_at_exact_early_gates(self) -> None:
         cases = [

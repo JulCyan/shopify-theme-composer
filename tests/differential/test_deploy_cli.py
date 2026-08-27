@@ -70,6 +70,12 @@ REPORT_READ_CLAIM = (
     "runtime step report final read is not identity-bound to prior artifact validation"
 )
 NEUTRAL_SYNC_FAILURE_CLAIMS = [*NEUTRAL_INITIAL_CLAIMS, ORIGIN_SAMPLE_CLAIM]
+NEUTRAL_ARTIFACT_RUNTIME_REJECTION_CLAIMS = [
+    *NEUTRAL_INITIAL_CLAIMS,
+    ORIGIN_SAMPLE_CLAIM,
+    RUNTIME_SYMLINK_CLAIM,
+    REPORT_READ_CLAIM,
+]
 NEUTRAL_PUSH_INCOMPLETE_CLAIMS = [
     "deploy branch push final verification is incomplete",
     "Shopify Connector readback has not been completed",
@@ -88,6 +94,11 @@ STEP_SUMMARIES = [
     "Create the governed artifact commit and native two-parent deploy merge",
     "Push the exact governed deploy merge SHA with a non-force refspec",
     "Pull scoped Shopify theme paths and compare exact governed bytes",
+]
+ARTIFACT_RUNTIME_REJECTION_SUMMARIES = [
+    "Connected deploy branch synchronization completed (up-to-date)",
+    "step artifact failed during runtime-report-load",
+    *STEP_SUMMARIES[2:],
 ]
 NEUTRAL_PASSED_CLAIMS = [
     "Theme Check was not requested and the deploy merge cannot be claimed as Theme Check passed",
@@ -157,6 +168,12 @@ SYNC_FAILURE_MANIFEST_ERROR = (
 )
 PUSH_FAILURE_MANIFEST_ERROR = "governed exact-ref push failed"
 SOURCE_GATE_ERROR = "source branch gate failed during current-branch: Git exited with status 23"
+ARTIFACT_RUNTIME_REJECTION_ERROR = (
+    "deploy-plan runtime is not terminal clean attached evidence"
+)
+ARTIFACT_RUNTIME_REJECTION_STOP_REASON = (
+    "artifact failed: " + ARTIFACT_RUNTIME_REJECTION_ERROR
+)
 SYNC_FAILURE_SUMMARIES = [
     "step deploy-branch-sync failed during pull",
     *STEP_SUMMARIES[1:],
@@ -1297,6 +1314,156 @@ class DeployCliDifferentialTests(unittest.TestCase):
                 )
             )
 
+    def test_persistent_dirty_detached_stops_at_runtime_consumer_in_both(self) -> None:
+        run_id = "deploy-cli-persistent-dirty-detached-runtime-consumer-differential"
+        for sandbox in (self.rust, self.reference):
+            sandbox.environment["COMPOSER_DEPLOY_PERSISTENT_SOURCE_DIRTY"] = "1"
+            sandbox.environment["COMPOSER_DEPLOY_PERSISTENT_SOURCE_DETACHED"] = "1"
+
+        rust = self.rust.run_deploy(
+            run_id,
+            binary=composer_binary(),
+            json_output=True,
+        )
+        reference = self.reference.run_deploy(
+            run_id,
+            binary=self.oracle,
+            json_output=True,
+        )
+
+        self.assertEqual((rust.returncode, reference.returncode), (1, 1))
+        assert_safe_equal(
+            self,
+            normalize_artifact_runtime_rejection_report(
+                json.loads(rust.stdout),
+                sandbox=self.rust,
+                binary=composer_binary(),
+                rust_side=True,
+                source_initial_claims=self.source_initial_claims,
+                merged_stdout=True,
+            ),
+            normalize_artifact_runtime_rejection_report(
+                json.loads(reference.stdout),
+                sandbox=self.reference,
+                binary=self.oracle,
+                rust_side=False,
+                source_initial_claims=self.source_initial_claims,
+                merged_stdout=True,
+            ),
+            "persistent dirty detached merged failure report",
+        )
+
+        rust_runtime = self.rust.runtime_root(run_id)
+        reference_runtime = self.reference.runtime_root(run_id)
+        rust_report = (rust_runtime / "reports" / "deploy.json").read_bytes()
+        reference_report = (
+            reference_runtime / "reports" / "deploy.json"
+        ).read_bytes()
+        assert_safe_equal(
+            self,
+            normalize_artifact_runtime_rejection_report(
+                json.loads(rust_report),
+                sandbox=self.rust,
+                binary=composer_binary(),
+                rust_side=True,
+                source_initial_claims=self.source_initial_claims,
+                merged_stdout=False,
+            ),
+            normalize_artifact_runtime_rejection_report(
+                json.loads(reference_report),
+                sandbox=self.reference,
+                binary=self.oracle,
+                rust_side=False,
+                source_initial_claims=self.source_initial_claims,
+                merged_stdout=False,
+            ),
+            "persistent dirty detached persisted failure report",
+        )
+        assert_safe_equal(
+            self,
+            normalize_execution_failure_manifest(
+                json.loads((rust_runtime / "run-manifest.json").read_bytes()),
+                sandbox=self.rust,
+                report_bytes=rust_report,
+                rust_side=True,
+                source_claims=self.source_initial_claims,
+                neutral_claims=NEUTRAL_ARTIFACT_RUNTIME_REJECTION_CLAIMS,
+                expected_rust_error=ARTIFACT_RUNTIME_REJECTION_ERROR,
+            ),
+            normalize_execution_failure_manifest(
+                json.loads(
+                    (reference_runtime / "run-manifest.json").read_bytes()
+                ),
+                sandbox=self.reference,
+                report_bytes=reference_report,
+                rust_side=False,
+                source_claims=self.source_initial_claims,
+                neutral_claims=NEUTRAL_ARTIFACT_RUNTIME_REJECTION_CLAIMS,
+                expected_rust_error=ARTIFACT_RUNTIME_REJECTION_ERROR,
+            ),
+            "persistent dirty detached top-level manifest",
+        )
+
+        source_child_claims = [
+            self.source_runtime_fallback_claims[0],
+            self.source_runtime_fallback_claims[2],
+            self.source_runtime_fallback_claims[3],
+        ]
+        neutral_child_claims = [*source_child_claims, RUNTIME_PATH_CLAIM]
+        rust_child = (
+            self.rust.root / ".runtime" / "deploy-plan" / "alpha-store" / run_id
+        )
+        reference_child = (
+            self.reference.root
+            / ".runtime"
+            / "deploy-plan"
+            / "alpha-store"
+            / run_id
+        )
+        assert_safe_equal(
+            self,
+            normalize_child_runtime_manifest(
+                json.loads((rust_child / "run-manifest.json").read_bytes()),
+                sandbox=self.rust,
+                runtime_root=rust_child,
+                rust_side=True,
+                source_claims=source_child_claims,
+                neutral_claims=neutral_child_claims,
+            ),
+            normalize_child_runtime_manifest(
+                json.loads((reference_child / "run-manifest.json").read_bytes()),
+                sandbox=self.reference,
+                runtime_root=reference_child,
+                rust_side=False,
+                source_claims=source_child_claims,
+                neutral_claims=neutral_child_claims,
+            ),
+            "persistent dirty detached deploy-plan child manifest",
+        )
+
+        rust_events = normalize_full_events(
+            self.rust.events(), self.rust, composer_binary(), rust_side=True
+        )
+        reference_events = normalize_full_events(
+            self.reference.events(), self.reference, self.oracle, rust_side=False
+        )
+        assert_safe_equal(
+            self,
+            rust_events,
+            reference_events,
+            "persistent dirty detached child order",
+        )
+        self.assertEqual(len(rust_events), 40)
+        self.assertEqual(runtime_files(rust_runtime), runtime_files(reference_runtime))
+        self.assertEqual(runtime_files(rust_child), runtime_files(reference_child))
+        self.assertTrue(
+            (rust_child / "reports" / "deploy-plan.json").is_file()
+        )
+        self.assertTrue(
+            (reference_child / "reports" / "deploy-plan.json").is_file()
+        )
+        self.assertFalse(any("push" in event.get("argv", []) for event in rust_events))
+
     def test_target_list_failure_exit_report_and_child_stop_order_match(self) -> None:
         run_id = "deploy-cli-target-list-failure-differential"
         self.rust.environment["COMPOSER_DEPLOY_SHOPIFY_FAIL"] = "1"
@@ -2204,6 +2371,69 @@ def normalize_sync_failure_report(
     return normalize_paths(normalized, sandbox, binary)
 
 
+def normalize_artifact_runtime_rejection_report(
+    value: dict[str, object],
+    *,
+    sandbox: DeploySandbox,
+    binary: Path,
+    rust_side: bool,
+    source_initial_claims: list[str],
+    merged_stdout: bool,
+) -> dict[str, object]:
+    normalized = normalize_execution_failure_base(
+        value,
+        rust_side=rust_side,
+        source_initial_claims=source_initial_claims,
+        source_claims=source_initial_claims,
+        neutral_claims=NEUTRAL_ARTIFACT_RUNTIME_REJECTION_CLAIMS,
+        expected_statuses=["passed", "failed", "skipped", "skipped", "skipped"],
+        expected_summaries=ARTIFACT_RUNTIME_REJECTION_SUMMARIES,
+        expected_stop_reason=ARTIFACT_RUNTIME_REJECTION_STOP_REASON,
+        merged_stdout=merged_stdout,
+    )
+    steps = normalized.get("steps")
+    if not isinstance(steps, list):
+        raise AssertionError("artifact runtime rejection steps shape drifted")
+    sync = steps[0].get("evidence")
+    if not isinstance(sync, dict):
+        raise AssertionError("artifact runtime rejection sync evidence drifted")
+    if rust_side:
+        if "pull_output" in sync or "source_fetch_output" in sync:
+            raise AssertionError("Rust artifact rejection exposed sync child output")
+        if (
+            sync.get("pull_status") != "succeeded"
+            or sync.get("remote_head_status") != "resolved"
+            or sync.get("source_fetch_status") != "succeeded"
+        ):
+            raise AssertionError("Rust artifact rejection sync projection drifted")
+    else:
+        for field in ("pull_output", "source_fetch_output"):
+            raw = sync.pop(field, None)
+            if not isinstance(raw, str):
+                raise AssertionError("source artifact rejection sync output shape drifted")
+        sync.update(
+            {
+                "pull_status": "succeeded",
+                "remote_head_status": "resolved",
+                "source_fetch_status": "succeeded",
+            }
+        )
+
+    safe_artifact_evidence = {
+        "failure_phase": "runtime-report-load",
+        "process_category": "validation",
+    }
+    artifact = steps[1]
+    if rust_side:
+        if artifact.get("evidence") != safe_artifact_evidence:
+            raise AssertionError("Rust artifact rejection safe evidence drifted")
+    else:
+        if "evidence" in artifact:
+            raise AssertionError("source artifact rejection evidence shape drifted")
+        artifact["evidence"] = dict(safe_artifact_evidence)
+    return normalize_paths(normalized, sandbox, binary)
+
+
 def normalize_push_failure_report(
     value: dict[str, object],
     *,
@@ -2872,6 +3102,85 @@ def normalize_execution_manifest(
         fixed_index=fixed_claim_index,
     )
     normalize_registered_report(normalized, report_bytes)
+    return normalize_paths(normalized, sandbox, None)
+
+
+def normalize_execution_failure_manifest(
+    value: dict[str, object],
+    *,
+    sandbox: DeploySandbox,
+    report_bytes: bytes,
+    rust_side: bool,
+    source_claims: list[str],
+    neutral_claims: list[str],
+    expected_rust_error: str,
+) -> dict[str, object]:
+    normalized = copy.deepcopy(value)
+    normalize_manifest_timestamps(normalized)
+    normalized["cannot_claim"] = normalize_claim_vector(
+        normalized.get("cannot_claim"),
+        rust_side=rust_side,
+        source_claims=source_claims,
+        neutral_claims=neutral_claims,
+        fixed_index=3,
+    )
+    normalize_registered_report(normalized, report_bytes)
+    normalize_diagnostic_field(
+        normalized,
+        "error",
+        rust_side=rust_side,
+        expected_rust=expected_rust_error,
+    )
+    return normalize_paths(normalized, sandbox, None)
+
+
+def normalize_child_runtime_manifest(
+    value: dict[str, object],
+    *,
+    sandbox: DeploySandbox,
+    runtime_root: Path,
+    rust_side: bool,
+    source_claims: list[str],
+    neutral_claims: list[str],
+) -> dict[str, object]:
+    normalized = copy.deepcopy(value)
+    normalize_manifest_timestamps(normalized)
+    normalize_runtime_claim_vector(
+        normalized,
+        rust_side=rust_side,
+        source_runtime_claims=source_claims,
+        neutral_runtime_claims=neutral_claims,
+    )
+    if normalized.get("status") != "succeeded":
+        raise AssertionError("persistent source child runtime status drifted")
+    if normalized.get("source_worktree_dirty") is not True:
+        raise AssertionError("persistent source child dirty flag drifted")
+    if normalized.get("source_detached") is not True:
+        raise AssertionError("persistent source child detached flag drifted")
+
+    artifacts = normalized.get("artifacts")
+    if not isinstance(artifacts, list) or len(artifacts) != 2:
+        raise AssertionError("persistent source child artifact registry drifted")
+    for artifact in artifacts:
+        if not isinstance(artifact, dict):
+            raise AssertionError("persistent source child artifact shape drifted")
+        relative = artifact.get("path")
+        if not isinstance(relative, str):
+            raise AssertionError("persistent source child artifact path drifted")
+        relative_path = Path(relative)
+        if relative_path.is_absolute() or ".." in relative_path.parts:
+            raise AssertionError("persistent source child artifact path is unsafe")
+        path = runtime_root / relative_path
+        mode = path.lstat().st_mode if path.exists() else 0
+        if not stat.S_ISREG(mode) or path.is_symlink():
+            raise AssertionError("persistent source child artifact is not regular")
+        body = path.read_bytes()
+        if artifact.get("size_bytes") != len(body):
+            raise AssertionError("persistent source child artifact size drifted")
+        if artifact.get("sha256") != hashlib.sha256(body).hexdigest():
+            raise AssertionError("persistent source child artifact hash drifted")
+        artifact["size_bytes"] = "<approved-normalized-artifact-size>"
+        artifact["sha256"] = "<approved-normalized-artifact-sha256>"
     return normalize_paths(normalized, sandbox, None)
 
 

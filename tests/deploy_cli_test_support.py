@@ -310,14 +310,20 @@ if command == ["rev-parse", "HEAD"]:
 elif command == ["status", "--porcelain"]:
     output = (
         " M synthetic-runtime-source-state\n"
-        if call == 2
-        and os.environ.get("COMPOSER_DEPLOY_INITIAL_SOURCE_DIRTY") == "1"
+        if os.environ.get("COMPOSER_DEPLOY_PERSISTENT_SOURCE_DIRTY") == "1"
+        or (
+            call == 2
+            and os.environ.get("COMPOSER_DEPLOY_INITIAL_SOURCE_DIRTY") == "1"
+        )
         else ""
     )
 elif command == ["symbolic-ref", "--quiet", "HEAD"]:
     if (
-        call == 3
-        and os.environ.get("COMPOSER_DEPLOY_INITIAL_SOURCE_DETACHED") == "1"
+        os.environ.get("COMPOSER_DEPLOY_PERSISTENT_SOURCE_DETACHED") == "1"
+        or (
+            call == 3
+            and os.environ.get("COMPOSER_DEPLOY_INITIAL_SOURCE_DETACHED") == "1"
+        )
     ):
         output = ""
         exit_status = 1
