@@ -1214,6 +1214,96 @@ class DeployBlackBoxTests(unittest.TestCase):
             "Theme Check text output is missing its unique summary marker",
         )
 
+    def test_pre_theme_check_json_parse_failure_withholds_raw_payload(self) -> None:
+        theme_check_config = self.sandbox.root / "config" / "theme-check.deploy.yml"
+        theme_check_config.parent.mkdir(parents=True, exist_ok=True)
+        theme_check_config.write_text("root: .\n", encoding="utf-8")
+        self.sandbox.environment["COMPOSER_DEPLOY_THEME_CHECK_SCENARIO"] = (
+            "json-parse-failure"
+        )
+
+        completed = self.sandbox.run_deploy(
+            "python-pre-theme-check-json-parse-failure",
+            json_output=True,
+            extra_arguments=["--theme-check-mode", "pre"],
+        )
+
+        self.assertEqual(completed.returncode, 1)
+        report = self.sandbox.report("python-pre-theme-check-json-parse-failure")
+        self.assertEqual(report["status"], "failed")
+        self.assertEqual(report["deployment_status"], "not_started")
+        self.assertEqual(report["theme_check_status"], "failed")
+        self.assertEqual(
+            [step["status"] for step in report["steps"]],
+            ["passed", "passed", "passed", "failed", "skipped", "skipped"],
+        )
+        theme_check = next(
+            step for step in report["steps"] if step["id"] == "theme-check"
+        )
+        self.assertEqual(
+            theme_check["evidence"],
+            {
+                "failure_phase": "json-parse",
+                "process_category": "validation",
+            },
+        )
+        self.assertEqual(
+            report["cannot_claim"], PRE_THEME_CHECK_JSON_FAILURE_CLAIMS
+        )
+
+        raw_json = b"synthetic invalid Theme Check JSON payload"
+        self.assertNotIn(raw_json, completed.stdout.encode())
+        self.assertNotIn(raw_json, json.dumps(report).encode())
+
+        events = self.sandbox.events()
+        self.assertEqual(len(events), 113)
+        self.assertEqual(sum(event["tool"] == "git" for event in events), 109)
+        self.assertEqual(sum(event["tool"] == "shopify" for event in events), 4)
+        theme_checks = [
+            event
+            for event in events
+            if event["tool"] == "shopify"
+            and event["argv"][:2] == ["theme", "check"]
+        ]
+        self.assertEqual(
+            [
+                event["argv"][event["argv"].index("--output") + 1]
+                for event in theme_checks
+            ],
+            ["text", "json"],
+        )
+        self.assertEqual(
+            sum(
+                event["tool"] == "shopify" and event["argv"] == ["version"]
+                for event in events
+            ),
+            1,
+        )
+        self.assertFalse(any("push" in event["argv"] for event in events))
+        self.assertFalse(
+            any(
+                event["tool"] == "shopify"
+                and event["argv"][:2] == ["theme", "pull"]
+                for event in events
+            )
+        )
+        self.assertTrue(all("publish" not in event["argv"] for event in events))
+
+        manifest_bytes = (
+            self.sandbox.runtime_root("python-pre-theme-check-json-parse-failure")
+            / "run-manifest.json"
+        ).read_bytes()
+        self.assertNotIn(raw_json, manifest_bytes)
+        manifest = json.loads(manifest_bytes)
+        self.assertEqual(manifest["status"], "failed")
+        self.assertEqual(
+            manifest["cannot_claim"], PRE_THEME_CHECK_JSON_FAILURE_CLAIMS
+        )
+        self.assertEqual(
+            manifest["error"],
+            "Theme Check JSON could not be decoded as a single file-result array",
+        )
+
     def test_eventual_readback_retries_mismatch_then_completes_without_stopping(self) -> None:
         self.sandbox.environment["COMPOSER_DEPLOY_PULL_SCENARIO"] = "eventual"
         completed = self.sandbox.run_deploy("python-eventual", json_output=True)

@@ -559,6 +559,9 @@ if arguments[:2] == ["theme", "check"]:
         )
         raise SystemExit(0)
     if output_kind == "json":
+        if os.environ.get("COMPOSER_DEPLOY_THEME_CHECK_SCENARIO") == "json-parse-failure":
+            sys.stdout.write("synthetic invalid Theme Check JSON payload")
+            raise SystemExit(0)
         sys.stdout.write("[]")
         raise SystemExit(0)
     print("unexpected Theme Check output mode", file=sys.stderr)
