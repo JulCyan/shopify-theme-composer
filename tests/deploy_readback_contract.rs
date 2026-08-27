@@ -44,6 +44,7 @@ struct FakeFilesystem {
     events: Vec<String>,
     create_error: bool,
     cleanup_error: bool,
+    temp_root_present: bool,
 }
 
 impl FakeFilesystem {
@@ -77,6 +78,7 @@ impl ReadbackFilesystem for FakeFilesystem {
         if self.create_error {
             Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
         } else {
+            self.temp_root_present = true;
             Ok(PathBuf::from(ROOT))
         }
     }
@@ -86,6 +88,7 @@ impl ReadbackFilesystem for FakeFilesystem {
         if self.cleanup_error {
             Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
         } else {
+            self.temp_root_present = false;
             Ok(())
         }
     }
@@ -641,6 +644,10 @@ fn directory_and_missing_contracts_are_distinct_and_cleanup_error_never_rewrites
     )
     .expect_err("directory must fail present readback");
     assert!(error.contains("path is a directory"));
+    assert!(
+        !directory_fs.temp_root_present,
+        "successful cleanup must clear the readback temp root state"
+    );
 
     let mut deletion = options(&["blocks/retired.liquid"]);
     deletion.expected_files = Some(BTreeMap::new());
@@ -652,6 +659,10 @@ fn directory_and_missing_contracts_are_distinct_and_cleanup_error_never_rewrites
     let verified = verify(deletion, &mut runner, &mut cleanup_error_fs)
         .expect("governed missing path passes even when best-effort cleanup fails");
     assert_eq!(verified, ["blocks/retired.liquid"]);
+    assert!(
+        cleanup_error_fs.temp_root_present,
+        "ignored cleanup error may leave the readback temp root"
+    );
     assert_eq!(
         cleanup_error_fs.events.last().map(String::as_str),
         Some("temp:cleanup:/synthetic/readback-root")
@@ -677,6 +688,10 @@ fn cleanup_error_does_not_rewrite_start_nonzero_or_cancelled_process_outcomes() 
             .expect_err("process failure remains the operation result");
         assert!(error.contains(expected));
         assert_eq!(runner.calls.len(), 1);
+        assert!(
+            filesystem.temp_root_present,
+            "cleanup failure must not be modeled as zero residue"
+        );
         assert_eq!(
             filesystem.events,
             ["temp:create", "temp:cleanup:/synthetic/readback-root"]

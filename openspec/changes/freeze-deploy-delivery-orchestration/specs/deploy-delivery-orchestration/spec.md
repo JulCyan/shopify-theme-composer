@@ -970,7 +970,7 @@ Theme Check persisted safe projection MUST使用下列closed schema，不能由�
 #### Scenario: Theme Check snapshot cleanup不改写判定
 - **GIVEN** candidate或baseline snapshot分别在materialization、identity、parser、ratchet success/failure退出，且WalkDir/chmod/remove被逐点注入错误
 - **WHEN** Theme Check step unwind
-- **THEN** 每个已创建parent均按source顺序attempt cleanup，baseline defer先于candidate；cleanup error不改写原判定且允许残留full snapshot，report保留中性Cannot Claim而不泄漏temp bytes
+- **THEN** 每个已创建parent均按source顺序attempt cleanup，baseline defer先于candidate；cleanup error不改写原判定且允许残留full snapshot，physical parent removal注入失败时必须在测试recovery前观察到parent仍存在，report保留中性Cannot Claim而不泄漏temp bytes。把ignored remove error建模为zero residual或覆盖原ratchet result的mutant失败
 
 #### Scenario: full fake delivery成功路径完成两类temp cleanup
 - **GIVEN** Live-pre fake delivery执行candidate Theme Check text/JSON与一次scoped Shopify pull，且cleanup不注入错误

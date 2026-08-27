@@ -191,7 +191,7 @@ Present comparator的exact first-error/read order不能被uniform helper重排�
 #### Scenario: cleanup是best-effort且错误被忽略
 - **GIVEN** fresh temp root并分别注入successful removal与cleanup error
 - **WHEN** readback success、nonzero或cancel返回
-- **THEN** 每路都attempt cleanup；正常remove后root不存在，injected cleanup error不改变原operation result且可留下residual，report保留cleanup outcome Cannot Claim而不声称guaranteed
+- **THEN** 每路都attempt cleanup；正常remove后fake root状态为absent，injected cleanup error后fake root仍为present且不改变原success/nonzero/cancel result，report保留cleanup outcome Cannot Claim而不声称guaranteed。把ignored error建模为zero residual或让cleanup error覆盖原operation result的mutant失败
 
 #### Scenario: Shopify JSON header only
 - **GIVEN** expected Shopify JSON与pulled bytes分别为exact body、verified Shopify generated header+exact body、reordered body、arbitrary comment或invalid body

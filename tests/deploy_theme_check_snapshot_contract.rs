@@ -422,6 +422,12 @@ fn cleanup_walk_and_remove_errors_are_ignored_and_may_leave_residue() {
         let calls = observer.calls();
         assert!(calls.iter().any(|call| call == failure));
         assert!(calls.iter().any(|call| call == "remove:parent"));
+        if failure == "remove:parent" {
+            assert!(
+                parent.exists(),
+                "injected remove failure must leave observable snapshot residue"
+            );
+        }
         if parent.exists() {
             recover_snapshot(&parent);
         }
