@@ -503,6 +503,13 @@ class DeployBlackBoxTests(unittest.TestCase):
                         self.assertNotIn("remote_sha", evidence)
                     else:
                         self.assertEqual(evidence["remote_sha"], expected_remote)
+                    readback = next(
+                        step for step in report["steps"] if step["id"] == "readback"
+                    )
+                    self.assertEqual(
+                        readback["command"][7:9],
+                        ["--only", "<deploy-merge-readback-paths>"],
+                    )
 
                     events = sandbox.events()
                     self.assertEqual(len(events), 120)

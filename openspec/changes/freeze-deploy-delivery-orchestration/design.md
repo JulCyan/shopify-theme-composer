@@ -73,7 +73,7 @@ Plan冻结requested target、source gate、paths、ordered commands与Cannot Cla
 
 Plan中的`binding_matched`只有canonical binding authority才能为true；Shopify theme list本身不返回branch，故由operator声明的branch始终false并带Cannot Claim。Dry-run target resolution明确`not executed`，不得生成synthetic resolved target。
 
-Initial Plan的readback command也必须保持声明态：paths为空时exact保留literal `--only <deploy-merge-readback-paths>`，theme selector按resolved target ID→requested ID→requested name→literal unresolved placeholder取值。只有lineage report把nonempty payload-order paths带回executor后才重建repeated actual `--only`；Plan不能预先发明路径，consumer也不能借writer invariant排序/去重。Execution中这些actual push/readback argv只写入top-level execution `report.steps`；嵌套`report.plan.steps`仍保留initial声明式占位符。Sync成功带回lineage identities时会按source更新嵌套Plan的对应flags/fields，但这不授权把后续actual child argv反写成Plan事实。该边界由`internal/deployworkflow/workflow.go:616-637,759-823`及高层Go/Rust differential确认。
+Initial Plan的readback command也必须保持声明态：paths为空时exact保留literal `--only <deploy-merge-readback-paths>`，theme selector按resolved target ID→requested ID→requested name→literal unresolved placeholder取值。Lineage report只把nonempty payload-order paths写入execution working Plan与嵌套Plan的`readback_paths`字段；直到executor实际进入readback iteration，才为该iteration和top-level execution `report.steps`重建repeated actual `--only`。因此push或pre-readback gate先失败时，top-level readback command也必须仍是placeholder。Plan不能预先发明路径，consumer也不能借writer invariant排序/去重。Actual push/readback argv不反写嵌套`report.plan.steps`，其仍保留initial声明式占位符。Sync成功带回lineage identities时会按source更新嵌套Plan的对应flags/fields，但这不授权把后续actual child argv反写成Plan事实。该边界由`internal/deployworkflow/workflow.go:616-637,759-823`及高层Go/Rust differential确认。
 
 ### 4. Artifact复用composition authority而非第二套builder
 

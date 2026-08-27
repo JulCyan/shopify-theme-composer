@@ -15,7 +15,11 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from cli_test_support import artifact_inventory, artifact_root_sha256, composer_binary
-from deploy_cli_test_support import SYNTHETIC_ORIGIN, DeploySandbox
+from deploy_cli_test_support import (
+    SYNTHETIC_CREDENTIAL_SENTINEL,
+    SYNTHETIC_ORIGIN,
+    DeploySandbox,
+)
 
 
 AUDIT_BASELINE = "6fae358a6dcecb51dbc77ae775e2bf3fa665b850"
@@ -39,6 +43,30 @@ NEUTRAL_INITIAL_CLAIMS = [
     "runtime path preflight does not bind subsequent directory creation or mutation to the validated root",
 ]
 RUNTIME_REMOTE_CLAIM = "Shopify remote state was not read back by this local run"
+RUNTIME_PATH_CLAIM = NEUTRAL_INITIAL_CLAIMS[-1]
+ORIGIN_SAMPLE_CLAIM = (
+    "connected origin identity samples do not bind subsequent Git network children"
+)
+RUNTIME_SYMLINK_CLAIM = (
+    "runtime manifest and artifact validation symlink preflight does not bind "
+    "subsequent file reads"
+)
+REPORT_READ_CLAIM = (
+    "runtime step report final read is not identity-bound to prior artifact validation"
+)
+NEUTRAL_SYNC_FAILURE_CLAIMS = [*NEUTRAL_INITIAL_CLAIMS, ORIGIN_SAMPLE_CLAIM]
+NEUTRAL_PUSH_INCOMPLETE_CLAIMS = [
+    "deploy branch push final verification is incomplete",
+    "Shopify Connector readback has not been completed",
+    "Shopify theme publish has not been executed",
+    "all configured store rollouts have not been completed",
+    "Shopify connected branch is operator-declared and not independently read from Shopify",
+    "OpenSpec-native evidence finalization has not been completed",
+    RUNTIME_PATH_CLAIM,
+    ORIGIN_SAMPLE_CLAIM,
+    RUNTIME_SYMLINK_CLAIM,
+    REPORT_READ_CLAIM,
+]
 STEP_SUMMARIES = [
     "Synchronize the connected deploy branch with native git pull",
     "Materialize and validate the deploy-ready Shopify theme artifact",
@@ -65,6 +93,36 @@ EXECUTION_SUMMARIES = [
     "Governed artifact lineage validated",
     "Deploy branch push and post-push remote-ref verification passed",
     "Shopify theme readback passed and final remote CAS matched",
+]
+TARGET_LIST_ERROR = (
+    "target resolution failed: shopify theme list failed; inspect the declared "
+    "Shopify target and retry"
+)
+TARGET_LIST_RESOLUTION_ERROR = (
+    "shopify-cli-exit: Shopify CLI exited with status 23; inspect Shopify CLI "
+    "locally and retry"
+)
+LINEAGE_PARENT_ERROR = (
+    "inspect connected repository head: connected-git-exit: Git exited with "
+    "status 23; verify local Git and retry"
+)
+SYNC_FAILURE_STOP_REASON = (
+    "deploy-branch-sync failed: native connected deploy pull failed; inspect the "
+    "connected repository and retry"
+)
+PUSH_FAILURE_STOP_REASON = "push failed: governed exact-ref push failed"
+SYNC_FAILURE_MANIFEST_ERROR = (
+    "native connected deploy pull failed; inspect the connected repository and retry"
+)
+PUSH_FAILURE_MANIFEST_ERROR = "governed exact-ref push failed"
+SYNC_FAILURE_SUMMARIES = [
+    "step deploy-branch-sync failed during pull",
+    *STEP_SUMMARIES[1:],
+]
+PUSH_FAILURE_SUMMARIES = [
+    *EXECUTION_SUMMARIES[:3],
+    "step push failed during push-command",
+    STEP_SUMMARIES[4],
 ]
 
 
@@ -107,7 +165,13 @@ class DeployCliDifferentialTests(unittest.TestCase):
 
         self.source_initial_claims = extract_source_initial_claims(workflow_source)
         self.source_passed_claims = extract_source_passed_claims(workflow_source)
+        self.source_push_incomplete_claims = extract_source_claim_function(
+            workflow_source,
+            "connectorPushVerificationIncompleteCannotClaim",
+        )
         artifact_namespace, deploy_namespace = extract_source_namespaces(lineage_source)
+        self.artifact_namespace = artifact_namespace
+        self.deploy_namespace = deploy_namespace
         self.rust = DeploySandbox()
         self.reference = DeploySandbox(
             artifact_namespace=artifact_namespace,
@@ -369,6 +433,417 @@ class DeployCliDifferentialTests(unittest.TestCase):
         self.assertEqual(len(rust_events), 126)
         self.assertEqual(runtime_files(rust_runtime), runtime_files(reference_runtime))
 
+    def test_target_list_failure_exit_report_and_child_stop_order_match(self) -> None:
+        run_id = "deploy-cli-target-list-failure-differential"
+        self.rust.environment["COMPOSER_DEPLOY_SHOPIFY_FAIL"] = "1"
+        self.reference.environment["COMPOSER_DEPLOY_SHOPIFY_FAIL"] = "1"
+        rust = self.rust.run_deploy(run_id, binary=composer_binary())
+        reference = self.reference.run_deploy(run_id, binary=self.oracle)
+
+        self.assertEqual((rust.returncode, reference.returncode), (1, 1))
+        if rust.stdout or reference.stdout:
+            self.fail("target-list failure unexpectedly emitted JSON stdout")
+        self.assertNotIn(SYNTHETIC_CREDENTIAL_SENTINEL, rust.stderr)
+
+        rust_report_bytes = (
+            self.rust.runtime_root(run_id) / "reports" / "deploy.json"
+        ).read_bytes()
+        reference_report_bytes = (
+            self.reference.runtime_root(run_id) / "reports" / "deploy.json"
+        ).read_bytes()
+        assert_safe_equal(
+            self,
+            normalize_early_failure_report(
+                json.loads(rust_report_bytes),
+                sandbox=self.rust,
+                binary=composer_binary(),
+                rust_side=True,
+                expected_phase="target-resolution",
+                expected_rust_error=TARGET_LIST_ERROR,
+                expected_rust_target_error=TARGET_LIST_RESOLUTION_ERROR,
+            ),
+            normalize_early_failure_report(
+                json.loads(reference_report_bytes),
+                sandbox=self.reference,
+                binary=self.oracle,
+                rust_side=False,
+                expected_phase="target-resolution",
+                expected_rust_error=TARGET_LIST_ERROR,
+                expected_rust_target_error=TARGET_LIST_RESOLUTION_ERROR,
+            ),
+            "target-list failure report",
+        )
+
+        rust_runtime = self.rust.runtime_root(run_id)
+        reference_runtime = self.reference.runtime_root(run_id)
+        assert_safe_equal(
+            self,
+            normalize_early_failure_manifest(
+                json.loads((rust_runtime / "run-manifest.json").read_bytes()),
+                sandbox=self.rust,
+                report_bytes=rust_report_bytes,
+                rust_side=True,
+                expected_rust_error=TARGET_LIST_ERROR,
+            ),
+            normalize_early_failure_manifest(
+                json.loads((reference_runtime / "run-manifest.json").read_bytes()),
+                sandbox=self.reference,
+                report_bytes=reference_report_bytes,
+                rust_side=False,
+                expected_rust_error=TARGET_LIST_ERROR,
+            ),
+            "target-list failure runtime manifest",
+        )
+
+        rust_events = normalize_full_events(
+            self.rust.events(), self.rust, composer_binary(), rust_side=True
+        )
+        reference_events = normalize_full_events(
+            self.reference.events(), self.reference, self.oracle, rust_side=False
+        )
+        assert_safe_equal(
+            self,
+            rust_events,
+            reference_events,
+            "target-list failure child stop order",
+        )
+        self.assertEqual(len(rust_events), 10)
+        self.assertEqual(runtime_files(rust_runtime), runtime_files(reference_runtime))
+        self.assertFalse((self.rust.root / "dist" / "alpha-store").exists())
+        self.assertFalse((self.reference.root / "dist" / "alpha-store").exists())
+
+    def test_sync_pull_failure_report_manifest_and_failure_order_match(self) -> None:
+        run_id = "deploy-cli-sync-pull-failure-differential"
+        self.rust.environment["COMPOSER_DEPLOY_GIT_FAIL_CALL"] = "21"
+        self.reference.environment["COMPOSER_DEPLOY_GIT_FAIL_CALL"] = "21"
+        rust = self.rust.run_deploy(
+            run_id,
+            binary=composer_binary(),
+            json_output=True,
+        )
+        reference = self.reference.run_deploy(
+            run_id,
+            binary=self.oracle,
+            json_output=True,
+        )
+
+        self.assertEqual((rust.returncode, reference.returncode), (23, 23))
+        self.assertNotIn(SYNTHETIC_CREDENTIAL_SENTINEL, rust.stderr)
+        self.assertTrue(rust.stdout.endswith("\n"))
+        self.assertTrue(reference.stdout.endswith("\n"))
+        assert_safe_equal(
+            self,
+            normalize_sync_failure_report(
+                json.loads(rust.stdout),
+                sandbox=self.rust,
+                binary=composer_binary(),
+                rust_side=True,
+                source_initial_claims=self.source_initial_claims,
+                merged_stdout=True,
+            ),
+            normalize_sync_failure_report(
+                json.loads(reference.stdout),
+                sandbox=self.reference,
+                binary=self.oracle,
+                rust_side=False,
+                source_initial_claims=self.source_initial_claims,
+                merged_stdout=True,
+            ),
+            "sync-pull failure merged stdout",
+        )
+
+        rust_runtime = self.rust.runtime_root(run_id)
+        reference_runtime = self.reference.runtime_root(run_id)
+        rust_report_bytes = (rust_runtime / "reports" / "deploy.json").read_bytes()
+        reference_report_bytes = (
+            reference_runtime / "reports" / "deploy.json"
+        ).read_bytes()
+        assert_safe_equal(
+            self,
+            normalize_sync_failure_report(
+                json.loads(rust_report_bytes),
+                sandbox=self.rust,
+                binary=composer_binary(),
+                rust_side=True,
+                source_initial_claims=self.source_initial_claims,
+                merged_stdout=False,
+            ),
+            normalize_sync_failure_report(
+                json.loads(reference_report_bytes),
+                sandbox=self.reference,
+                binary=self.oracle,
+                rust_side=False,
+                source_initial_claims=self.source_initial_claims,
+                merged_stdout=False,
+            ),
+            "sync-pull failure persisted report",
+        )
+        assert_safe_equal(
+            self,
+            normalize_execution_failure_manifest(
+                json.loads((rust_runtime / "run-manifest.json").read_bytes()),
+                sandbox=self.rust,
+                report_bytes=rust_report_bytes,
+                rust_side=True,
+                source_claims=self.source_initial_claims,
+                neutral_claims=NEUTRAL_SYNC_FAILURE_CLAIMS,
+                expected_rust_error=SYNC_FAILURE_MANIFEST_ERROR,
+            ),
+            normalize_execution_failure_manifest(
+                json.loads((reference_runtime / "run-manifest.json").read_bytes()),
+                sandbox=self.reference,
+                report_bytes=reference_report_bytes,
+                rust_side=False,
+                source_claims=self.source_initial_claims,
+                neutral_claims=NEUTRAL_SYNC_FAILURE_CLAIMS,
+                expected_rust_error=SYNC_FAILURE_MANIFEST_ERROR,
+            ),
+            "sync-pull failure runtime manifest",
+        )
+
+        rust_events = normalize_full_events(
+            self.rust.events(), self.rust, composer_binary(), rust_side=True
+        )
+        reference_events = normalize_full_events(
+            self.reference.events(), self.reference, self.oracle, rust_side=False
+        )
+        assert_safe_equal(
+            self,
+            rust_events,
+            reference_events,
+            "sync-pull failure child order",
+        )
+        self.assertEqual(len(rust_events), 25)
+        self.assertEqual(runtime_files(rust_runtime), runtime_files(reference_runtime))
+        self.assertFalse((self.rust.root / "dist" / "alpha-store").exists())
+        self.assertFalse((self.reference.root / "dist" / "alpha-store").exists())
+
+    def test_ambiguous_push_failure_report_artifact_and_order_match(self) -> None:
+        for scenario in ("post-push-mismatch", "post-push-unavailable"):
+            with self.subTest(scenario=scenario):
+                rust_sandbox = DeploySandbox()
+                reference_sandbox = DeploySandbox(
+                    artifact_namespace=self.artifact_namespace,
+                    deploy_namespace=self.deploy_namespace,
+                )
+                try:
+                    for sandbox in (rust_sandbox, reference_sandbox):
+                        sandbox.environment["COMPOSER_DEPLOY_GIT_FAIL_CALL"] = "116"
+                        sandbox.environment["COMPOSER_DEPLOY_REMOTE_SCENARIO"] = scenario
+                    run_id = f"deploy-cli-{scenario}-differential"
+                    rust = rust_sandbox.run_deploy(
+                        run_id,
+                        binary=composer_binary(),
+                        json_output=True,
+                    )
+                    reference = reference_sandbox.run_deploy(
+                        run_id,
+                        binary=self.oracle,
+                        json_output=True,
+                    )
+
+                    self.assertEqual(
+                        (rust.returncode, reference.returncode),
+                        (23, 23),
+                    )
+                    self.assertNotIn(SYNTHETIC_CREDENTIAL_SENTINEL, rust.stderr)
+                    self.assertTrue(rust.stdout.endswith("\n"))
+                    self.assertTrue(reference.stdout.endswith("\n"))
+                    assert_safe_equal(
+                        self,
+                        normalize_push_failure_report(
+                            json.loads(rust.stdout),
+                            sandbox=rust_sandbox,
+                            binary=composer_binary(),
+                            rust_side=True,
+                            source_initial_claims=self.source_initial_claims,
+                            source_push_claims=self.source_push_incomplete_claims,
+                            merged_stdout=True,
+                            remote_unavailable=scenario == "post-push-unavailable",
+                        ),
+                        normalize_push_failure_report(
+                            json.loads(reference.stdout),
+                            sandbox=reference_sandbox,
+                            binary=self.oracle,
+                            rust_side=False,
+                            source_initial_claims=self.source_initial_claims,
+                            source_push_claims=self.source_push_incomplete_claims,
+                            merged_stdout=True,
+                            remote_unavailable=scenario == "post-push-unavailable",
+                        ),
+                        "ambiguous push merged stdout",
+                    )
+
+                    rust_runtime = rust_sandbox.runtime_root(run_id)
+                    reference_runtime = reference_sandbox.runtime_root(run_id)
+                    rust_report_bytes = (
+                        rust_runtime / "reports" / "deploy.json"
+                    ).read_bytes()
+                    reference_report_bytes = (
+                        reference_runtime / "reports" / "deploy.json"
+                    ).read_bytes()
+                    assert_safe_equal(
+                        self,
+                        normalize_push_failure_report(
+                            json.loads(rust_report_bytes),
+                            sandbox=rust_sandbox,
+                            binary=composer_binary(),
+                            rust_side=True,
+                            source_initial_claims=self.source_initial_claims,
+                            source_push_claims=self.source_push_incomplete_claims,
+                            merged_stdout=False,
+                            remote_unavailable=scenario == "post-push-unavailable",
+                        ),
+                        normalize_push_failure_report(
+                            json.loads(reference_report_bytes),
+                            sandbox=reference_sandbox,
+                            binary=self.oracle,
+                            rust_side=False,
+                            source_initial_claims=self.source_initial_claims,
+                            source_push_claims=self.source_push_incomplete_claims,
+                            merged_stdout=False,
+                            remote_unavailable=scenario == "post-push-unavailable",
+                        ),
+                        "ambiguous push persisted report",
+                    )
+                    assert_safe_equal(
+                        self,
+                        normalize_execution_failure_manifest(
+                            json.loads(
+                                (rust_runtime / "run-manifest.json").read_bytes()
+                            ),
+                            sandbox=rust_sandbox,
+                            report_bytes=rust_report_bytes,
+                            rust_side=True,
+                            source_claims=self.source_push_incomplete_claims,
+                            neutral_claims=NEUTRAL_PUSH_INCOMPLETE_CLAIMS,
+                            expected_rust_error=PUSH_FAILURE_MANIFEST_ERROR,
+                        ),
+                        normalize_execution_failure_manifest(
+                            json.loads(
+                                (reference_runtime / "run-manifest.json").read_bytes()
+                            ),
+                            sandbox=reference_sandbox,
+                            report_bytes=reference_report_bytes,
+                            rust_side=False,
+                            source_claims=self.source_push_incomplete_claims,
+                            neutral_claims=NEUTRAL_PUSH_INCOMPLETE_CLAIMS,
+                            expected_rust_error=PUSH_FAILURE_MANIFEST_ERROR,
+                        ),
+                        "ambiguous push runtime manifest",
+                    )
+
+                    rust_events = normalize_full_events(
+                        rust_sandbox.events(),
+                        rust_sandbox,
+                        composer_binary(),
+                        rust_side=True,
+                    )
+                    reference_events = normalize_full_events(
+                        reference_sandbox.events(),
+                        reference_sandbox,
+                        self.oracle,
+                        rust_side=False,
+                    )
+                    assert_safe_equal(
+                        self,
+                        rust_events,
+                        reference_events,
+                        "ambiguous push child order",
+                    )
+                    self.assertEqual(len(rust_events), 120)
+                    rust_inventory = artifact_inventory(
+                        rust_sandbox.root / "dist" / "alpha-store"
+                    )
+                    reference_inventory = artifact_inventory(
+                        reference_sandbox.root / "dist" / "alpha-store"
+                    )
+                    self.assertEqual(rust_inventory, reference_inventory)
+                    self.assertEqual(
+                        artifact_root_sha256(rust_inventory),
+                        artifact_root_sha256(reference_inventory),
+                    )
+                    self.assertEqual(
+                        runtime_files(rust_runtime),
+                        runtime_files(reference_runtime),
+                    )
+                finally:
+                    rust_sandbox.close()
+                    reference_sandbox.close()
+
+    def test_lineage_parent_failure_exit_report_and_child_stop_order_match(self) -> None:
+        run_id = "deploy-cli-lineage-parent-failure-differential"
+        self.rust.environment["COMPOSER_DEPLOY_GIT_FAIL_CALL"] = "14"
+        self.reference.environment["COMPOSER_DEPLOY_GIT_FAIL_CALL"] = "14"
+        rust = self.rust.run_deploy(run_id, binary=composer_binary())
+        reference = self.reference.run_deploy(run_id, binary=self.oracle)
+
+        self.assertEqual((rust.returncode, reference.returncode), (23, 23))
+        if rust.stdout or reference.stdout:
+            self.fail("lineage-parent failure unexpectedly emitted JSON stdout")
+        self.assertNotIn(SYNTHETIC_CREDENTIAL_SENTINEL, rust.stderr)
+
+        rust_runtime = self.rust.runtime_root(run_id)
+        reference_runtime = self.reference.runtime_root(run_id)
+        rust_report_bytes = (rust_runtime / "reports" / "deploy.json").read_bytes()
+        reference_report_bytes = (
+            reference_runtime / "reports" / "deploy.json"
+        ).read_bytes()
+        assert_safe_equal(
+            self,
+            normalize_early_failure_report(
+                json.loads(rust_report_bytes),
+                sandbox=self.rust,
+                binary=composer_binary(),
+                rust_side=True,
+                expected_phase="deploy-lineage-parent-resolution",
+                expected_rust_error=LINEAGE_PARENT_ERROR,
+            ),
+            normalize_early_failure_report(
+                json.loads(reference_report_bytes),
+                sandbox=self.reference,
+                binary=self.oracle,
+                rust_side=False,
+                expected_phase="deploy-lineage-parent-resolution",
+                expected_rust_error=LINEAGE_PARENT_ERROR,
+            ),
+            "lineage-parent failure report",
+        )
+        assert_safe_equal(
+            self,
+            normalize_early_failure_manifest(
+                json.loads((rust_runtime / "run-manifest.json").read_bytes()),
+                sandbox=self.rust,
+                report_bytes=rust_report_bytes,
+                rust_side=True,
+                expected_rust_error=LINEAGE_PARENT_ERROR,
+            ),
+            normalize_early_failure_manifest(
+                json.loads((reference_runtime / "run-manifest.json").read_bytes()),
+                sandbox=self.reference,
+                report_bytes=reference_report_bytes,
+                rust_side=False,
+                expected_rust_error=LINEAGE_PARENT_ERROR,
+            ),
+            "lineage-parent failure runtime manifest",
+        )
+        rust_events = normalize_full_events(
+            self.rust.events(), self.rust, composer_binary(), rust_side=True
+        )
+        reference_events = normalize_full_events(
+            self.reference.events(), self.reference, self.oracle, rust_side=False
+        )
+        assert_safe_equal(
+            self,
+            rust_events,
+            reference_events,
+            "lineage-parent failure child stop order",
+        )
+        self.assertEqual(len(rust_events), 15)
+        self.assertEqual(runtime_files(rust_runtime), runtime_files(reference_runtime))
+        self.assertFalse((self.rust.root / "dist" / "alpha-store").exists())
+        self.assertFalse((self.reference.root / "dist" / "alpha-store").exists())
+
 
 def audited_source_file(path: Path, expected_sha256: str) -> str:
     if not path.is_file():
@@ -434,6 +909,30 @@ def extract_source_passed_claims(source: str) -> list[str]:
     return values
 
 
+def extract_source_claim_function(source: str, function: str) -> list[str]:
+    matched = re.search(
+        rf"func {re.escape(function)}\(\) \[\]string \{{\s*"
+        rf"return \[\]string\{{(?P<body>.*?)\n\s*\}}\s*\n\}}",
+        source,
+        re.DOTALL,
+    )
+    operator = re.search(
+        r"operatorBindingCannotClaim\s*=\s*(?P<value>\"(?:\\.|[^\"\\])*\")",
+        source,
+    )
+    if matched is None or operator is None:
+        raise AssertionError("audited source Cannot Claim function locator drifted")
+    body = matched.group("body")
+    literals = re.findall(r'"(?:\\.|[^"\\])*"', body)
+    if len(literals) != 4 or "operatorBindingCannotClaim" not in body:
+        raise AssertionError("audited source Cannot Claim function shape drifted")
+    values = [decode_go_quoted(value) for value in literals]
+    values.append(decode_go_quoted(operator.group("value")))
+    if len(values) != 5 or any(not value for value in values):
+        raise AssertionError("audited source Cannot Claim function count drifted")
+    return values
+
+
 def extract_source_namespaces(source: str) -> tuple[str, str]:
     artifact = extract_namespace(source, "artifactMessage", "Lineage-Version")
     deploy = extract_namespace(source, "deployMergeMessage", "Version")
@@ -468,6 +967,405 @@ def decode_go_quoted(value: str) -> str:
     if not isinstance(decoded, str):
         raise AssertionError("audited source quoted literal is not a string")
     return decoded
+
+
+def normalize_early_failure_report(
+    value: dict[str, object],
+    *,
+    sandbox: DeploySandbox,
+    binary: Path,
+    rust_side: bool,
+    expected_phase: str,
+    expected_rust_error: str,
+    expected_rust_target_error: str | None = None,
+) -> dict[str, object]:
+    normalized = copy.deepcopy(value)
+    if normalized.get("phase") != expected_phase:
+        raise AssertionError("early failure phase drifted")
+    normalize_runtime_claim_vector(normalized, rust_side=rust_side)
+    normalize_diagnostic_field(
+        normalized,
+        "error",
+        rust_side=rust_side,
+        expected_rust=expected_rust_error,
+    )
+    target = normalized.get("target_resolution")
+    if expected_rust_target_error is not None:
+        if not isinstance(target, dict):
+            raise AssertionError("early target resolution shape drifted")
+        normalize_diagnostic_field(
+            target,
+            "error",
+            rust_side=rust_side,
+            expected_rust=expected_rust_target_error,
+        )
+    return normalize_paths(normalized, sandbox, binary)
+
+
+def normalize_early_failure_manifest(
+    value: dict[str, object],
+    *,
+    sandbox: DeploySandbox,
+    report_bytes: bytes,
+    rust_side: bool,
+    expected_rust_error: str,
+) -> dict[str, object]:
+    normalized = normalize_dry_manifest(
+        value,
+        sandbox=sandbox,
+        report_bytes=report_bytes,
+        rust_side=rust_side,
+    )
+    if not isinstance(normalized, dict):
+        raise AssertionError("early failure manifest shape drifted")
+    normalize_diagnostic_field(
+        normalized,
+        "error",
+        rust_side=rust_side,
+        expected_rust=expected_rust_error,
+    )
+    return normalized
+
+
+def normalize_runtime_claim_vector(
+    value: dict[str, object],
+    *,
+    rust_side: bool,
+) -> None:
+    claims = value.get("cannot_claim")
+    if rust_side:
+        if claims != [RUNTIME_REMOTE_CLAIM, RUNTIME_PATH_CLAIM]:
+            raise AssertionError("Rust runtime Cannot Claim vector drifted")
+    elif claims != [RUNTIME_REMOTE_CLAIM]:
+        raise AssertionError("source runtime Cannot Claim vector drifted")
+    value["cannot_claim"] = [RUNTIME_REMOTE_CLAIM, RUNTIME_PATH_CLAIM]
+
+
+def normalize_diagnostic_field(
+    value: dict[str, object],
+    field: str,
+    *,
+    rust_side: bool,
+    expected_rust: str,
+) -> None:
+    diagnostic = value.get(field)
+    if rust_side:
+        if diagnostic != expected_rust or SYNTHETIC_CREDENTIAL_SENTINEL in diagnostic:
+            raise AssertionError("Rust safe diagnostic projection drifted")
+    elif not isinstance(diagnostic, str) or not diagnostic:
+        raise AssertionError("source diagnostic shape drifted")
+    value[field] = "<approved-diagnostic-sanitization>"
+
+
+def normalize_sync_failure_report(
+    value: dict[str, object],
+    *,
+    sandbox: DeploySandbox,
+    binary: Path,
+    rust_side: bool,
+    source_initial_claims: list[str],
+    merged_stdout: bool,
+) -> dict[str, object]:
+    normalized = normalize_execution_failure_base(
+        value,
+        rust_side=rust_side,
+        source_initial_claims=source_initial_claims,
+        source_claims=source_initial_claims,
+        neutral_claims=NEUTRAL_SYNC_FAILURE_CLAIMS,
+        expected_statuses=["failed", "skipped", "skipped", "skipped", "skipped"],
+        expected_summaries=SYNC_FAILURE_SUMMARIES,
+        expected_stop_reason=SYNC_FAILURE_STOP_REASON,
+        merged_stdout=merged_stdout,
+    )
+    steps = normalized.get("steps")
+    if not isinstance(steps, list):
+        raise AssertionError("sync failure steps shape drifted")
+    evidence = steps[0].get("evidence")
+    if not isinstance(evidence, dict):
+        raise AssertionError("sync failure evidence shape drifted")
+    normalize_sync_failure_evidence(evidence, rust_side=rust_side)
+    return normalize_paths(normalized, sandbox, binary)
+
+
+def normalize_push_failure_report(
+    value: dict[str, object],
+    *,
+    sandbox: DeploySandbox,
+    binary: Path,
+    rust_side: bool,
+    source_initial_claims: list[str],
+    source_push_claims: list[str],
+    merged_stdout: bool,
+    remote_unavailable: bool,
+) -> dict[str, object]:
+    normalized = normalize_execution_failure_base(
+        value,
+        rust_side=rust_side,
+        source_initial_claims=source_initial_claims,
+        source_claims=source_push_claims,
+        neutral_claims=NEUTRAL_PUSH_INCOMPLETE_CLAIMS,
+        expected_statuses=["passed", "passed", "passed", "failed", "skipped"],
+        expected_summaries=PUSH_FAILURE_SUMMARIES,
+        expected_stop_reason=PUSH_FAILURE_STOP_REASON,
+        merged_stdout=merged_stdout,
+    )
+    steps = normalized.get("steps")
+    if not isinstance(steps, list):
+        raise AssertionError("push failure steps shape drifted")
+    normalize_success_prefix_evidence(steps, rust_side=rust_side)
+    evidence = steps[3].get("evidence")
+    if not isinstance(evidence, dict):
+        raise AssertionError("push failure evidence shape drifted")
+    normalize_push_failure_evidence(
+        evidence,
+        rust_side=rust_side,
+        remote_unavailable=remote_unavailable,
+    )
+    return normalize_paths(normalized, sandbox, binary)
+
+
+def normalize_execution_failure_base(
+    value: dict[str, object],
+    *,
+    rust_side: bool,
+    source_initial_claims: list[str],
+    source_claims: list[str],
+    neutral_claims: list[str],
+    expected_statuses: list[str],
+    expected_summaries: list[str],
+    expected_stop_reason: str,
+    merged_stdout: bool,
+) -> dict[str, object]:
+    normalized = copy.deepcopy(value)
+    normalize_trace_action(
+        normalized,
+        rust_side=rust_side,
+        merged_stdout=merged_stdout,
+    )
+    plan = normalized.get("plan")
+    if not isinstance(plan, dict):
+        raise AssertionError("failure execution Plan shape drifted")
+    normalize_plan_payload(
+        plan,
+        rust_side=rust_side,
+        source_initial_claims=source_initial_claims,
+    )
+    connected_origin = plan.pop("connected_origin", None)
+    if rust_side:
+        if connected_origin is not None:
+            raise AssertionError("Rust failure Plan exposed connected origin bytes")
+    elif connected_origin != SYNTHETIC_ORIGIN:
+        raise AssertionError("source failure connected origin observation drifted")
+    normalize_target_urls(plan.get("target"), rust_side=rust_side)
+
+    if rust_side:
+        if normalized.get("stage") != "Shopify Theme Composer deploy execution":
+            raise AssertionError("Rust failure execution stage drifted")
+    else:
+        normalized["stage"] = "Shopify Theme Composer deploy execution"
+
+    claims = normalized.get("cannot_claim")
+    if rust_side:
+        if claims != neutral_claims:
+            raise AssertionError("Rust failure Cannot Claim vector drifted")
+    elif claims != source_claims:
+        raise AssertionError("source failure Cannot Claim vector drifted")
+    normalized["cannot_claim"] = list(neutral_claims)
+
+    steps = normalized.get("steps")
+    expected_ids = [
+        "deploy-branch-sync",
+        "artifact",
+        "artifact-lineage-merge",
+        "push",
+        "readback",
+    ]
+    if not isinstance(steps, list) or [step.get("id") for step in steps] != expected_ids:
+        raise AssertionError("failure ordered step shape drifted")
+    if [step.get("status") for step in steps] != expected_statuses:
+        raise AssertionError("failure ordered step status drifted")
+    summaries = [step.get("summary") for step in steps]
+    if rust_side:
+        if summaries != expected_summaries:
+            raise AssertionError("Rust failure step summaries drifted")
+    elif not all(isinstance(summary, str) and summary for summary in summaries):
+        raise AssertionError("source failure step summary shape drifted")
+    for step, summary in zip(steps, expected_summaries):
+        step["summary"] = summary
+
+    normalize_diagnostic_field(
+        normalized,
+        "stop_reason",
+        rust_side=rust_side,
+        expected_rust=expected_stop_reason,
+    )
+    return normalized
+
+
+def normalize_trace_action(
+    value: dict[str, object],
+    *,
+    rust_side: bool,
+    merged_stdout: bool,
+) -> None:
+    evidence_finalize = value.pop("evidence_finalize", None)
+    if rust_side:
+        if evidence_finalize is not None:
+            raise AssertionError("Rust failure output exposed a retired evidence finalizer")
+    elif merged_stdout:
+        if evidence_finalize_shape(evidence_finalize) != {
+            "command": ["string"] * 11,
+            "eligible": "boolean",
+            "requires_explicit_action": "boolean",
+        }:
+            raise AssertionError("source failure evidence finalizer shape drifted")
+    elif evidence_finalize is not None:
+        raise AssertionError("source failure report unexpectedly included trace action")
+
+
+def normalize_target_urls(value: object, *, rust_side: bool) -> None:
+    if not isinstance(value, dict):
+        raise AssertionError("execution target URL shape drifted")
+    neutral_preview = "https://example.myshopify.com?preview_theme_id=42"
+    neutral_editor = "https://example.myshopify.com/admin/themes/42/editor"
+    source_preview = "https://example.myshopify.com.myshopify.com?preview_theme_id=42"
+    source_editor = (
+        "https://example.myshopify.com.myshopify.com/admin/themes/42/editor"
+    )
+    if rust_side:
+        if (
+            value.get("preview_url") != neutral_preview
+            or value.get("editor_url") != neutral_editor
+        ):
+            raise AssertionError("Rust full-domain Shopify URL adapter drifted")
+    else:
+        if (
+            value.get("preview_url") != source_preview
+            or value.get("editor_url") != source_editor
+        ):
+            raise AssertionError("source Shopify URL construction drifted")
+        value["preview_url"] = neutral_preview
+        value["editor_url"] = neutral_editor
+
+
+def normalize_sync_failure_evidence(
+    evidence: dict[str, object],
+    *,
+    rust_side: bool,
+) -> None:
+    safe_fields: dict[str, object] = {
+        "conflict_paths_withheld": False,
+        "exit_status": 23,
+        "failure_phase": "pull",
+        "process_category": "nonzero",
+        "pull_status": "failed",
+        "remote_head_status": "resolved",
+    }
+    if rust_side:
+        if "pull_output" in evidence:
+            raise AssertionError("Rust sync failure exposed child output")
+        if any(evidence.get(key) != expected for key, expected in safe_fields.items()):
+            raise AssertionError("Rust sync failure safe projection drifted")
+    else:
+        raw = evidence.pop("pull_output", None)
+        if not isinstance(raw, str) or not raw:
+            raise AssertionError("source sync failure output shape drifted")
+        evidence.update(safe_fields)
+
+
+def normalize_success_prefix_evidence(
+    steps: list[dict[str, object]],
+    *,
+    rust_side: bool,
+) -> None:
+    sync = steps[0].get("evidence")
+    lineage = steps[2].get("evidence")
+    if not isinstance(sync, dict) or not isinstance(lineage, dict):
+        raise AssertionError("successful failure-prefix evidence shape drifted")
+    if rust_side:
+        if "pull_output" in sync or "source_fetch_output" in sync:
+            raise AssertionError("Rust successful sync prefix exposed child output")
+        if (
+            sync.get("pull_status") != "succeeded"
+            or sync.get("remote_head_status") != "resolved"
+            or sync.get("source_fetch_status") != "succeeded"
+            or lineage.get("readback_paths_withheld") is not False
+        ):
+            raise AssertionError("Rust successful failure-prefix projection drifted")
+    else:
+        for field in ("pull_output", "source_fetch_output"):
+            raw = sync.pop(field, None)
+            if not isinstance(raw, str):
+                raise AssertionError("source successful sync output shape drifted")
+        sync.update(
+            {
+                "pull_status": "succeeded",
+                "remote_head_status": "resolved",
+                "source_fetch_status": "succeeded",
+            }
+        )
+        lineage["readback_paths_withheld"] = False
+
+
+def normalize_push_failure_evidence(
+    evidence: dict[str, object],
+    *,
+    rust_side: bool,
+    remote_unavailable: bool,
+) -> None:
+    safe_fields: dict[str, object] = {
+        "deploy_delta_path_count": 1,
+        "deploy_delta_paths_withheld": False,
+        "exit_status": 23,
+        "failure_phase": "push-command",
+        "post_push_verification_stage": "push-command-outcome",
+        "process_category": "nonzero",
+    }
+    raw_fields = ["output", "push_command_error"]
+    if remote_unavailable:
+        raw_fields.append("remote_binding_error")
+    if rust_side:
+        if any(field in evidence for field in raw_fields):
+            raise AssertionError("Rust push failure exposed child diagnostics")
+        if any(evidence.get(key) != expected for key, expected in safe_fields.items()):
+            raise AssertionError("Rust push failure safe projection drifted")
+    else:
+        for field in raw_fields:
+            raw = evidence.pop(field, None)
+            if not isinstance(raw, str) or not raw:
+                raise AssertionError("source push failure diagnostic shape drifted")
+        if not remote_unavailable and "remote_binding_error" in evidence:
+            raise AssertionError("source mismatch unexpectedly included readback error")
+        evidence.update(safe_fields)
+
+
+def normalize_execution_failure_manifest(
+    value: dict[str, object],
+    *,
+    sandbox: DeploySandbox,
+    report_bytes: bytes,
+    rust_side: bool,
+    source_claims: list[str],
+    neutral_claims: list[str],
+    expected_rust_error: str,
+) -> dict[str, object]:
+    normalized = copy.deepcopy(value)
+    normalize_manifest_timestamps(normalized)
+    claims = normalized.get("cannot_claim")
+    if rust_side:
+        if claims != neutral_claims:
+            raise AssertionError("Rust failure manifest Cannot Claim vector drifted")
+    elif claims != source_claims:
+        raise AssertionError("source failure manifest Cannot Claim vector drifted")
+    normalized["cannot_claim"] = list(neutral_claims)
+    normalize_registered_report(normalized, report_bytes)
+    normalize_diagnostic_field(
+        normalized,
+        "error",
+        rust_side=rust_side,
+        expected_rust=expected_rust_error,
+    )
+    return normalize_paths(normalized, sandbox, None)
 
 
 def normalize_dry_plan(

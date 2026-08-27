@@ -1831,7 +1831,12 @@ pub fn execute_with_adapter<Adapter: ExecutionAdapter>(
     }
 
     for index in 0..plan.steps.len() {
-        let step = plan.steps[index].clone();
+        let mut step = plan.steps[index].clone();
+        if step.id == StepId::Readback && !plan.readback_paths.is_empty() {
+            let command = readback_command(&plan, &plan.readback_paths);
+            step.command.clone_from(&command);
+            report.steps[index].command = command;
+        }
         if step.id == StepId::Push && report.deploy_commit.is_none() {
             return missing_push_commit_outcome(report, index);
         }
@@ -2397,9 +2402,6 @@ pub fn execute_with_adapter<Adapter: ExecutionAdapter>(
                 .plan
                 .readback_paths
                 .clone_from(&result.readback_paths);
-            let command = readback_command(&plan, &result.readback_paths);
-            replace_readback_command(&mut plan.steps, &command);
-            replace_readback_command(&mut report.steps, &command);
         }
         if step.id == StepId::Push
             && let Some(pushed_ref) = result.pushed_ref
@@ -2559,12 +2561,6 @@ fn step_consumes_artifact(step: StepId, theme_check_mode: ThemeCheckMode) -> boo
         step,
         StepId::ArtifactLineageMerge | StepId::Push | StepId::Readback
     ) || (step == StepId::ThemeCheck && theme_check_mode != ThemeCheckMode::Post)
-}
-
-fn replace_readback_command(steps: &mut [Step], command: &[String]) {
-    if let Some(step) = steps.iter_mut().find(|step| step.id == StepId::Readback) {
-        step.command = command.to_vec();
-    }
 }
 
 fn replace_push_command(steps: &mut [Step], root: &str, branch: &str, deploy_commit: &str) {
