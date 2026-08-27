@@ -236,6 +236,11 @@ Passed `Result` MUST包含`status=passed,theme_id,theme_name,role,connected_bran
 - **WHEN** polling执行
 - **THEN** attempts=3、result passed、verified paths与final CAS evidence完整
 
+#### Scenario: high-level暂态mismatch不提前停止交付
+- **GIVEN** 完整non-Live deploy的第一次scoped pull返回mismatch bytes，第二次在另一个fresh temp root返回exact bytes，remote SHA始终等于governed deploy commit
+- **WHEN** 通过Go oracle与Rust CLI执行同一fake workflow
+- **THEN** 两边都执行exact两次pull且清理两个不同temp root，最终report/manifest为`passed/readback_verified`，readback evidence exact记录`attempts=2,poll_interval="5s",poll_timeout="2m0s",final_remote_cas_status="passed"`；第一次mismatch不得把step标failed、不得停止第二次attempt或降级最终evidence
+
 #### Scenario: polling normalization与cancel timing
 - **GIVEN** adapter injected interval/timeout分别为negative、zero、positive，并直接调用helper覆盖negative/zero interval、nonpositive timeout、already-cancelled context、first success与post-failure cancel
 - **WHEN** fake clock/timer与runner记录attempt/timer顺序

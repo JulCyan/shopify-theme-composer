@@ -573,6 +573,152 @@ class DeployCliDifferentialTests(unittest.TestCase):
         self.assertEqual(len(rust_events), 126)
         self.assertEqual(runtime_files(rust_runtime), runtime_files(reference_runtime))
 
+    def test_eventual_readback_mismatch_retries_until_verified_in_both(self) -> None:
+        run_id = "deploy-cli-eventual-readback-differential"
+        for sandbox in (self.rust, self.reference):
+            sandbox.environment["COMPOSER_DEPLOY_PULL_SCENARIO"] = "eventual"
+
+        rust = self.rust.run_deploy(
+            run_id,
+            binary=composer_binary(),
+            json_output=True,
+        )
+        reference = self.reference.run_deploy(
+            run_id,
+            binary=self.oracle,
+            json_output=True,
+        )
+
+        self.assertEqual((rust.returncode, reference.returncode), (0, 0))
+        self.assertEqual((rust.stderr, reference.stderr), ("", ""))
+        assert_safe_equal(
+            self,
+            normalize_full_report(
+                json.loads(rust.stdout),
+                sandbox=self.rust,
+                binary=composer_binary(),
+                rust_side=True,
+                source_initial_claims=self.source_initial_claims,
+                source_passed_claims=self.source_passed_claims,
+                merged_stdout=True,
+            ),
+            normalize_full_report(
+                json.loads(reference.stdout),
+                sandbox=self.reference,
+                binary=self.oracle,
+                rust_side=False,
+                source_initial_claims=self.source_initial_claims,
+                source_passed_claims=self.source_passed_claims,
+                merged_stdout=True,
+            ),
+            "eventual readback merged report",
+        )
+
+        rust_runtime = self.rust.runtime_root(run_id)
+        reference_runtime = self.reference.runtime_root(run_id)
+        rust_report = (rust_runtime / "reports" / "deploy.json").read_bytes()
+        reference_report = (
+            reference_runtime / "reports" / "deploy.json"
+        ).read_bytes()
+        rust_report_value = json.loads(rust_report)
+        reference_report_value = json.loads(reference_report)
+        assert_safe_equal(
+            self,
+            normalize_full_report(
+                rust_report_value,
+                sandbox=self.rust,
+                binary=composer_binary(),
+                rust_side=True,
+                source_initial_claims=self.source_initial_claims,
+                source_passed_claims=self.source_passed_claims,
+                merged_stdout=False,
+            ),
+            normalize_full_report(
+                reference_report_value,
+                sandbox=self.reference,
+                binary=self.oracle,
+                rust_side=False,
+                source_initial_claims=self.source_initial_claims,
+                source_passed_claims=self.source_passed_claims,
+                merged_stdout=False,
+            ),
+            "eventual readback persisted report",
+        )
+        for report in (rust_report_value, reference_report_value):
+            self.assertEqual(report["status"], "passed")
+            self.assertEqual(report["deployment_status"], "readback_verified")
+            readback = next(
+                step for step in report["steps"] if step["id"] == "readback"
+            )
+            self.assertEqual(readback["status"], "passed")
+            self.assertEqual(readback["evidence"]["readback_attempts"], 2)
+            self.assertEqual(readback["evidence"]["readback_poll_interval"], "5s")
+            self.assertEqual(readback["evidence"]["readback_poll_timeout"], "2m0s")
+            self.assertEqual(
+                readback["evidence"]["final_remote_cas_status"],
+                "passed",
+            )
+
+        assert_safe_equal(
+            self,
+            normalize_execution_manifest(
+                json.loads((rust_runtime / "run-manifest.json").read_bytes()),
+                sandbox=self.rust,
+                report_bytes=rust_report,
+                rust_side=True,
+                source_passed_claims=self.source_passed_claims,
+            ),
+            normalize_execution_manifest(
+                json.loads(
+                    (reference_runtime / "run-manifest.json").read_bytes()
+                ),
+                sandbox=self.reference,
+                report_bytes=reference_report,
+                rust_side=False,
+                source_passed_claims=self.source_passed_claims,
+            ),
+            "eventual readback runtime manifest",
+        )
+
+        rust_events = normalize_full_events(
+            self.rust.events(), self.rust, composer_binary(), rust_side=True
+        )
+        reference_events = normalize_full_events(
+            self.reference.events(), self.reference, self.oracle, rust_side=False
+        )
+        assert_safe_equal(
+            self,
+            rust_events,
+            reference_events,
+            "eventual readback child order",
+        )
+        self.assertEqual(len(rust_events), 127)
+        for sandbox in (self.rust, self.reference):
+            pulls = [
+                event
+                for event in sandbox.events()
+                if event["tool"] == "shopify"
+                and event["argv"][:2] == ["theme", "pull"]
+            ]
+            self.assertEqual(len(pulls), 2)
+            roots = [
+                Path(event["argv"][event["argv"].index("--path") + 1])
+                for event in pulls
+            ]
+            self.assertNotEqual(roots[0], roots[1])
+            self.assertTrue(all(not root.exists() for root in roots))
+        self.assertEqual(runtime_files(rust_runtime), runtime_files(reference_runtime))
+
+        rust_inventory = artifact_inventory(self.rust.root / "dist" / "alpha-store")
+        reference_inventory = artifact_inventory(
+            self.reference.root / "dist" / "alpha-store"
+        )
+        self.assertEqual(rust_inventory, reference_inventory)
+        self.assertEqual(
+            artifact_root_sha256(rust_inventory),
+            artifact_root_sha256(reference_inventory),
+        )
+
     def test_no_content_delivery_passes_with_exact_claim_and_child_order(self) -> None:
         run_id = "deploy-cli-no-content-differential"
         for sandbox in (self.rust, self.reference):
