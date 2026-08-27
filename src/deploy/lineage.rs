@@ -1732,14 +1732,6 @@ pub(crate) fn consume_lineage_runtime_report_staged(
     validate_lineage_report_staged(options, report, &mut boundary)
 }
 
-pub(crate) fn revalidate_governed_lineage_staged(
-    options: &LineageConsumerOptions,
-    report: LineageReport,
-) -> Result<LineageReport, LineageConsumerFailure> {
-    let mut boundary = SystemLineageGovernanceBoundary::default();
-    validate_lineage_report_staged(options, report, &mut boundary)
-}
-
 pub fn validate_lineage_report(
     options: &LineageConsumerOptions,
     report: LineageReport,

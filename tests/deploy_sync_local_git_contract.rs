@@ -177,10 +177,6 @@ fn local_bare_origin_upload_pack_timeout_reaps_the_bounded_git_child() {
         .permissions();
     permissions.set_mode(0o700);
     std::fs::set_permissions(&upload_pack, permissions).expect("make upload-pack executable");
-    git(
-        Some(&fixture.connected),
-        &["config", "remote.origin.uploadpack", path(&upload_pack)],
-    );
     assert_eq!(
         git_text(
             Some(&fixture.connected),
@@ -191,10 +187,13 @@ fn local_bare_origin_upload_pack_timeout_reaps_the_bounded_git_child() {
 
     let call = SyncGitCall {
         root: fixture.connected.clone(),
-        arguments: ["fetch", "origin", &format!("refs/heads/{BRANCH}")]
-            .into_iter()
-            .map(OsString::from)
-            .collect(),
+        arguments: vec![
+            OsString::from("fetch"),
+            OsString::from("--upload-pack"),
+            upload_pack.as_os_str().to_owned(),
+            OsString::from("origin"),
+            OsString::from(format!("refs/heads/{BRANCH}")),
+        ],
         family: SyncGitFamily::CombinedOutput,
         environment: SyncGitEnvironment::NonInteractive,
         timeout: Some(Duration::from_millis(500)),

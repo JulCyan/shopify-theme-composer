@@ -19,6 +19,8 @@ SOURCE_HEAD = "a" * 40
 CONNECTED_HEAD = "b" * 40
 SOURCE_BRANCH = "main"
 DEPLOY_BRANCH = "deploy/main/store/default"
+ARTIFACT_NAMESPACE = "Shopify-Theme-Composer-Artifact-"
+DEPLOY_NAMESPACE = "Shopify-Theme-Composer-Deploy-Lineage-"
 SYNTHETIC_REMOTE_CREDENTIAL_SENTINEL = "synthetic-remote-credential-sentinel"
 SYNTHETIC_CLI_CREDENTIAL_SENTINEL = "synthetic-cli-credential-sentinel"
 SYNTHETIC_RAW_OUTPUT_SENTINEL = "synthetic-raw-output-sentinel"
@@ -46,7 +48,12 @@ SELECTED_ENV_KEYS = [
 class DeploySandbox:
     """A neutral project with serial, observable fake Git and Shopify tools."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        artifact_namespace: str = ARTIFACT_NAMESPACE,
+        deploy_namespace: str = DEPLOY_NAMESPACE,
+    ) -> None:
         self._temporary = tempfile.TemporaryDirectory(prefix="composer-deploy-cli-")
         temporary_root = Path(self._temporary.name).resolve()
         self.root = temporary_root / "project"
@@ -89,6 +96,8 @@ class DeploySandbox:
             "COMPOSER_DEPLOY_CONNECTED_HEAD": CONNECTED_HEAD,
             "COMPOSER_DEPLOY_ORIGIN": SYNTHETIC_ORIGIN,
             "COMPOSER_DEPLOY_THEME_ROLE": "unpublished",
+            "COMPOSER_DEPLOY_ARTIFACT_NAMESPACE": artifact_namespace,
+            "COMPOSER_DEPLOY_DEPLOY_NAMESPACE": deploy_namespace,
             INHERITANCE_SENTINEL_KEY: "inherited-parent",
             "GIT_ASKPASS": "/synthetic/askpass",
             "SSH_ASKPASS": "/synthetic/ssh-askpass",
@@ -215,22 +224,24 @@ def artifact_root_sha256(inventory):
 
 inventory = artifact_inventory()
 root_sha256 = artifact_root_sha256(inventory)
+artifact_namespace = os.environ["COMPOSER_DEPLOY_ARTIFACT_NAMESPACE"]
+deploy_namespace = os.environ["COMPOSER_DEPLOY_DEPLOY_NAMESPACE"]
 artifact_message = (
     "build(artifact): materialize alpha-store theme\n\n"
-    "Shopify-Theme-Composer-Artifact-Lineage-Version: 1\n"
-    "Shopify-Theme-Composer-Artifact-Store: alpha-store\n"
-    "Shopify-Theme-Composer-Artifact-Source: " + source_head + "\n"
-    "Shopify-Theme-Composer-Artifact-Root-SHA256: " + root_sha256 + "\n"
+    + artifact_namespace + "Lineage-Version: 1\n"
+    + artifact_namespace + "Store: alpha-store\n"
+    + artifact_namespace + "Source: " + source_head + "\n"
+    + artifact_namespace + "Root-SHA256: " + root_sha256 + "\n"
 )
 deploy_message = (
     "chore(deploy): merge alpha-store artifact lineage\n\n"
-    "Shopify-Theme-Composer-Deploy-Lineage-Version: 1\n"
-    "Shopify-Theme-Composer-Deploy-Lineage-Store: alpha-store\n"
-    "Shopify-Theme-Composer-Deploy-Lineage-Branch: " + deploy_branch + "\n"
-    "Shopify-Theme-Composer-Deploy-Lineage-Artifact: " + artifact_commit + "\n"
-    "Shopify-Theme-Composer-Deploy-Lineage-Artifact-Root-SHA256: " + root_sha256 + "\n"
-    "Shopify-Theme-Composer-Deploy-Lineage-Source: " + source_head + "\n"
-    "Shopify-Theme-Composer-Deploy-Lineage-Bootstrap: false\n"
+    + deploy_namespace + "Version: 1\n"
+    + deploy_namespace + "Store: alpha-store\n"
+    + deploy_namespace + "Branch: " + deploy_branch + "\n"
+    + deploy_namespace + "Artifact: " + artifact_commit + "\n"
+    + deploy_namespace + "Artifact-Root-SHA256: " + root_sha256 + "\n"
+    + deploy_namespace + "Source: " + source_head + "\n"
+    + deploy_namespace + "Bootstrap: false\n"
 )
 
 def full_tree_listing():
@@ -285,13 +296,13 @@ elif command[:2] == ["cat-file", "-e"]:
     output = ""
 elif command[:3] == ["ls-remote", "--refs", "origin"]:
     remote_scenario = os.environ.get("COMPOSER_DEPLOY_REMOTE_SCENARIO")
-    if remote_scenario == "post-push-unavailable" and call == 135:
+    if remote_scenario == "post-push-unavailable" and call == 117:
         print("synthetic-credential-sentinel", end="")
         print("synthetic-credential-sentinel", end="", file=sys.stderr)
         raise SystemExit(29)
     remote_head = (
         "f" * 40
-        if remote_scenario == "post-push-mismatch" and call == 135
+        if remote_scenario == "post-push-mismatch" and call == 117
         else connected_head
     )
     output = remote_head + "\t" + command[3] + "\n"
@@ -322,7 +333,8 @@ elif command == ["interpret-trailers", "--parse"]:
     output = b"\n".join(
         line
         for line in stdin_bytes.splitlines()
-        if line.startswith(b"Shopify-Theme-Composer-")
+        if line.startswith(artifact_namespace.encode())
+        or line.startswith(deploy_namespace.encode())
     ) + b"\n"
 elif command[:3] == ["show", "-s", "--format=%P"]:
     if command[3] == connected_head:
@@ -448,6 +460,7 @@ raise SystemExit(98)
         self,
         run_id: str,
         *,
+        binary: Path | None = None,
         source_class: str = SOURCE_BRANCH,
         dry_run: bool = False,
         configured: bool = True,
@@ -493,7 +506,7 @@ raise SystemExit(98)
         environment["COMPOSER_DEPLOY_SOURCE_BRANCH"] = source_class
         environment["COMPOSER_DEPLOY_DEPLOY_BRANCH"] = deploy_branch
         return subprocess.run(
-            [str(composer_binary()), *arguments],
+            [str(binary or composer_binary()), *arguments],
             cwd=self.caller_cwd,
             env=environment,
             stdin=subprocess.DEVNULL,

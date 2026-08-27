@@ -937,6 +937,44 @@ pub fn validate_frozen_deploy_binding_with_runner<Runner: GovernedReadbackGitRun
     Ok(())
 }
 
+pub(crate) fn validate_frozen_deploy_binding_with_push_runner<Runner: PushGitRunner>(
+    options: &FrozenDeployBindingOptions,
+    runner: &mut Runner,
+) -> Result<(), ReadbackError> {
+    validate_frozen_deploy_binding_with_runner(options, &mut BorrowedPushGovernedRunner { runner })
+}
+
+struct BorrowedPushGovernedRunner<'a, Runner> {
+    runner: &'a mut Runner,
+}
+
+impl<Runner: PushGitRunner> GovernedReadbackGitRunner for BorrowedPushGovernedRunner<'_, Runner> {
+    fn run(&mut self, call: GovernedReadbackGitCall) -> PushGitOutput {
+        let (GovernedGitContextMode::Caller, Some(context)) = (call.context_mode, call.context)
+        else {
+            return PushGitOutput::failed(PushProcessError::Start, Vec::new());
+        };
+        let kind = match call.kind {
+            GovernedGitKind::CommitParents => PushGitKind::ReadbackParents,
+            GovernedGitKind::FirstParentHistory => PushGitKind::ReadbackFirstParentHistory,
+            GovernedGitKind::ListBlob | GovernedGitKind::ReadBlob => {
+                return PushGitOutput::failed(PushProcessError::Start, Vec::new());
+            }
+        };
+        self.runner.run(PushGitCall {
+            root: call.root,
+            arguments: call.arguments,
+            kind,
+            family: call.family,
+            environment: call.environment,
+            timeout: call.timeout,
+            wait_delay: call.wait_delay,
+            cwd: call.cwd,
+            context,
+        })
+    }
+}
+
 pub fn freeze_governed_readback(
     options: &GovernedReadbackOptions,
     paths: &[String],

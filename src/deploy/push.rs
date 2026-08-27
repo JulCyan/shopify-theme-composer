@@ -318,7 +318,7 @@ pub fn push_governed_deploy_with_runner<Runner, Validate>(
 ) -> (GovernedPushResult, Option<PushError>)
 where
     Runner: PushGitRunner,
-    Validate: FnMut() -> Result<(), ()>,
+    Validate: FnMut(&mut Runner) -> Result<(), ()>,
 {
     let empty = GovernedPushResult::default();
     let expected_command = exact_push_command(options);
@@ -380,7 +380,7 @@ where
         );
     }
 
-    if validate_governed_binding().is_err() {
+    if validate_governed_binding(runner).is_err() {
         return (
             empty,
             Some(PushError::validation(

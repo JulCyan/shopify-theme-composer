@@ -159,8 +159,10 @@ fn runner(remote_before: &str, delta: impl Into<Vec<u8>>) -> FakeRunner {
     }
 }
 
-fn governance(events: Rc<RefCell<Vec<Event>>>) -> impl FnMut() -> Result<(), ()> {
-    move || {
+fn governance<Runner>(
+    events: Rc<RefCell<Vec<Event>>>,
+) -> impl FnMut(&mut Runner) -> Result<(), ()> {
+    move |_| {
         events.borrow_mut().push(Event::Governance);
         Ok(())
     }

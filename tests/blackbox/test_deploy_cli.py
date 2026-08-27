@@ -187,6 +187,23 @@ class DeployBlackBoxTests(unittest.TestCase):
             steps["readback"]["evidence"]["final_remote_cas_status"],
             "passed",
         )
+        plan_steps = {step["id"]: step for step in report["plan"]["steps"]}
+        self.assertEqual(
+            plan_steps["push"]["command"][-1],
+            f"<deploy-merge-sha>:refs/heads/{DEPLOY_BRANCH}",
+        )
+        self.assertEqual(
+            plan_steps["readback"]["command"][7:9],
+            ["--only", "<deploy-merge-readback-paths>"],
+        )
+        self.assertEqual(
+            steps["push"]["command"][-1],
+            f"{CONNECTED_HEAD}:refs/heads/{DEPLOY_BRANCH}",
+        )
+        self.assertEqual(
+            steps["readback"]["command"][7:9],
+            ["--only", "layout/theme.liquid"],
+        )
 
         manifest = json.loads((runtime / "run-manifest.json").read_bytes())
         self.assertEqual(manifest["status"], "succeeded")
@@ -216,13 +233,13 @@ class DeployBlackBoxTests(unittest.TestCase):
         )
 
         events = self.sandbox.events()
-        self.assertEqual(len(events), 144)
-        self.assertEqual([event["sequence"] for event in events], list(range(1, 145)))
-        self.assertEqual(sum(event["tool"] == "git" for event in events), 141)
+        self.assertEqual(len(events), 126)
+        self.assertEqual([event["sequence"] for event in events], list(range(1, 127)))
+        self.assertEqual(sum(event["tool"] == "git" for event in events), 123)
         self.assertEqual(sum(event["tool"] == "shopify" for event in events), 3)
         self.assertTrue(all(set(event["env"]) == set(SELECTED_ENV_KEYS) for event in events))
         data_events = [event for event in events if event["stdin"] == "data"]
-        self.assertEqual([event["call"] for event in data_events], [65, 68, 84, 87, 112, 115])
+        self.assertEqual([event["call"] for event in data_events], [65, 68, 84, 87])
         self.assertTrue(
             all(
                 event["tool"] == "git"
@@ -256,7 +273,7 @@ class DeployBlackBoxTests(unittest.TestCase):
         self.assertEqual(sync_pull["env"]["GIT_EDITOR"], "true")
         self.assertEqual(sync_pull["env"]["GIT_SEQUENCE_EDITOR"], "true")
 
-        push = git[134]
+        push = git[116]
         exact_ref = f"refs/heads/{DEPLOY_BRANCH}"
         self.assertEqual(
             push["argv"],
@@ -348,7 +365,7 @@ class DeployBlackBoxTests(unittest.TestCase):
             if event["tool"] == "shopify"
             and event["argv"][:2] == ["theme", "pull"]
         ]
-        self.assertEqual(len(events), 145)
+        self.assertEqual(len(events), 127)
         self.assertEqual(len(pulls), 2)
         roots = [Path(event["argv"][event["argv"].index("--path") + 1]) for event in pulls]
         self.assertNotEqual(roots[0], roots[1])
@@ -460,7 +477,7 @@ class DeployBlackBoxTests(unittest.TestCase):
             with self.subTest(scenario=scenario):
                 sandbox = DeploySandbox()
                 try:
-                    sandbox.environment["COMPOSER_DEPLOY_GIT_FAIL_CALL"] = "134"
+                    sandbox.environment["COMPOSER_DEPLOY_GIT_FAIL_CALL"] = "116"
                     sandbox.environment["COMPOSER_DEPLOY_REMOTE_SCENARIO"] = scenario
                     started = time.monotonic()
                     completed = sandbox.run_deploy(
@@ -488,12 +505,12 @@ class DeployBlackBoxTests(unittest.TestCase):
                         self.assertEqual(evidence["remote_sha"], expected_remote)
 
                     events = sandbox.events()
-                    self.assertEqual(len(events), 138)
-                    self.assertEqual(sum(event["tool"] == "git" for event in events), 136)
+                    self.assertEqual(len(events), 120)
+                    self.assertEqual(sum(event["tool"] == "git" for event in events), 118)
                     self.assertEqual(sum(event["tool"] == "shopify" for event in events), 2)
                     git = {event["call"]: event for event in events if event["tool"] == "git"}
                     self.assertEqual(
-                        git[134]["argv"],
+                        git[116]["argv"],
                         [
                             "-C",
                             str(sandbox.connected),
@@ -502,9 +519,9 @@ class DeployBlackBoxTests(unittest.TestCase):
                             f"{CONNECTED_HEAD}:refs/heads/{DEPLOY_BRANCH}",
                         ],
                     )
-                    self.assertEqual(git[134]["cwd"], str(sandbox.root))
+                    self.assertEqual(git[116]["cwd"], str(sandbox.root))
                     self.assertEqual(
-                        git[135]["argv"],
+                        git[117]["argv"],
                         [
                             "-C",
                             str(sandbox.connected),

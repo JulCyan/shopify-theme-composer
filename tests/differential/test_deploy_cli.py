@@ -1,0 +1,940 @@
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import unittest
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from cli_test_support import artifact_inventory, artifact_root_sha256, composer_binary
+from deploy_cli_test_support import SYNTHETIC_ORIGIN, DeploySandbox
+
+
+AUDIT_BASELINE = "6fae358a6dcecb51dbc77ae775e2bf3fa665b850"
+AUDITED_ORACLE_SHA256 = (
+    "6e0536a8a4f4d3d3b2baf0ab1dd94ee25b09dc33e1e34d5a19888458d5a4770b"
+)
+WORKFLOW_SOURCE_SHA256 = (
+    "3a38791dcd8e979c9de0a2d0573e073ab232c26aff62ca3dff0b9c4aeb8369c8"
+)
+LINEAGE_SOURCE_SHA256 = (
+    "286cc7a06a73ab3cd621171ca24366ec66e9c6b534b40b67dd04b9ac87be74da"
+)
+
+NEUTRAL_INITIAL_CLAIMS = [
+    "deploy branch push has not been executed",
+    "Shopify Connector readback has not been executed",
+    "Shopify theme push or publish has not been executed",
+    "all configured store rollouts have not been completed",
+    "Shopify connected branch is operator-declared and not independently read from Shopify",
+    "OpenSpec-native evidence finalization has not been completed",
+    "runtime path preflight does not bind subsequent directory creation or mutation to the validated root",
+]
+RUNTIME_REMOTE_CLAIM = "Shopify remote state was not read back by this local run"
+STEP_SUMMARIES = [
+    "Synchronize the connected deploy branch with native git pull",
+    "Materialize and validate the deploy-ready Shopify theme artifact",
+    "Create the governed artifact commit and native two-parent deploy merge",
+    "Push the exact governed deploy merge SHA with a non-force refspec",
+    "Pull scoped Shopify theme paths and compare exact governed bytes",
+]
+NEUTRAL_PASSED_CLAIMS = [
+    "Theme Check was not requested and the deploy merge cannot be claimed as Theme Check passed",
+    "Shopify theme publish has not been executed",
+    "all configured store rollouts have not been completed",
+    "Shopify connected branch is operator-declared and not independently read from Shopify",
+    "OpenSpec-native evidence finalization has not been completed",
+    "runtime path preflight does not bind subsequent directory creation or mutation to the validated root",
+    "connected origin identity samples do not bind subsequent Git network children",
+    "runtime manifest and artifact validation symlink preflight does not bind subsequent file reads",
+    "runtime step report final read is not identity-bound to prior artifact validation",
+    "governed readback Git blob lookup has no internal timeout or cancellation context",
+    "readback temporary-directory cleanup outcome is not observable",
+]
+EXECUTION_SUMMARIES = [
+    "Connected deploy branch synchronization completed (up-to-date)",
+    "Deploy artifact governance validated",
+    "Governed artifact lineage validated",
+    "Deploy branch push and post-push remote-ref verification passed",
+    "Shopify theme readback passed and final remote CAS matched",
+]
+
+
+class DeployCliDifferentialTests(unittest.TestCase):
+    def setUp(self) -> None:
+        oracle_value = os.environ.get("SHOPIFY_THEME_COMPOSER_GO_ORACLE")
+        source_value = os.environ.get("SHOPIFY_THEME_COMPOSER_GO_SOURCE")
+        if oracle_value is None or source_value is None:
+            self.skipTest(
+                "audited Go oracle/source are unset; optional exact-baseline deploy CLI "
+                f"{AUDIT_BASELINE} differential is skipped"
+            )
+
+        self.oracle = Path(oracle_value)
+        mode = self.oracle.lstat().st_mode if self.oracle.exists() else 0
+        if not stat.S_ISREG(mode) or not os.access(self.oracle, os.X_OK):
+            self.fail("audited Go deploy CLI oracle must be an executable regular file")
+        if hashlib.sha256(self.oracle.read_bytes()).hexdigest() != AUDITED_ORACLE_SHA256:
+            self.fail("audited Go deploy CLI oracle SHA-256 drifted")
+        self.oracle = self.oracle.resolve()
+
+        self.source = Path(source_value).resolve()
+        workflow_source = audited_source_file(
+            self.source / "internal" / "deployworkflow" / "workflow.go",
+            WORKFLOW_SOURCE_SHA256,
+        )
+        lineage_source = audited_source_file(
+            self.source / "internal" / "artifactlineage" / "lineage.go",
+            LINEAGE_SOURCE_SHA256,
+        )
+        if (self.source / ".git").exists():
+            head = subprocess.run(
+                ["git", "-C", str(self.source), "rev-parse", "HEAD"],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            if head.returncode != 0 or head.stdout.strip() != AUDIT_BASELINE:
+                self.fail("audited Go deploy CLI source SHA drifted")
+
+        self.source_initial_claims = extract_source_initial_claims(workflow_source)
+        self.source_passed_claims = extract_source_passed_claims(workflow_source)
+        artifact_namespace, deploy_namespace = extract_source_namespaces(lineage_source)
+        self.rust = DeploySandbox()
+        self.reference = DeploySandbox(
+            artifact_namespace=artifact_namespace,
+            deploy_namespace=deploy_namespace,
+        )
+
+    def tearDown(self) -> None:
+        if hasattr(self, "rust"):
+            self.rust.close()
+        if hasattr(self, "reference"):
+            self.reference.close()
+
+    def test_dry_plan_report_manifest_and_failure_order_match_after_closed_normalization(
+        self,
+    ) -> None:
+        run_id = "deploy-cli-dry-differential"
+        rust = self.rust.run_deploy(
+            run_id,
+            binary=composer_binary(),
+            source_class="dev",
+            dry_run=True,
+            configured=False,
+            json_output=True,
+        )
+        reference = self.reference.run_deploy(
+            run_id,
+            binary=self.oracle,
+            source_class="dev",
+            dry_run=True,
+            configured=False,
+            json_output=True,
+        )
+
+        if rust.returncode != 0 or reference.returncode != 0:
+            self.fail("dry deploy CLI differential did not complete successfully")
+        if rust.stderr or reference.stderr:
+            self.fail("dry deploy CLI differential emitted unexpected stderr")
+        self.assertTrue(rust.stdout.endswith("\n"))
+        self.assertTrue(reference.stdout.endswith("\n"))
+
+        rust_stdout = json.loads(rust.stdout)
+        reference_stdout = json.loads(reference.stdout)
+        normalized_rust_stdout = normalize_dry_plan(
+            rust_stdout,
+            sandbox=self.rust,
+            binary=composer_binary(),
+            rust_side=True,
+            source_initial_claims=self.source_initial_claims,
+            merged_stdout=True,
+        )
+        normalized_reference_stdout = normalize_dry_plan(
+            reference_stdout,
+            sandbox=self.reference,
+            binary=self.oracle,
+            rust_side=False,
+            source_initial_claims=self.source_initial_claims,
+            merged_stdout=True,
+        )
+        assert_safe_equal(
+            self,
+            normalized_rust_stdout,
+            normalized_reference_stdout,
+            "dry merged stdout",
+        )
+
+        rust_runtime = self.rust.runtime_root(run_id)
+        reference_runtime = self.reference.runtime_root(run_id)
+        rust_report_bytes = (rust_runtime / "reports" / "deploy.json").read_bytes()
+        reference_report_bytes = (
+            reference_runtime / "reports" / "deploy.json"
+        ).read_bytes()
+        normalized_rust_report = normalize_dry_plan(
+            json.loads(rust_report_bytes),
+            sandbox=self.rust,
+            binary=composer_binary(),
+            rust_side=True,
+            source_initial_claims=self.source_initial_claims,
+            merged_stdout=False,
+        )
+        normalized_reference_report = normalize_dry_plan(
+            json.loads(reference_report_bytes),
+            sandbox=self.reference,
+            binary=self.oracle,
+            rust_side=False,
+            source_initial_claims=self.source_initial_claims,
+            merged_stdout=False,
+        )
+        assert_safe_equal(
+            self,
+            normalized_rust_report,
+            normalized_reference_report,
+            "dry persisted report",
+        )
+
+        rust_manifest = json.loads((rust_runtime / "run-manifest.json").read_bytes())
+        reference_manifest = json.loads(
+            (reference_runtime / "run-manifest.json").read_bytes()
+        )
+        normalized_rust_manifest = normalize_dry_manifest(
+            rust_manifest,
+            sandbox=self.rust,
+            report_bytes=rust_report_bytes,
+            rust_side=True,
+        )
+        normalized_reference_manifest = normalize_dry_manifest(
+            reference_manifest,
+            sandbox=self.reference,
+            report_bytes=reference_report_bytes,
+            rust_side=False,
+        )
+        assert_safe_equal(
+            self,
+            normalized_rust_manifest,
+            normalized_reference_manifest,
+            "dry runtime manifest",
+        )
+
+        rust_events = normalize_paths(
+            self.rust.events(), self.rust, composer_binary()
+        )
+        reference_events = normalize_paths(
+            self.reference.events(), self.reference, self.oracle
+        )
+        assert_safe_equal(self, rust_events, reference_events, "dry child call order")
+        self.assertEqual(len(rust_events), 9)
+        self.assertFalse((self.rust.root / "dist" / "alpha-store").exists())
+        self.assertFalse((self.reference.root / "dist" / "alpha-store").exists())
+        self.assertEqual(runtime_files(rust_runtime), runtime_files(reference_runtime))
+
+    def test_full_delivery_machine_evidence_artifact_hash_and_child_order_match(
+        self,
+    ) -> None:
+        run_id = "deploy-cli-full-differential"
+        rust = self.rust.run_deploy(
+            run_id,
+            binary=composer_binary(),
+            json_output=True,
+        )
+        reference = self.reference.run_deploy(
+            run_id,
+            binary=self.oracle,
+            json_output=True,
+        )
+
+        if rust.returncode != 0 or reference.returncode != 0:
+            self.fail("full deploy CLI differential did not complete successfully")
+        if rust.stderr or reference.stderr:
+            self.fail("full deploy CLI differential emitted unexpected stderr")
+        self.assertTrue(rust.stdout.endswith("\n"))
+        self.assertTrue(reference.stdout.endswith("\n"))
+
+        normalized_rust_stdout = normalize_full_report(
+            json.loads(rust.stdout),
+            sandbox=self.rust,
+            binary=composer_binary(),
+            rust_side=True,
+            source_initial_claims=self.source_initial_claims,
+            source_passed_claims=self.source_passed_claims,
+            merged_stdout=True,
+        )
+        normalized_reference_stdout = normalize_full_report(
+            json.loads(reference.stdout),
+            sandbox=self.reference,
+            binary=self.oracle,
+            rust_side=False,
+            source_initial_claims=self.source_initial_claims,
+            source_passed_claims=self.source_passed_claims,
+            merged_stdout=True,
+        )
+        assert_safe_equal(
+            self,
+            normalized_rust_stdout,
+            normalized_reference_stdout,
+            "full merged stdout",
+        )
+
+        rust_runtime = self.rust.runtime_root(run_id)
+        reference_runtime = self.reference.runtime_root(run_id)
+        rust_report_bytes = (rust_runtime / "reports" / "deploy.json").read_bytes()
+        reference_report_bytes = (
+            reference_runtime / "reports" / "deploy.json"
+        ).read_bytes()
+        normalized_rust_report = normalize_full_report(
+            json.loads(rust_report_bytes),
+            sandbox=self.rust,
+            binary=composer_binary(),
+            rust_side=True,
+            source_initial_claims=self.source_initial_claims,
+            source_passed_claims=self.source_passed_claims,
+            merged_stdout=False,
+        )
+        normalized_reference_report = normalize_full_report(
+            json.loads(reference_report_bytes),
+            sandbox=self.reference,
+            binary=self.oracle,
+            rust_side=False,
+            source_initial_claims=self.source_initial_claims,
+            source_passed_claims=self.source_passed_claims,
+            merged_stdout=False,
+        )
+        assert_safe_equal(
+            self,
+            normalized_rust_report,
+            normalized_reference_report,
+            "full persisted report",
+        )
+
+        rust_manifest = json.loads((rust_runtime / "run-manifest.json").read_bytes())
+        reference_manifest = json.loads(
+            (reference_runtime / "run-manifest.json").read_bytes()
+        )
+        normalized_rust_manifest = normalize_execution_manifest(
+            rust_manifest,
+            sandbox=self.rust,
+            report_bytes=rust_report_bytes,
+            rust_side=True,
+            source_passed_claims=self.source_passed_claims,
+        )
+        normalized_reference_manifest = normalize_execution_manifest(
+            reference_manifest,
+            sandbox=self.reference,
+            report_bytes=reference_report_bytes,
+            rust_side=False,
+            source_passed_claims=self.source_passed_claims,
+        )
+        assert_safe_equal(
+            self,
+            normalized_rust_manifest,
+            normalized_reference_manifest,
+            "full runtime manifest",
+        )
+
+        rust_dist = self.rust.root / "dist" / "alpha-store"
+        reference_dist = self.reference.root / "dist" / "alpha-store"
+        rust_inventory = artifact_inventory(rust_dist)
+        reference_inventory = artifact_inventory(reference_dist)
+        if rust_inventory != reference_inventory:
+            self.fail("full deploy governed theme artifact bytes or modes diverged")
+        rust_root_sha256 = artifact_root_sha256(rust_inventory)
+        reference_root_sha256 = artifact_root_sha256(reference_inventory)
+        self.assertEqual(rust_root_sha256, reference_root_sha256)
+        self.assertEqual(
+            normalized_rust_report["steps"][1]["evidence"]["artifact_root_sha256"],
+            rust_root_sha256,
+        )
+
+        rust_events = normalize_full_events(
+            self.rust.events(), self.rust, composer_binary(), rust_side=True
+        )
+        reference_events = normalize_full_events(
+            self.reference.events(), self.reference, self.oracle, rust_side=False
+        )
+        assert_safe_equal(
+            self,
+            rust_events,
+            reference_events,
+            "full child argv/cwd/fd/env/order",
+        )
+        self.assertEqual(len(rust_events), 126)
+        self.assertEqual(runtime_files(rust_runtime), runtime_files(reference_runtime))
+
+
+def audited_source_file(path: Path, expected_sha256: str) -> str:
+    if not path.is_file():
+        raise AssertionError("audited Go deploy CLI source locator is unavailable")
+    body = path.read_bytes()
+    if hashlib.sha256(body).hexdigest() != expected_sha256:
+        raise AssertionError("audited Go deploy CLI source locator drifted")
+    return body.decode("utf-8", errors="strict")
+
+
+def extract_source_initial_claims(source: str) -> list[str]:
+    function = re.search(
+        r"func initialCannotClaim\(\) \[\]string \{\s*"
+        r"return \[\]string\{(?P<body>.*?)\n\s*\}\s*\n\}",
+        source,
+        re.DOTALL,
+    )
+    operator = re.search(
+        r"operatorBindingCannotClaim\s*=\s*(?P<value>\"(?:\\.|[^\"\\])*\")",
+        source,
+    )
+    if function is None or operator is None:
+        raise AssertionError("audited source Cannot Claim locator shape drifted")
+    literals = re.findall(r'"(?:\\.|[^"\\])*"', function.group("body"))
+    if len(literals) != 4:
+        raise AssertionError("audited source Cannot Claim literal count drifted")
+    values = [decode_go_quoted(value) for value in literals]
+    values.append(decode_go_quoted(operator.group("value")))
+    if len(values) != 5 or any(not value for value in values):
+        raise AssertionError("audited source Cannot Claim vector shape drifted")
+    return values
+
+
+def extract_source_passed_claims(source: str) -> list[str]:
+    passed = re.search(
+        r"report\.Status = StatusPassed\s*"
+        r"report\.CannotClaim = \[\]string\{(?P<base>.*?)\n\s*\}"
+        r"(?P<tail>.*?)return report, nil",
+        source,
+        re.DOTALL,
+    )
+    operator = re.search(
+        r"operatorBindingCannotClaim\s*=\s*(?P<value>\"(?:\\.|[^\"\\])*\")",
+        source,
+    )
+    if passed is None or operator is None:
+        raise AssertionError("audited source passed Cannot Claim locator shape drifted")
+    base = re.findall(r'"(?:\\.|[^"\\])*"', passed.group("base"))
+    theme_check = re.search(
+        r"if plan\.ThemeCheckMode == ThemeCheckModeNone \{\s*"
+        r"report\.CannotClaim = append\(\[\]string\{"
+        r"(?P<value>\"(?:\\.|[^\"\\])*\")\}",
+        passed.group("tail"),
+        re.DOTALL,
+    )
+    if len(base) != 2 or theme_check is None:
+        raise AssertionError("audited source passed Cannot Claim vector shape drifted")
+    values = [decode_go_quoted(theme_check.group("value"))]
+    values.extend(decode_go_quoted(value) for value in base)
+    values.append(decode_go_quoted(operator.group("value")))
+    if len(values) != 4 or any(not value for value in values):
+        raise AssertionError("audited source passed Cannot Claim count drifted")
+    return values
+
+
+def extract_source_namespaces(source: str) -> tuple[str, str]:
+    artifact = extract_namespace(source, "artifactMessage", "Lineage-Version")
+    deploy = extract_namespace(source, "deployMergeMessage", "Version")
+    if not artifact or not deploy or artifact == deploy:
+        raise AssertionError("audited source lineage namespace shape drifted")
+    return artifact, deploy
+
+
+def extract_namespace(source: str, function: str, marker: str) -> str:
+    matched = re.search(
+        rf"func {function}\([^)]*\) string \{{(?P<body>.*?)\n\}}",
+        source,
+        re.DOTALL,
+    )
+    if matched is None:
+        raise AssertionError("audited source lineage function locator drifted")
+    literals = re.findall(r'"(?:\\.|[^"\\])*"', matched.group("body"))
+    if len(literals) != 1:
+        raise AssertionError("audited source lineage format shape drifted")
+    template = decode_go_quoted(literals[0])
+    namespace = re.search(rf"\n\n([^\n:]*){re.escape(marker)}:", template)
+    if namespace is None:
+        raise AssertionError("audited source lineage namespace marker drifted")
+    return namespace.group(1)
+
+
+def decode_go_quoted(value: str) -> str:
+    try:
+        decoded = json.loads(value)
+    except json.JSONDecodeError as error:
+        raise AssertionError("audited source quoted literal is unsupported") from error
+    if not isinstance(decoded, str):
+        raise AssertionError("audited source quoted literal is not a string")
+    return decoded
+
+
+def normalize_dry_plan(
+    value: dict[str, object],
+    *,
+    sandbox: DeploySandbox,
+    binary: Path,
+    rust_side: bool,
+    source_initial_claims: list[str],
+    merged_stdout: bool,
+) -> dict[str, object]:
+    normalized = copy.deepcopy(value)
+    evidence_finalize = normalized.pop("evidence_finalize", None)
+    if rust_side:
+        if evidence_finalize is not None:
+            raise AssertionError("Rust dry output exposed a retired evidence finalizer")
+    elif merged_stdout:
+        if evidence_finalize_shape(evidence_finalize) != {
+            "command": ["string"] * 11,
+            "eligible": "boolean",
+            "requires_explicit_action": "boolean",
+        }:
+            raise AssertionError("source evidence finalizer shape drifted")
+    elif evidence_finalize is not None:
+        raise AssertionError("source persisted report unexpectedly included trace action")
+
+    claims = normalized.get("cannot_claim")
+    if rust_side:
+        if claims != NEUTRAL_INITIAL_CLAIMS:
+            raise AssertionError("Rust dry Cannot Claim vector drifted")
+    else:
+        if claims != source_initial_claims:
+            raise AssertionError("source dry Cannot Claim vector drifted")
+        normalized["cannot_claim"] = list(NEUTRAL_INITIAL_CLAIMS)
+
+    requested_target = normalized.get("requested_target")
+    if not isinstance(requested_target, dict):
+        raise AssertionError("dry requested target shape drifted")
+    if rust_side:
+        if requested_target.get("expected_name") != (
+            "Shopify Theme Composer Development - Alpha Store"
+        ):
+            raise AssertionError("Rust neutral expected theme name drifted")
+    else:
+        requested_target["expected_name"] = (
+            "Shopify Theme Composer Development - Alpha Store"
+        )
+
+    steps = normalized.get("steps")
+    if not isinstance(steps, list) or len(steps) != len(STEP_SUMMARIES):
+        raise AssertionError("dry ordered step shape drifted")
+    if rust_side:
+        if [step.get("summary") for step in steps] != STEP_SUMMARIES:
+            raise AssertionError("Rust neutral deploy summaries drifted")
+    else:
+        for step, summary in zip(steps, STEP_SUMMARIES):
+            step["summary"] = summary
+
+    gate = normalized.get("source_branch_gate")
+    if not isinstance(gate, dict):
+        raise AssertionError("dry source gate shape drifted")
+    if rust_side:
+        if gate.pop("current_branch_matched", None) is not True:
+            raise AssertionError("Rust source gate branch projection drifted")
+        if gate.pop("head_identity_kind", None) != "canonical-pair":
+            raise AssertionError("Rust source gate identity projection drifted")
+    else:
+        if "main_ancestor" not in gate or gate.pop("main_ancestor") is not False:
+            raise AssertionError("source dev gate optional main ancestor shape drifted")
+
+    return normalize_paths(normalized, sandbox, binary)
+
+
+def normalize_full_report(
+    value: dict[str, object],
+    *,
+    sandbox: DeploySandbox,
+    binary: Path,
+    rust_side: bool,
+    source_initial_claims: list[str],
+    source_passed_claims: list[str],
+    merged_stdout: bool,
+) -> dict[str, object]:
+    normalized = copy.deepcopy(value)
+    evidence_finalize = normalized.pop("evidence_finalize", None)
+    if rust_side:
+        if evidence_finalize is not None:
+            raise AssertionError("Rust execution output exposed a retired evidence finalizer")
+    elif merged_stdout:
+        if evidence_finalize_shape(evidence_finalize) != {
+            "command": ["string"] * 11,
+            "eligible": "boolean",
+            "requires_explicit_action": "boolean",
+        }:
+            raise AssertionError("source execution evidence finalizer shape drifted")
+    elif evidence_finalize is not None:
+        raise AssertionError("source execution report unexpectedly included trace action")
+
+    plan = normalized.get("plan")
+    if not isinstance(plan, dict):
+        raise AssertionError("execution report Plan shape drifted")
+    normalize_plan_payload(
+        plan,
+        rust_side=rust_side,
+        source_initial_claims=source_initial_claims,
+    )
+
+    connected_origin = plan.pop("connected_origin", None)
+    if rust_side:
+        if connected_origin is not None:
+            raise AssertionError("Rust execution Plan exposed connected origin bytes")
+    elif connected_origin != SYNTHETIC_ORIGIN:
+        raise AssertionError("source execution connected origin observation drifted")
+
+    neutral_preview = "https://example.myshopify.com?preview_theme_id=42"
+    neutral_editor = "https://example.myshopify.com/admin/themes/42/editor"
+    source_preview = "https://example.myshopify.com.myshopify.com?preview_theme_id=42"
+    source_editor = (
+        "https://example.myshopify.com.myshopify.com/admin/themes/42/editor"
+    )
+    for target in (plan.get("target"), normalized.get("readback")):
+        if not isinstance(target, dict):
+            raise AssertionError("execution target/readback URL shape drifted")
+        if rust_side:
+            if (
+                target.get("preview_url") != neutral_preview
+                or target.get("editor_url") != neutral_editor
+            ):
+                raise AssertionError("Rust full-domain Shopify URL adapter drifted")
+        else:
+            if (
+                target.get("preview_url") != source_preview
+                or target.get("editor_url") != source_editor
+            ):
+                raise AssertionError("source Shopify URL construction drifted")
+            target["preview_url"] = neutral_preview
+            target["editor_url"] = neutral_editor
+
+    if rust_side:
+        if normalized.get("stage") != "Shopify Theme Composer deploy execution":
+            raise AssertionError("Rust neutral execution stage drifted")
+    else:
+        normalized["stage"] = "Shopify Theme Composer deploy execution"
+
+    claims = normalized.get("cannot_claim")
+    if rust_side:
+        if claims != NEUTRAL_PASSED_CLAIMS:
+            raise AssertionError("Rust passed Cannot Claim vector drifted")
+    else:
+        if claims != source_passed_claims:
+            raise AssertionError("source passed Cannot Claim vector drifted")
+        normalized["cannot_claim"] = list(NEUTRAL_PASSED_CLAIMS)
+
+    steps = normalized.get("steps")
+    expected_ids = [
+        "deploy-branch-sync",
+        "artifact",
+        "artifact-lineage-merge",
+        "push",
+        "readback",
+    ]
+    if not isinstance(steps, list) or [step.get("id") for step in steps] != expected_ids:
+        raise AssertionError("execution ordered step shape drifted")
+    if rust_side:
+        if [step.get("summary") for step in steps] != EXECUTION_SUMMARIES:
+            raise AssertionError("Rust neutral execution summaries drifted")
+    else:
+        for step, summary in zip(steps, EXECUTION_SUMMARIES):
+            step["summary"] = summary
+
+    sync = steps[0].get("evidence")
+    lineage = steps[2].get("evidence")
+    push = steps[3].get("evidence")
+    if not all(isinstance(item, dict) for item in (sync, lineage, push)):
+        raise AssertionError("execution evidence object shape drifted")
+    if rust_side:
+        if "pull_output" in sync or "source_fetch_output" in sync:
+            raise AssertionError("Rust sync evidence exposed child output")
+        if (
+            sync.get("pull_status") != "succeeded"
+            or sync.get("remote_head_status") != "resolved"
+            or sync.get("source_fetch_status") != "succeeded"
+        ):
+            raise AssertionError("Rust sync safe status projection drifted")
+        if lineage.get("readback_paths_withheld") is not False:
+            raise AssertionError("Rust lineage safe path projection drifted")
+        if "output" in push:
+            raise AssertionError("Rust push evidence exposed child output")
+        if (
+            push.get("deploy_delta_path_count") != 1
+            or push.get("deploy_delta_paths_withheld") is not False
+        ):
+            raise AssertionError("Rust push safe delta projection drifted")
+    else:
+        for field in ("pull_output", "source_fetch_output"):
+            if field not in sync:
+                raise AssertionError("source sync child-output field shape drifted")
+            sync.pop(field)
+        sync.update(
+            {
+                "pull_status": "succeeded",
+                "remote_head_status": "resolved",
+                "source_fetch_status": "succeeded",
+            }
+        )
+        lineage["readback_paths_withheld"] = False
+        if "output" not in push:
+            raise AssertionError("source push child-output field shape drifted")
+        push.pop("output")
+        push["deploy_delta_path_count"] = 1
+        push["deploy_delta_paths_withheld"] = False
+
+    return normalize_paths(normalized, sandbox, binary)
+
+
+def normalize_plan_payload(
+    plan: dict[str, object],
+    *,
+    rust_side: bool,
+    source_initial_claims: list[str],
+) -> None:
+    claims = plan.get("cannot_claim")
+    if rust_side:
+        if claims != NEUTRAL_INITIAL_CLAIMS:
+            raise AssertionError("Rust nested Plan Cannot Claim vector drifted")
+    else:
+        if claims != source_initial_claims:
+            raise AssertionError("source nested Plan Cannot Claim vector drifted")
+        plan["cannot_claim"] = list(NEUTRAL_INITIAL_CLAIMS)
+
+    steps = plan.get("steps")
+    if not isinstance(steps, list) or len(steps) != len(STEP_SUMMARIES):
+        raise AssertionError("nested Plan ordered step shape drifted")
+    if rust_side:
+        if [step.get("summary") for step in steps] != STEP_SUMMARIES:
+            raise AssertionError("Rust nested Plan summaries drifted")
+    else:
+        for step, summary in zip(steps, STEP_SUMMARIES):
+            step["summary"] = summary
+
+    gate = plan.get("source_branch_gate")
+    if not isinstance(gate, dict):
+        raise AssertionError("nested Plan source gate shape drifted")
+    if rust_side:
+        if gate.pop("current_branch_matched", None) is not True:
+            raise AssertionError("Rust nested Plan branch projection drifted")
+        if gate.pop("head_identity_kind", None) != "canonical-pair":
+            raise AssertionError("Rust nested Plan identity projection drifted")
+    else:
+        if "main_ancestor" not in gate or gate.pop("main_ancestor") is not False:
+            raise AssertionError("source nested Plan main ancestor shape drifted")
+
+
+def evidence_finalize_shape(value: object) -> object:
+    if isinstance(value, dict):
+        return {key: evidence_finalize_shape(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [evidence_finalize_shape(item) for item in value]
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, bool):
+        return "boolean"
+    return type(value).__name__
+
+
+def normalize_dry_manifest(
+    value: dict[str, object],
+    *,
+    sandbox: DeploySandbox,
+    report_bytes: bytes,
+    rust_side: bool,
+) -> dict[str, object]:
+    normalized = copy.deepcopy(value)
+    for field in ("created_at", "completed_at"):
+        timestamp = normalized.get(field)
+        if not isinstance(timestamp, str):
+            raise AssertionError("runtime timestamp shape drifted")
+        if re.fullmatch(
+            r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z",
+            timestamp,
+        ) is None:
+            raise AssertionError("runtime timestamp grammar drifted")
+        normalized[field] = "<runtime-timestamp>"
+
+    claims = normalized.get("cannot_claim")
+    expected = [RUNTIME_REMOTE_CLAIM, NEUTRAL_INITIAL_CLAIMS[-1]]
+    if rust_side:
+        if claims != expected:
+            raise AssertionError("Rust dry runtime Cannot Claim vector drifted")
+    else:
+        if claims != [RUNTIME_REMOTE_CLAIM]:
+            raise AssertionError("source dry runtime Cannot Claim vector drifted")
+        normalized["cannot_claim"] = expected
+
+    artifacts = normalized.get("artifacts")
+    if not isinstance(artifacts, list) or len(artifacts) != 1:
+        raise AssertionError("dry runtime artifact registry shape drifted")
+    artifact = artifacts[0]
+    if not isinstance(artifact, dict):
+        raise AssertionError("dry runtime artifact entry shape drifted")
+    if artifact.get("size_bytes") != len(report_bytes):
+        raise AssertionError("dry runtime report size registration drifted")
+    if artifact.get("sha256") != hashlib.sha256(report_bytes).hexdigest():
+        raise AssertionError("dry runtime report hash registration drifted")
+    artifact["size_bytes"] = "<approved-normalized-report-size>"
+    artifact["sha256"] = "<approved-normalized-report-sha256>"
+    return normalize_paths(normalized, sandbox, None)
+
+
+def normalize_execution_manifest(
+    value: dict[str, object],
+    *,
+    sandbox: DeploySandbox,
+    report_bytes: bytes,
+    rust_side: bool,
+    source_passed_claims: list[str],
+) -> dict[str, object]:
+    normalized = copy.deepcopy(value)
+    normalize_manifest_timestamps(normalized)
+    claims = normalized.get("cannot_claim")
+    if rust_side:
+        if claims != NEUTRAL_PASSED_CLAIMS:
+            raise AssertionError("Rust execution manifest Cannot Claim vector drifted")
+    else:
+        if claims != source_passed_claims:
+            raise AssertionError("source execution manifest Cannot Claim vector drifted")
+        normalized["cannot_claim"] = list(NEUTRAL_PASSED_CLAIMS)
+    normalize_registered_report(normalized, report_bytes)
+    return normalize_paths(normalized, sandbox, None)
+
+
+def normalize_manifest_timestamps(manifest: dict[str, object]) -> None:
+    for field in ("created_at", "completed_at"):
+        timestamp = manifest.get(field)
+        if not isinstance(timestamp, str):
+            raise AssertionError("runtime timestamp shape drifted")
+        if re.fullmatch(
+            r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z",
+            timestamp,
+        ) is None:
+            raise AssertionError("runtime timestamp grammar drifted")
+        manifest[field] = "<runtime-timestamp>"
+
+
+def normalize_registered_report(manifest: dict[str, object], report_bytes: bytes) -> None:
+    artifacts = manifest.get("artifacts")
+    if not isinstance(artifacts, list) or len(artifacts) != 1:
+        raise AssertionError("runtime artifact registry shape drifted")
+    artifact = artifacts[0]
+    if not isinstance(artifact, dict):
+        raise AssertionError("runtime artifact entry shape drifted")
+    if artifact.get("size_bytes") != len(report_bytes):
+        raise AssertionError("runtime report size registration drifted")
+    if artifact.get("sha256") != hashlib.sha256(report_bytes).hexdigest():
+        raise AssertionError("runtime report hash registration drifted")
+    artifact["size_bytes"] = "<approved-normalized-report-size>"
+    artifact["sha256"] = "<approved-normalized-report-sha256>"
+
+
+def normalize_full_events(
+    value: list[dict[str, object]],
+    sandbox: DeploySandbox,
+    binary: Path,
+    *,
+    rust_side: bool,
+) -> list[dict[str, object]]:
+    normalized = copy.deepcopy(value)
+    neutral_info = "n:shopify-theme-composer|v:0.1.0|p:none|m:none"
+    neutral_ids = "s:shopify-theme-composer|r:deploy-execution"
+    for event in normalized:
+        if event.get("tool") != "shopify":
+            continue
+        environment = event.get("env")
+        arguments = event.get("argv")
+        if not isinstance(environment, dict) or not isinstance(arguments, list):
+            raise AssertionError("Shopify child event shape drifted")
+        info = environment.get("SHOPIFY_CLI_AGENT_INFO")
+        ids = environment.get("SHOPIFY_CLI_AGENT_IDS")
+        if rust_side:
+            if info != neutral_info or ids != neutral_ids:
+                raise AssertionError("Rust Shopify child metadata drifted")
+        elif not isinstance(info, str) or not info or not isinstance(ids, str) or not ids:
+            raise AssertionError("source Shopify child metadata shape drifted")
+        environment["SHOPIFY_CLI_AGENT_INFO"] = "<product-agent-info>"
+        environment["SHOPIFY_CLI_AGENT_IDS"] = "<product-agent-ids>"
+
+        if arguments[:2] == ["theme", "pull"]:
+            if arguments.count("--path") != 1:
+                raise AssertionError("Shopify pull temp path argument shape drifted")
+            index = arguments.index("--path") + 1
+            path = arguments[index]
+            if not isinstance(path, str) or not Path(path).is_absolute():
+                raise AssertionError("Shopify pull temp path is not absolute")
+            if Path(path).exists():
+                raise AssertionError("Shopify pull temp path was not cleaned up")
+            arguments[index] = "<readback-temp>"
+    return normalize_paths(normalized, sandbox, binary)
+
+
+def normalize_paths(value: object, sandbox: DeploySandbox, binary: Path | None) -> object:
+    replacements = [
+        (str(sandbox.caller_cwd), "<caller-root>"),
+        (str(sandbox.connected), "<connected-root>"),
+        (str(sandbox.root), "<project-root>"),
+        (str(sandbox.common_dir), "<git-common-dir>"),
+        (str(sandbox.git_dir), "<git-dir>"),
+        (str(sandbox.bin), "<fake-bin>"),
+    ]
+    if binary is not None:
+        replacements.append((str(binary.resolve()), "<composer-binary>"))
+    replacements.sort(key=lambda item: len(item[0]), reverse=True)
+
+    if isinstance(value, dict):
+        return {
+            key: normalize_paths(item, sandbox, binary)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [normalize_paths(item, sandbox, binary) for item in value]
+    if isinstance(value, str):
+        for source, replacement in replacements:
+            value = value.replace(source, replacement)
+    return value
+
+
+def assert_safe_equal(
+    test_case: unittest.TestCase,
+    left: object,
+    right: object,
+    label: str,
+) -> None:
+    if left != right:
+        paths = json_diff_paths(left, right)
+        test_case.fail(f"{label} diverged at approved-field paths: {paths}")
+
+
+def json_diff_paths(left: object, right: object, prefix: str = "$") -> list[str]:
+    if type(left) is not type(right):
+        return [prefix]
+    if isinstance(left, dict):
+        paths: list[str] = []
+        for key in sorted(left.keys() | right.keys()):
+            child = f"{prefix}.{key}"
+            if key not in left or key not in right:
+                paths.append(child)
+            else:
+                paths.extend(json_diff_paths(left[key], right[key], child))
+        return paths
+    if isinstance(left, list):
+        if len(left) != len(right):
+            return [prefix]
+        paths = []
+        for index, (left_item, right_item) in enumerate(zip(left, right)):
+            paths.extend(
+                json_diff_paths(left_item, right_item, f"{prefix}[{index}]")
+            )
+        return paths
+    return [] if left == right else [prefix]
+
+
+def runtime_files(root: Path) -> list[str]:
+    return sorted(
+        path.relative_to(root).as_posix()
+        for path in root.rglob("*")
+        if path.is_file() and not path.is_symlink()
+    )
+
+
+if __name__ == "__main__":
+    unittest.main()

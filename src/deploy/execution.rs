@@ -21,7 +21,6 @@ use super::connected::{
 use super::lineage::{
     LineageConsumerFailurePhase, LineageConsumerOptions, LineageOutcome, LineageReport,
     consume_lineage_runtime_report_staged, project_safe_theme_path,
-    revalidate_governed_lineage_staged,
 };
 use super::plan::{
     DEFAULT_THEME_CHECK_CONFIG, Plan, Step, StepId, StepStatus, ThemeCheckMode, readback_command,
@@ -38,7 +37,7 @@ use super::readback::{
     SystemReadbackPollTimer, SystemThemePullRunner, TEMP_CLEANUP_CANNOT_CLAIM, clean_readback_path,
     effective_readback_poll_interval, effective_readback_poll_timeout,
     freeze_governed_readback_with_runner, go_duration_string, run_readback_delivery_with,
-    validate_frozen_deploy_binding_with_runner,
+    validate_frozen_deploy_binding_with_push_runner, validate_frozen_deploy_binding_with_runner,
 };
 use super::runtime::Run;
 use super::source_gate::{SourceBranchGateStatus, inspect_source_branch_gate_with_git_and_context};
@@ -1327,7 +1326,7 @@ fn run_push_step<Runner: ConnectedGitRunner + PushGitRunner>(
     lineage_report: Option<&LineageReport>,
     context: PushProcessContext,
 ) -> (ExecutionStepResult, Option<ExecutionError>) {
-    let Some(artifact_report) = artifact_report else {
+    let Some(_artifact_report) = artifact_report else {
         return push_step_failure(
             Default::default(),
             "artifact-authority",
@@ -1358,12 +1357,13 @@ fn run_push_step<Runner: ConnectedGitRunner + PushGitRunner>(
             "push governed deploy commit is unavailable",
         );
     };
-    let Some(source_commit) = plan
+    if plan
         .source_branch_gate
         .as_ref()
         .and_then(|gate| gate.head.as_deref())
         .filter(|commit| canonical_sha(commit))
-    else {
+        .is_none()
+    {
         return push_step_failure(
             Default::default(),
             "source-revalidation",
@@ -1371,18 +1371,34 @@ fn run_push_step<Runner: ConnectedGitRunner + PushGitRunner>(
             None,
             "push source authority is unavailable",
         );
+    }
+    let (Some(lineage_commit), Some(artifact_commit), Some(lineage_outcome)) = (
+        lineage_report
+            .lineage_commit
+            .as_deref()
+            .filter(|commit| canonical_sha(commit)),
+        lineage_report
+            .artifact_commit
+            .as_deref()
+            .filter(|commit| canonical_sha(commit)),
+        lineage_report.outcome,
+    ) else {
+        return push_step_failure(
+            Default::default(),
+            "governed-binding",
+            "validation",
+            None,
+            "push governed lineage identities are unavailable",
+        );
     };
-    let lineage_options = LineageConsumerOptions {
-        root: plan.project_root.clone(),
+    let binding_options = FrozenDeployBindingOptions {
         connected_root: PathBuf::from(&plan.connected_root),
-        store: plan.store.clone(),
-        run_id: plan.run_id.clone(),
-        dist_root: PathBuf::from(&plan.dist_root),
-        expected_branch: plan.deploy_branch.clone(),
-        expected_parent: plan.deploy_ref.clone(),
-        readback_base: plan.remote_deploy_ref.clone(),
-        source_commit: source_commit.to_owned(),
-        artifact_root_sha256: artifact_report.artifact_root_sha256.clone(),
+        deploy_commit: deploy_commit.to_owned(),
+        deploy_ref: plan.deploy_ref.clone(),
+        lineage_commit: lineage_commit.to_owned(),
+        artifact_commit: artifact_commit.to_owned(),
+        outcome: lineage_outcome,
+        context: context.clone(),
     };
     let push_options = PushOptions {
         project_root: plan.project_root.clone(),
@@ -1398,11 +1414,8 @@ fn run_push_step<Runner: ConnectedGitRunner + PushGitRunner>(
         command: step.command.iter().map(OsString::from).collect(),
         context,
     };
-    let governed_report = lineage_report.clone();
-    let (result, error) = push_governed_deploy_with_runner(&push_options, runner, || {
-        revalidate_governed_lineage_staged(&lineage_options, governed_report.clone())
-            .map(|_| ())
-            .map_err(|_| ())
+    let (result, error) = push_governed_deploy_with_runner(&push_options, runner, |runner| {
+        validate_frozen_deploy_binding_with_push_runner(&binding_options, runner).map_err(|_| ())
     });
     if let Some(error) = error {
         let phase = error.phase();
@@ -2230,7 +2243,6 @@ pub fn execute_with_adapter<Adapter: ExecutionAdapter>(
                 &plan.deploy_branch,
                 deploy_commit,
             );
-            report.plan.steps.clone_from(&plan.steps);
         }
 
         if step.id == StepId::Push {
@@ -2388,7 +2400,6 @@ pub fn execute_with_adapter<Adapter: ExecutionAdapter>(
             let command = readback_command(&plan, &result.readback_paths);
             replace_readback_command(&mut plan.steps, &command);
             replace_readback_command(&mut report.steps, &command);
-            report.plan.steps.clone_from(&plan.steps);
         }
         if step.id == StepId::Push
             && let Some(pushed_ref) = result.pushed_ref
