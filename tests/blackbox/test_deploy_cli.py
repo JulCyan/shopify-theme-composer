@@ -20,13 +20,30 @@ from deploy_cli_test_support import (
     SYNTHETIC_REMOTE_CREDENTIAL_SENTINEL,
 )
 
+RUNTIME_REMOTE_CLAIM = "Shopify remote state was not read back by this local run"
+RUNTIME_DIRTY_CLAIM = "source worktree was dirty when the runtime run began"
+RUNTIME_DETACHED_CLAIM = "source HEAD was detached when the runtime run began"
+RUNTIME_PATH_CLAIM = (
+    "runtime path preflight does not bind subsequent directory creation or mutation "
+    "to the validated root"
+)
 RUNTIME_SOURCE_FALLBACK_CLAIMS = [
-    "Shopify remote state was not read back by this local run",
+    RUNTIME_REMOTE_CLAIM,
     "source commit unavailable because the project root is not a Git worktree",
-    "source worktree was dirty when the runtime run began",
-    "source HEAD was detached when the runtime run began",
-    "runtime path preflight does not bind subsequent directory creation or mutation to the validated root",
+    RUNTIME_DIRTY_CLAIM,
+    RUNTIME_DETACHED_CLAIM,
+    RUNTIME_PATH_CLAIM,
 ]
+
+
+def runtime_source_state_claims(*, dirty: bool, detached: bool) -> list[str]:
+    claims = [RUNTIME_REMOTE_CLAIM]
+    if dirty:
+        claims.append(RUNTIME_DIRTY_CLAIM)
+    if detached:
+        claims.append(RUNTIME_DETACHED_CLAIM)
+    claims.append(RUNTIME_PATH_CLAIM)
+    return claims
 
 
 class DeployBlackBoxTests(unittest.TestCase):
@@ -147,6 +164,101 @@ class DeployBlackBoxTests(unittest.TestCase):
             )
         )
         self.assertEqual(len(self.sandbox.events()), 124)
+
+    def test_runtime_source_state_provenance_is_conditional_without_stopping_dry(self) -> None:
+        cases = [
+            ("clean", False, False),
+            ("dirty", True, False),
+            ("detached", False, True),
+            ("dirty-detached", True, True),
+        ]
+        for label, dirty, detached in cases:
+            with self.subTest(label=label):
+                self.sandbox.reset_observations()
+                for key, enabled in (
+                    ("COMPOSER_DEPLOY_INITIAL_SOURCE_DIRTY", dirty),
+                    ("COMPOSER_DEPLOY_INITIAL_SOURCE_DETACHED", detached),
+                ):
+                    if enabled:
+                        self.sandbox.environment[key] = "1"
+                    else:
+                        self.sandbox.environment.pop(key, None)
+
+                run_id = f"python-runtime-source-state-{label}-dry"
+                completed = self.sandbox.run_deploy(
+                    run_id,
+                    source_class="dev",
+                    dry_run=True,
+                    configured=False,
+                    json_output=True,
+                )
+
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                report = self.sandbox.report(run_id)
+                self.assertTrue(
+                    all(
+                        claim not in report["cannot_claim"]
+                        for claim in (RUNTIME_DIRTY_CLAIM, RUNTIME_DETACHED_CLAIM)
+                    )
+                )
+                manifest = json.loads(
+                    (self.sandbox.runtime_root(run_id) / "run-manifest.json").read_bytes()
+                )
+                self.assertEqual(manifest["source_worktree_dirty"], dirty)
+                self.assertEqual(manifest["source_detached"], detached)
+                self.assertEqual(
+                    manifest["cannot_claim"],
+                    runtime_source_state_claims(dirty=dirty, detached=detached),
+                )
+                self.assertEqual(len(self.sandbox.events()), 9)
+                self.sandbox.assert_no_remote_mutation_argv(self)
+
+    def test_dirty_detached_runtime_early_uses_fallback_but_executor_report_wins(self) -> None:
+        self.sandbox.environment["COMPOSER_DEPLOY_INITIAL_SOURCE_DIRTY"] = "1"
+        self.sandbox.environment["COMPOSER_DEPLOY_INITIAL_SOURCE_DETACHED"] = "1"
+        expected_fallback = runtime_source_state_claims(dirty=True, detached=True)
+
+        early_run_id = "python-runtime-dirty-detached-early"
+        early = self.sandbox.run_deploy(
+            early_run_id,
+            configured=False,
+        )
+
+        self.assertEqual(early.returncode, 1)
+        self.assertEqual(early.stdout, "")
+        early_report = self.sandbox.report(early_run_id)
+        self.assertEqual(early_report["phase"], "target-identity-validation")
+        self.assertEqual(early_report["cannot_claim"], expected_fallback)
+        early_manifest = json.loads(
+            (self.sandbox.runtime_root(early_run_id) / "run-manifest.json").read_bytes()
+        )
+        self.assertEqual(early_manifest["status"], "failed")
+        self.assertEqual(early_manifest["cannot_claim"], expected_fallback)
+        self.assertEqual(len(self.sandbox.events()), 9)
+
+        self.sandbox.reset_observations()
+        executor_run_id = "python-runtime-dirty-detached-executor"
+        executor = self.sandbox.run_deploy(executor_run_id, json_output=True)
+
+        self.assertEqual(executor.returncode, 0, executor.stderr)
+        executor_report = self.sandbox.report(executor_run_id)
+        executor_manifest = json.loads(
+            (self.sandbox.runtime_root(executor_run_id) / "run-manifest.json").read_bytes()
+        )
+        self.assertEqual(executor_report["status"], "passed")
+        self.assertEqual(executor_manifest["status"], "succeeded")
+        self.assertEqual(
+            executor_manifest["cannot_claim"], executor_report["cannot_claim"]
+        )
+        self.assertTrue(
+            all(
+                claim not in executor_report["cannot_claim"]
+                for claim in (RUNTIME_DIRTY_CLAIM, RUNTIME_DETACHED_CLAIM)
+            )
+        )
+        self.assertTrue(executor_manifest["source_worktree_dirty"])
+        self.assertTrue(executor_manifest["source_detached"])
+        self.assertEqual(len(self.sandbox.events()), 126)
 
     def test_missing_selector_and_connected_branch_stop_at_exact_early_gates(self) -> None:
         cases = [

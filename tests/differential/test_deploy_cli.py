@@ -35,6 +35,9 @@ LINEAGE_SOURCE_SHA256 = (
 MAIN_SOURCE_SHA256 = (
     "bd313bfffa30a1e3606b96a4b44d42eb330682e4129c0e405f9cd44c6cf5fd12"
 )
+RUNARTIFACT_SOURCE_SHA256 = (
+    "03acae848ea6dbca1a39ea03b78fa7ce7795837570de616444c549cc5f4dc8f1"
+)
 
 NEUTRAL_FIXED_STORE_CLAIM = "all configured store rollouts have not been completed"
 TAINTED_IDENTITY = "synthetic-tainted-identity"
@@ -195,6 +198,10 @@ class DeployCliDifferentialTests(unittest.TestCase):
         main_source = audited_source_file(
             self.source / "cmd" / "shopify-theme" / "main.go",
             MAIN_SOURCE_SHA256,
+        )
+        audited_source_file(
+            self.source / "internal" / "runartifact" / "runartifact.go",
+            RUNARTIFACT_SOURCE_SHA256,
         )
         if (self.source / ".git").exists():
             head = subprocess.run(
@@ -923,6 +930,372 @@ class DeployCliDifferentialTests(unittest.TestCase):
             runtime_files(rust_early_runtime),
             runtime_files(reference_early_runtime),
         )
+
+    def test_runtime_source_state_matrix_dry_early_and_executor_selection_match(self) -> None:
+        state_cases = [
+            ("clean", False, False),
+            ("dirty", True, False),
+            ("detached", False, True),
+            ("dirty-detached", True, True),
+        ]
+        for label, dirty, detached in state_cases:
+            with self.subTest(shape="dry", state=label):
+                for sandbox in (self.rust, self.reference):
+                    sandbox.reset_observations()
+                    for key, enabled in (
+                        ("COMPOSER_DEPLOY_INITIAL_SOURCE_DIRTY", dirty),
+                        ("COMPOSER_DEPLOY_INITIAL_SOURCE_DETACHED", detached),
+                    ):
+                        if enabled:
+                            sandbox.environment[key] = "1"
+                        else:
+                            sandbox.environment.pop(key, None)
+
+                source_runtime_claims = [self.source_runtime_fallback_claims[0]]
+                neutral_runtime_claims = [NEUTRAL_RUNTIME_SOURCE_FALLBACK_CLAIMS[0]]
+                if dirty:
+                    source_runtime_claims.append(self.source_runtime_fallback_claims[2])
+                    neutral_runtime_claims.append(
+                        NEUTRAL_RUNTIME_SOURCE_FALLBACK_CLAIMS[2]
+                    )
+                if detached:
+                    source_runtime_claims.append(self.source_runtime_fallback_claims[3])
+                    neutral_runtime_claims.append(
+                        NEUTRAL_RUNTIME_SOURCE_FALLBACK_CLAIMS[3]
+                    )
+                neutral_runtime_claims.append(RUNTIME_PATH_CLAIM)
+
+                run_id = f"deploy-cli-runtime-source-state-{label}-dry-differential"
+                rust = self.rust.run_deploy(
+                    run_id,
+                    binary=composer_binary(),
+                    source_class="dev",
+                    dry_run=True,
+                    configured=False,
+                    json_output=True,
+                )
+                reference = self.reference.run_deploy(
+                    run_id,
+                    binary=self.oracle,
+                    source_class="dev",
+                    dry_run=True,
+                    configured=False,
+                    json_output=True,
+                )
+
+                self.assertEqual((rust.returncode, reference.returncode), (0, 0))
+                assert_safe_equal(
+                    self,
+                    normalize_dry_plan(
+                        json.loads(rust.stdout),
+                        sandbox=self.rust,
+                        binary=composer_binary(),
+                        rust_side=True,
+                        source_initial_claims=self.source_initial_claims,
+                        merged_stdout=True,
+                    ),
+                    normalize_dry_plan(
+                        json.loads(reference.stdout),
+                        sandbox=self.reference,
+                        binary=self.oracle,
+                        rust_side=False,
+                        source_initial_claims=self.source_initial_claims,
+                        merged_stdout=True,
+                    ),
+                    f"runtime source state {label} dry stdout",
+                )
+                rust_runtime = self.rust.runtime_root(run_id)
+                reference_runtime = self.reference.runtime_root(run_id)
+                rust_report = (rust_runtime / "reports" / "deploy.json").read_bytes()
+                reference_report = (
+                    reference_runtime / "reports" / "deploy.json"
+                ).read_bytes()
+                assert_safe_equal(
+                    self,
+                    normalize_dry_plan(
+                        json.loads(rust_report),
+                        sandbox=self.rust,
+                        binary=composer_binary(),
+                        rust_side=True,
+                        source_initial_claims=self.source_initial_claims,
+                        merged_stdout=False,
+                    ),
+                    normalize_dry_plan(
+                        json.loads(reference_report),
+                        sandbox=self.reference,
+                        binary=self.oracle,
+                        rust_side=False,
+                        source_initial_claims=self.source_initial_claims,
+                        merged_stdout=False,
+                    ),
+                    f"runtime source state {label} dry report",
+                )
+                assert_safe_equal(
+                    self,
+                    normalize_dry_manifest(
+                        json.loads((rust_runtime / "run-manifest.json").read_bytes()),
+                        sandbox=self.rust,
+                        report_bytes=rust_report,
+                        rust_side=True,
+                        source_runtime_claims=source_runtime_claims,
+                        neutral_runtime_claims=neutral_runtime_claims,
+                    ),
+                    normalize_dry_manifest(
+                        json.loads(
+                            (reference_runtime / "run-manifest.json").read_bytes()
+                        ),
+                        sandbox=self.reference,
+                        report_bytes=reference_report,
+                        rust_side=False,
+                        source_runtime_claims=source_runtime_claims,
+                        neutral_runtime_claims=neutral_runtime_claims,
+                    ),
+                    f"runtime source state {label} dry manifest",
+                )
+                rust_events = normalize_full_events(
+                    self.rust.events(), self.rust, composer_binary(), rust_side=True
+                )
+                reference_events = normalize_full_events(
+                    self.reference.events(),
+                    self.reference,
+                    self.oracle,
+                    rust_side=False,
+                )
+                assert_safe_equal(
+                    self,
+                    rust_events,
+                    reference_events,
+                    f"runtime source state {label} dry child order",
+                )
+                self.assertEqual(len(rust_events), 9)
+                self.assertEqual(
+                    runtime_files(rust_runtime), runtime_files(reference_runtime)
+                )
+
+        source_runtime_claims = [
+            self.source_runtime_fallback_claims[0],
+            self.source_runtime_fallback_claims[2],
+            self.source_runtime_fallback_claims[3],
+        ]
+        neutral_runtime_claims = [
+            NEUTRAL_RUNTIME_SOURCE_FALLBACK_CLAIMS[0],
+            NEUTRAL_RUNTIME_SOURCE_FALLBACK_CLAIMS[2],
+            NEUTRAL_RUNTIME_SOURCE_FALLBACK_CLAIMS[3],
+            RUNTIME_PATH_CLAIM,
+        ]
+        for sandbox in (self.rust, self.reference):
+            sandbox.reset_observations()
+            sandbox.environment["COMPOSER_DEPLOY_INITIAL_SOURCE_DIRTY"] = "1"
+            sandbox.environment["COMPOSER_DEPLOY_INITIAL_SOURCE_DETACHED"] = "1"
+
+        early_run_id = "deploy-cli-runtime-source-state-dirty-detached-early-differential"
+        rust_early = self.rust.run_deploy(
+            early_run_id,
+            binary=composer_binary(),
+            configured=False,
+        )
+        reference_early = self.reference.run_deploy(
+            early_run_id,
+            binary=self.oracle,
+            configured=False,
+        )
+        self.assertEqual((rust_early.returncode, reference_early.returncode), (1, 1))
+        self.assertEqual((rust_early.stdout, reference_early.stdout), ("", ""))
+        rust_early_runtime = self.rust.runtime_root(early_run_id)
+        reference_early_runtime = self.reference.runtime_root(early_run_id)
+        rust_early_report = (
+            rust_early_runtime / "reports" / "deploy.json"
+        ).read_bytes()
+        reference_early_report = (
+            reference_early_runtime / "reports" / "deploy.json"
+        ).read_bytes()
+        missing_selector_error = (
+            "real deploy requires --target-theme-id or --target-theme-name"
+        )
+        assert_safe_equal(
+            self,
+            normalize_early_failure_report(
+                json.loads(rust_early_report),
+                sandbox=self.rust,
+                binary=composer_binary(),
+                rust_side=True,
+                expected_phase="target-identity-validation",
+                expected_rust_error=missing_selector_error,
+                source_runtime_claims=source_runtime_claims,
+                neutral_runtime_claims=neutral_runtime_claims,
+            ),
+            normalize_early_failure_report(
+                json.loads(reference_early_report),
+                sandbox=self.reference,
+                binary=self.oracle,
+                rust_side=False,
+                expected_phase="target-identity-validation",
+                expected_rust_error=missing_selector_error,
+                source_runtime_claims=source_runtime_claims,
+                neutral_runtime_claims=neutral_runtime_claims,
+            ),
+            "runtime dirty detached early report",
+        )
+        assert_safe_equal(
+            self,
+            normalize_early_failure_manifest(
+                json.loads((rust_early_runtime / "run-manifest.json").read_bytes()),
+                sandbox=self.rust,
+                report_bytes=rust_early_report,
+                rust_side=True,
+                expected_rust_error=missing_selector_error,
+                source_runtime_claims=source_runtime_claims,
+                neutral_runtime_claims=neutral_runtime_claims,
+            ),
+            normalize_early_failure_manifest(
+                json.loads(
+                    (reference_early_runtime / "run-manifest.json").read_bytes()
+                ),
+                sandbox=self.reference,
+                report_bytes=reference_early_report,
+                rust_side=False,
+                expected_rust_error=missing_selector_error,
+                source_runtime_claims=source_runtime_claims,
+                neutral_runtime_claims=neutral_runtime_claims,
+            ),
+            "runtime dirty detached early manifest",
+        )
+        rust_early_events = normalize_full_events(
+            self.rust.events(), self.rust, composer_binary(), rust_side=True
+        )
+        reference_early_events = normalize_full_events(
+            self.reference.events(), self.reference, self.oracle, rust_side=False
+        )
+        assert_safe_equal(
+            self,
+            rust_early_events,
+            reference_early_events,
+            "runtime dirty detached early child order",
+        )
+        self.assertEqual(len(rust_early_events), 9)
+        self.assertEqual(
+            runtime_files(rust_early_runtime), runtime_files(reference_early_runtime)
+        )
+
+        for sandbox in (self.rust, self.reference):
+            sandbox.reset_observations()
+        executor_run_id = (
+            "deploy-cli-runtime-source-state-dirty-detached-executor-differential"
+        )
+        rust_executor = self.rust.run_deploy(
+            executor_run_id,
+            binary=composer_binary(),
+            json_output=True,
+        )
+        reference_executor = self.reference.run_deploy(
+            executor_run_id,
+            binary=self.oracle,
+            json_output=True,
+        )
+        self.assertEqual(
+            (rust_executor.returncode, reference_executor.returncode), (0, 0)
+        )
+        assert_safe_equal(
+            self,
+            normalize_full_report(
+                json.loads(rust_executor.stdout),
+                sandbox=self.rust,
+                binary=composer_binary(),
+                rust_side=True,
+                source_initial_claims=self.source_initial_claims,
+                source_passed_claims=self.source_passed_claims,
+                merged_stdout=True,
+            ),
+            normalize_full_report(
+                json.loads(reference_executor.stdout),
+                sandbox=self.reference,
+                binary=self.oracle,
+                rust_side=False,
+                source_initial_claims=self.source_initial_claims,
+                source_passed_claims=self.source_passed_claims,
+                merged_stdout=True,
+            ),
+            "runtime dirty detached executor stdout",
+        )
+        rust_executor_runtime = self.rust.runtime_root(executor_run_id)
+        reference_executor_runtime = self.reference.runtime_root(executor_run_id)
+        rust_executor_report = (
+            rust_executor_runtime / "reports" / "deploy.json"
+        ).read_bytes()
+        reference_executor_report = (
+            reference_executor_runtime / "reports" / "deploy.json"
+        ).read_bytes()
+        assert_safe_equal(
+            self,
+            normalize_full_report(
+                json.loads(rust_executor_report),
+                sandbox=self.rust,
+                binary=composer_binary(),
+                rust_side=True,
+                source_initial_claims=self.source_initial_claims,
+                source_passed_claims=self.source_passed_claims,
+                merged_stdout=False,
+            ),
+            normalize_full_report(
+                json.loads(reference_executor_report),
+                sandbox=self.reference,
+                binary=self.oracle,
+                rust_side=False,
+                source_initial_claims=self.source_initial_claims,
+                source_passed_claims=self.source_passed_claims,
+                merged_stdout=False,
+            ),
+            "runtime dirty detached executor report",
+        )
+        assert_safe_equal(
+            self,
+            normalize_execution_manifest(
+                json.loads(
+                    (rust_executor_runtime / "run-manifest.json").read_bytes()
+                ),
+                sandbox=self.rust,
+                report_bytes=rust_executor_report,
+                rust_side=True,
+                source_passed_claims=self.source_passed_claims,
+            ),
+            normalize_execution_manifest(
+                json.loads(
+                    (reference_executor_runtime / "run-manifest.json").read_bytes()
+                ),
+                sandbox=self.reference,
+                report_bytes=reference_executor_report,
+                rust_side=False,
+                source_passed_claims=self.source_passed_claims,
+            ),
+            "runtime dirty detached executor manifest",
+        )
+        rust_executor_events = normalize_full_events(
+            self.rust.events(), self.rust, composer_binary(), rust_side=True
+        )
+        reference_executor_events = normalize_full_events(
+            self.reference.events(), self.reference, self.oracle, rust_side=False
+        )
+        assert_safe_equal(
+            self,
+            rust_executor_events,
+            reference_executor_events,
+            "runtime dirty detached executor child order",
+        )
+        self.assertEqual(len(rust_executor_events), 126)
+        self.assertEqual(
+            runtime_files(rust_executor_runtime),
+            runtime_files(reference_executor_runtime),
+        )
+        for report in (
+            json.loads(rust_executor_report),
+            json.loads(reference_executor_report),
+        ):
+            self.assertTrue(
+                all(
+                    claim not in report["cannot_claim"]
+                    for claim in source_runtime_claims[1:]
+                )
+            )
 
     def test_target_list_failure_exit_report_and_child_stop_order_match(self) -> None:
         run_id = "deploy-cli-target-list-failure-differential"

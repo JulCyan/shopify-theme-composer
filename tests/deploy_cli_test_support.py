@@ -308,9 +308,21 @@ exit_status = 0
 if command == ["rev-parse", "HEAD"]:
     output = (connected_head if command_root == connected_root else source_head) + "\n"
 elif command == ["status", "--porcelain"]:
-    output = ""
+    output = (
+        " M synthetic-runtime-source-state\n"
+        if call == 2
+        and os.environ.get("COMPOSER_DEPLOY_INITIAL_SOURCE_DIRTY") == "1"
+        else ""
+    )
 elif command == ["symbolic-ref", "--quiet", "HEAD"]:
-    output = "refs/heads/" + source_branch + "\n"
+    if (
+        call == 3
+        and os.environ.get("COMPOSER_DEPLOY_INITIAL_SOURCE_DETACHED") == "1"
+    ):
+        output = ""
+        exit_status = 1
+    else:
+        output = "refs/heads/" + source_branch + "\n"
 elif command == ["branch", "--show-current"]:
     output = (deploy_branch if command_root == connected_root else source_branch) + "\n"
 elif command[:2] == ["fetch", "origin"]:
