@@ -574,6 +574,64 @@ fn sync_result_requires_complete_canonical_l0_d0_m0_before_next_step() {
 }
 
 #[test]
+fn malformed_nonempty_m0_discards_sync_success_evidence_and_stops_before_artifact_or_source_after()
+{
+    let mut adapter = FakeAdapter {
+        events: Vec::new(),
+        source_commits: VecDeque::from([Ok(SHA_A.to_owned())]),
+        validation: Some(Ok(())),
+        source_revalidations: VecDeque::new(),
+        artifact_validations: VecDeque::new(),
+        steps: VecDeque::from([(
+            ExecutionStepResult {
+                summary: "untrusted sync success summary".to_owned(),
+                evidence: Some(serde_json::json!({
+                    "sync_mode": "merge",
+                    "post_pull_validation": "passed"
+                })),
+                connected_head_before: Some(SHA_A.to_owned()),
+                remote_deploy_ref: Some(SHA_B.to_owned()),
+                deploy_ref: Some("malformed-nonempty-m0".to_owned()),
+                ..ExecutionStepResult::default()
+            },
+            None,
+        )]),
+    };
+
+    let outcome = execute_with_adapter(
+        plan(vec![
+            step(StepId::DeployBranchSync, false),
+            step(StepId::Artifact, false),
+        ]),
+        &mut adapter,
+    );
+
+    assert_eq!(
+        adapter.events,
+        [
+            "source-commit",
+            "validate-execution",
+            "step:deploy-branch-sync"
+        ]
+    );
+    assert_eq!(outcome.report.status, ExecutionStatus::Failed);
+    assert_eq!(outcome.report.steps[0].status, Some(StepStatus::Failed));
+    assert_eq!(outcome.report.steps[1].status, Some(StepStatus::Skipped));
+    assert_eq!(
+        outcome.report.steps[0].evidence,
+        Some(serde_json::json!({
+            "failure_phase": "result-identity",
+            "process_category": "validation"
+        }))
+    );
+    assert_eq!(outcome.report.source_commit_after, SHA_A);
+    let encoded = encode_struct(&outcome.report).expect("encode result-identity report");
+    assert!(!encoded.contains("sync_mode"));
+    assert!(!encoded.contains("post_pull_validation"));
+    assert!(!encoded.contains("untrusted sync success summary"));
+}
+
+#[test]
 fn successful_sync_rewrites_lineage_parent_and_readback_base_in_plan_and_report() {
     let mut lineage = step(StepId::ArtifactLineageMerge, false);
     lineage.command = vec![
@@ -709,6 +767,14 @@ fn artifact_missing_structured_result_preserves_only_allowlisted_result_evidence
 #[test]
 fn artifact_second_governance_failure_keeps_typed_prefix_and_stops_serially() {
     let report = artifact_report();
+    let mut returned_evidence = artifact_evidence(&report);
+    returned_evidence
+        .as_object_mut()
+        .expect("artifact evidence object")
+        .insert(
+            "arbitrary_child_field".to_owned(),
+            serde_json::Value::String("synthetic-secret-sentinel".to_owned()),
+        );
     let mut adapter = FakeAdapter {
         events: Vec::new(),
         source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_B.to_owned())]),
@@ -720,7 +786,7 @@ fn artifact_second_governance_failure_keeps_typed_prefix_and_stops_serially() {
         steps: VecDeque::from([(
             ExecutionStepResult {
                 summary: "Deploy artifact governance validated".to_owned(),
-                evidence: Some(artifact_evidence(&report)),
+                evidence: Some(returned_evidence),
                 artifact_report: Some(report.clone()),
                 ..ExecutionStepResult::default()
             },
@@ -756,6 +822,12 @@ fn artifact_second_governance_failure_keeps_typed_prefix_and_stops_serially() {
         .and_then(serde_json::Value::as_object)
         .expect("artifact failure evidence");
     assert_eq!(evidence.len(), 7);
+    for (key, value) in artifact_evidence(&report)
+        .as_object()
+        .expect("expected artifact evidence")
+    {
+        assert_eq!(evidence.get(key), Some(value), "key={key}");
+    }
     assert_eq!(
         evidence
             .get("failure_phase")
@@ -769,6 +841,11 @@ fn artifact_second_governance_failure_keeps_typed_prefix_and_stops_serially() {
         Some("validation")
     );
     assert_eq!(outcome.report.source_commit_after, SHA_B);
+    assert!(
+        !encode_struct(&outcome.report)
+            .expect("encode governance failure report")
+            .contains("synthetic-secret-sentinel")
+    );
 }
 
 #[test]
