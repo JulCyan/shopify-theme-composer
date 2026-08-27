@@ -27,6 +27,10 @@ use super::unicode15::{equal_fold_ascii_key, is_space, trim_space};
 pub const STAGE: &str = "Shopify Theme Composer deploy lineage";
 const CAPABILITY: &str = "deploy-lineage";
 const REPORT_NAME: &str = "deploy-lineage.json";
+const LINEAGE_TEMP_CLEANUP_LIMITATION: &str =
+    "lineage temporary-index cleanup outcome is not observable";
+const LINEAGE_ROLLBACK_LIMITATION: &str =
+    "lineage failure does not prove local Git state was rolled back";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LineageArguments {
@@ -737,9 +741,10 @@ pub fn run_deploy_lineage_arguments(
     })
     .map_err(display_error)?;
     let mut runtime = begun.run;
-    let cannot_claim = with_runtime_path_limitation(begun.provenance.cannot_claim);
+    let runtime_claims = with_runtime_path_limitation(begun.provenance.cannot_claim);
     let mut boundary = ProductionDirectLineageBoundary::default();
     let operation = execute_direct_lineage(&arguments, &mut boundary);
+    let cannot_claim = lineage_finish_cannot_claim(runtime_claims, &operation.report);
     let (trace, machine_json, result_error) = finalize_machine_output(
         &mut runtime,
         CAPABILITY,
@@ -2648,17 +2653,35 @@ fn append_lineage_failure_claims(report: &mut LineageReport, mutation: &LineageM
     for (observed, claim) in [
         (
             mutation.temporary_index_cleanup_unobserved,
-            "lineage temporary-index cleanup outcome is not observable",
+            LINEAGE_TEMP_CLEANUP_LIMITATION,
         ),
         (
             mutation.local_git_state_may_have_changed,
-            "lineage failure does not prove local Git state was rolled back",
+            LINEAGE_ROLLBACK_LIMITATION,
         ),
     ] {
         if observed && !claims.iter().any(|existing| existing == claim) {
             claims.push(claim.to_owned());
         }
     }
+}
+
+fn lineage_finish_cannot_claim(
+    mut runtime_claims: Vec<String>,
+    report: &LineageReport,
+) -> Vec<String> {
+    if let Some(report_claims) = report.cannot_claim.as_deref() {
+        for limitation in report_claims {
+            if matches!(
+                limitation.as_str(),
+                LINEAGE_TEMP_CLEANUP_LIMITATION | LINEAGE_ROLLBACK_LIMITATION
+            ) && !runtime_claims.iter().any(|existing| existing == limitation)
+            {
+                runtime_claims.push(limitation.clone());
+            }
+        }
+    }
+    runtime_claims
 }
 
 fn freeze_dist_tree(root: &Path) -> Result<InspectedThemeTree, DeployError> {
@@ -3319,6 +3342,36 @@ mod inspector_contract_tests {
             source_commit: SOURCE.to_owned(),
             artifact_root_sha256: root_hash.to_owned(),
         }
+    }
+
+    #[test]
+    fn lineage_runtime_claims_append_only_closed_report_limitations_in_first_order() {
+        let mut report = LineageReport::for_run(&lineage_options(
+            Path::new("/synthetic/project"),
+            &"a".repeat(64),
+        ));
+        report.cannot_claim = Some(vec![
+            "untrusted report limitation".to_owned(),
+            LINEAGE_ROLLBACK_LIMITATION.to_owned(),
+            LINEAGE_TEMP_CLEANUP_LIMITATION.to_owned(),
+            LINEAGE_ROLLBACK_LIMITATION.to_owned(),
+        ]);
+
+        assert_eq!(
+            lineage_finish_cannot_claim(
+                vec![
+                    "runtime provenance base".to_owned(),
+                    "runtime safety suffix".to_owned(),
+                ],
+                &report,
+            ),
+            [
+                "runtime provenance base",
+                "runtime safety suffix",
+                LINEAGE_ROLLBACK_LIMITATION,
+                LINEAGE_TEMP_CLEANUP_LIMITATION,
+            ]
+        );
     }
 
     #[test]

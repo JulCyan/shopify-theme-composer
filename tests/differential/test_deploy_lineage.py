@@ -31,6 +31,17 @@ RUN_ID = "lineage-differential"
 BRANCH = "deploy/dev/alpha-store"
 FIXED_EPOCH = "1700000000"
 TAINTED_IDENTITY = "synthetic-tainted-identity"
+REMOTE_STATE_LIMITATION = "Shopify remote state was not read back by this local run"
+RUNTIME_PATH_LIMITATION = (
+    "runtime path preflight does not bind subsequent directory creation or mutation "
+    "to the validated root"
+)
+LINEAGE_TEMP_CLEANUP_LIMITATION = (
+    "lineage temporary-index cleanup outcome is not observable"
+)
+LINEAGE_ROLLBACK_LIMITATION = (
+    "lineage failure does not prove local Git state was rolled back"
+)
 
 
 class LineageSandbox:
@@ -286,6 +297,17 @@ os.execv(os.environ["COMPOSER_REAL_GIT"], [os.environ["COMPOSER_REAL_GIT"], *arg
         )
         return json.loads(path.read_text(encoding="utf-8"))
 
+    def runtime_manifest(self) -> dict[str, object]:
+        path = (
+            self.root
+            / ".runtime"
+            / "deploy-lineage"
+            / STORE
+            / RUN_ID
+            / "run-manifest.json"
+        )
+        return json.loads(path.read_text(encoding="utf-8"))
+
     def _configure(self, root: Path, name: str, email: str) -> None:
         self._git(root, "config", "user.name", name)
         self._git(root, "config", "user.email", email)
@@ -399,12 +421,40 @@ class DeployLineageDifferentialTests(unittest.TestCase):
 
     def test_tainted_identity_stops_before_cross_child_argv(self) -> None:
         cases = {
-            "rev-list": (16, 17, 128, 16, "show"),
-            "ls-tree": (9, 10, 128, 9, "cat-file"),
-            "hash-object": (36, 37, 129, 36, "update-index"),
-            "artifact-write-tree": (45, 46, 128, 44, "commit-tree"),
-            "native-candidate": (77, 78, 128, 77, "ls-tree"),
-            "native-merge": (85, 86, 128, 85, "show"),
+            "rev-list": (16, 17, 128, 16, "show", []),
+            "ls-tree": (9, 10, 128, 9, "cat-file", []),
+            "hash-object": (
+                36,
+                37,
+                129,
+                36,
+                "update-index",
+                [LINEAGE_TEMP_CLEANUP_LIMITATION, LINEAGE_ROLLBACK_LIMITATION],
+            ),
+            "artifact-write-tree": (
+                45,
+                46,
+                128,
+                44,
+                "commit-tree",
+                [LINEAGE_TEMP_CLEANUP_LIMITATION, LINEAGE_ROLLBACK_LIMITATION],
+            ),
+            "native-candidate": (
+                77,
+                78,
+                128,
+                77,
+                "ls-tree",
+                [LINEAGE_TEMP_CLEANUP_LIMITATION, LINEAGE_ROLLBACK_LIMITATION],
+            ),
+            "native-merge": (
+                85,
+                86,
+                128,
+                85,
+                "show",
+                [LINEAGE_TEMP_CLEANUP_LIMITATION, LINEAGE_ROLLBACK_LIMITATION],
+            ),
         }
         for stage, (
             rust_count,
@@ -412,6 +462,7 @@ class DeployLineageDifferentialTests(unittest.TestCase):
             go_exit,
             injection_call,
             consumer_command,
+            expected_runtime_tail,
         ) in cases.items():
             with self.subTest(stage=stage):
                 rust_sandbox = LineageSandbox(
@@ -462,6 +513,16 @@ class DeployLineageDifferentialTests(unittest.TestCase):
                     assert_tainted_identity_absent_from_rust_outputs(
                         rust,
                         rust_sandbox.root / ".runtime",
+                    )
+                    rust_manifest = rust_sandbox.runtime_manifest()
+                    self.assertEqual(rust_manifest.get("status"), "failed")
+                    self.assertEqual(
+                        rust_manifest.get("cannot_claim"),
+                        [
+                            REMOTE_STATE_LIMITATION,
+                            RUNTIME_PATH_LIMITATION,
+                            *expected_runtime_tail,
+                        ],
                     )
                 finally:
                     rust_sandbox.close()
