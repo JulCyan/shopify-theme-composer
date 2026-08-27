@@ -113,6 +113,15 @@ NEUTRAL_PASSED_CLAIMS = [
     "governed readback Git blob lookup has no internal timeout or cancellation context",
     "readback temporary-directory cleanup outcome is not observable",
 ]
+NO_CONTENT_LIMITATION = (
+    "this deploy changed no theme-tree content and does not prove a Shopify "
+    "Connector content write"
+)
+NEUTRAL_NO_CONTENT_PASSED_CLAIMS = [
+    NEUTRAL_PASSED_CLAIMS[0],
+    NO_CONTENT_LIMITATION,
+    *NEUTRAL_PASSED_CLAIMS[1:],
+]
 NEUTRAL_LIVE_PASSED_CLAIMS = [
     "Shopify theme publish has not been executed",
     NEUTRAL_FIXED_STORE_CLAIM,
@@ -236,6 +245,17 @@ class DeployCliDifferentialTests(unittest.TestCase):
             main_source
         )
         self.source_live_passed_claims = self.source_passed_claims[1:]
+        source_no_content_claim = extract_source_string_constant(
+            workflow_source,
+            "noContentDeliveryCannotClaim",
+        )
+        self.source_no_content_passed_claims = [
+            self.source_passed_claims[0],
+            source_no_content_claim,
+            *self.source_passed_claims[1:],
+        ]
+        if len(self.source_no_content_passed_claims) != 5:
+            self.fail("audited source no-content Cannot Claim count drifted")
         if len(self.source_live_passed_claims) != 3:
             self.fail("audited source Live passed Cannot Claim count drifted")
         self.source_push_incomplete_claims = extract_source_claim_function(
@@ -505,6 +525,140 @@ class DeployCliDifferentialTests(unittest.TestCase):
         )
         self.assertEqual(len(rust_events), 126)
         self.assertEqual(runtime_files(rust_runtime), runtime_files(reference_runtime))
+
+    def test_no_content_delivery_passes_with_exact_claim_and_child_order(self) -> None:
+        run_id = "deploy-cli-no-content-differential"
+        for sandbox in (self.rust, self.reference):
+            sandbox.environment["COMPOSER_DEPLOY_NO_CONTENT"] = "1"
+
+        rust = self.rust.run_deploy(
+            run_id,
+            binary=composer_binary(),
+            json_output=True,
+        )
+        reference = self.reference.run_deploy(
+            run_id,
+            binary=self.oracle,
+            json_output=True,
+        )
+
+        self.assertEqual((rust.returncode, reference.returncode), (0, 0))
+        self.assertEqual((rust.stderr, reference.stderr), ("", ""))
+        assert_safe_equal(
+            self,
+            normalize_full_report(
+                json.loads(rust.stdout),
+                sandbox=self.rust,
+                binary=composer_binary(),
+                rust_side=True,
+                source_initial_claims=self.source_initial_claims,
+                source_passed_claims=self.source_no_content_passed_claims,
+                neutral_passed_claims=NEUTRAL_NO_CONTENT_PASSED_CLAIMS,
+                fixed_claim_index=3,
+                deploy_delta_path_count=0,
+                merged_stdout=True,
+            ),
+            normalize_full_report(
+                json.loads(reference.stdout),
+                sandbox=self.reference,
+                binary=self.oracle,
+                rust_side=False,
+                source_initial_claims=self.source_initial_claims,
+                source_passed_claims=self.source_no_content_passed_claims,
+                neutral_passed_claims=NEUTRAL_NO_CONTENT_PASSED_CLAIMS,
+                fixed_claim_index=3,
+                deploy_delta_path_count=0,
+                merged_stdout=True,
+            ),
+            "no-content merged report",
+        )
+
+        rust_runtime = self.rust.runtime_root(run_id)
+        reference_runtime = self.reference.runtime_root(run_id)
+        rust_report = (rust_runtime / "reports" / "deploy.json").read_bytes()
+        reference_report = (
+            reference_runtime / "reports" / "deploy.json"
+        ).read_bytes()
+        rust_report_value = json.loads(rust_report)
+        reference_report_value = json.loads(reference_report)
+        assert_safe_equal(
+            self,
+            normalize_full_report(
+                rust_report_value,
+                sandbox=self.rust,
+                binary=composer_binary(),
+                rust_side=True,
+                source_initial_claims=self.source_initial_claims,
+                source_passed_claims=self.source_no_content_passed_claims,
+                neutral_passed_claims=NEUTRAL_NO_CONTENT_PASSED_CLAIMS,
+                fixed_claim_index=3,
+                deploy_delta_path_count=0,
+                merged_stdout=False,
+            ),
+            normalize_full_report(
+                reference_report_value,
+                sandbox=self.reference,
+                binary=self.oracle,
+                rust_side=False,
+                source_initial_claims=self.source_initial_claims,
+                source_passed_claims=self.source_no_content_passed_claims,
+                neutral_passed_claims=NEUTRAL_NO_CONTENT_PASSED_CLAIMS,
+                fixed_claim_index=3,
+                deploy_delta_path_count=0,
+                merged_stdout=False,
+            ),
+            "no-content persisted report",
+        )
+        for report in (rust_report_value, reference_report_value):
+            push = next(step for step in report["steps"] if step["id"] == "push")
+            self.assertFalse(push["evidence"]["deploy_content_changed"])
+            self.assertEqual(push["evidence"]["deploy_delta_paths"], [])
+
+        assert_safe_equal(
+            self,
+            normalize_execution_manifest(
+                json.loads((rust_runtime / "run-manifest.json").read_bytes()),
+                sandbox=self.rust,
+                report_bytes=rust_report,
+                rust_side=True,
+                source_passed_claims=self.source_no_content_passed_claims,
+                neutral_passed_claims=NEUTRAL_NO_CONTENT_PASSED_CLAIMS,
+                fixed_claim_index=3,
+            ),
+            normalize_execution_manifest(
+                json.loads(
+                    (reference_runtime / "run-manifest.json").read_bytes()
+                ),
+                sandbox=self.reference,
+                report_bytes=reference_report,
+                rust_side=False,
+                source_passed_claims=self.source_no_content_passed_claims,
+                neutral_passed_claims=NEUTRAL_NO_CONTENT_PASSED_CLAIMS,
+                fixed_claim_index=3,
+            ),
+            "no-content runtime manifest",
+        )
+
+        rust_events = normalize_full_events(
+            self.rust.events(), self.rust, composer_binary(), rust_side=True
+        )
+        reference_events = normalize_full_events(
+            self.reference.events(), self.reference, self.oracle, rust_side=False
+        )
+        assert_safe_equal(self, rust_events, reference_events, "no-content child order")
+        self.assertEqual(len(rust_events), 126)
+        self.assertEqual(runtime_files(rust_runtime), runtime_files(reference_runtime))
+        self.assertTrue(all("publish" not in event.get("argv", []) for event in rust_events))
+
+        rust_inventory = artifact_inventory(self.rust.root / "dist" / "alpha-store")
+        reference_inventory = artifact_inventory(
+            self.reference.root / "dist" / "alpha-store"
+        )
+        self.assertEqual(rust_inventory, reference_inventory)
+        self.assertEqual(
+            artifact_root_sha256(rust_inventory),
+            artifact_root_sha256(reference_inventory),
+        )
 
     def test_live_pre_delivery_remains_unpublished_and_matches_closed_evidence(self) -> None:
         run_id = "deploy-cli-live-pre-differential"
@@ -2087,6 +2241,19 @@ def extract_source_runtime_fallback_claims(source: str) -> list[str]:
     return values
 
 
+def extract_source_string_constant(source: str, name: str) -> str:
+    matches = re.findall(
+        rf"\b{re.escape(name)}\s*=\s*(?P<value>\"(?:\\.|[^\"\\])*\")",
+        source,
+    )
+    if len(matches) != 1:
+        raise AssertionError("audited source string constant locator drifted")
+    value = decode_go_quoted(matches[0])
+    if not value:
+        raise AssertionError("audited source string constant is empty")
+    return value
+
+
 def extract_source_passed_claims(source: str) -> list[str]:
     passed = re.search(
         r"report\.Status = StatusPassed\s*"
@@ -2795,6 +2962,9 @@ def normalize_full_report(
     source_passed_claims: list[str],
     merged_stdout: bool,
     live_pre: bool = False,
+    neutral_passed_claims: list[str] | None = None,
+    fixed_claim_index: int | None = None,
+    deploy_delta_path_count: int = 1,
 ) -> dict[str, object]:
     normalized = copy.deepcopy(value)
     evidence_finalize = normalized.pop("evidence_finalize", None)
@@ -2858,14 +3028,20 @@ def normalize_full_report(
     else:
         normalized["stage"] = "Shopify Theme Composer deploy execution"
 
+    expected_neutral_claims = neutral_passed_claims or (
+        NEUTRAL_LIVE_PASSED_CLAIMS if live_pre else NEUTRAL_PASSED_CLAIMS
+    )
+    expected_fixed_index = (
+        fixed_claim_index
+        if fixed_claim_index is not None
+        else (1 if live_pre else 2)
+    )
     normalized["cannot_claim"] = normalize_claim_vector(
         normalized.get("cannot_claim"),
         rust_side=rust_side,
         source_claims=source_passed_claims,
-        neutral_claims=(
-            NEUTRAL_LIVE_PASSED_CLAIMS if live_pre else NEUTRAL_PASSED_CLAIMS
-        ),
-        fixed_index=1 if live_pre else 2,
+        neutral_claims=expected_neutral_claims,
+        fixed_index=expected_fixed_index,
     )
 
     steps = normalized.get("steps")
@@ -2916,7 +3092,7 @@ def normalize_full_report(
         if "output" in push:
             raise AssertionError("Rust push evidence exposed child output")
         if (
-            push.get("deploy_delta_path_count") != 1
+            push.get("deploy_delta_path_count") != deploy_delta_path_count
             or push.get("deploy_delta_paths_withheld") is not False
         ):
             raise AssertionError("Rust push safe delta projection drifted")
@@ -2936,7 +3112,7 @@ def normalize_full_report(
         if "output" not in push:
             raise AssertionError("source push child-output field shape drifted")
         push.pop("output")
-        push["deploy_delta_path_count"] = 1
+        push["deploy_delta_path_count"] = deploy_delta_path_count
         push["deploy_delta_paths_withheld"] = False
 
     if live_pre:

@@ -413,7 +413,12 @@ elif command[:3] == ["show", "-s", "--format=%P"]:
 elif command == ["rev-parse", connected_head + "^{tree}"] or command == ["rev-parse", artifact_commit + "^{tree}"]:
     output = tree_id + "\n"
 elif command[:4] == ["diff", "--no-renames", "--name-only", "-z"]:
-    output = b"layout/theme.liquid\0"
+    output = (
+        b""
+        if os.environ.get("COMPOSER_DEPLOY_NO_CONTENT") == "1"
+        and command[4:6] == [connected_head, connected_head]
+        else b"layout/theme.liquid\0"
+    )
 elif command == ["diff", "--name-only", "--diff-filter=U", "-z"]:
     output = b""
 elif command[:1] == ["push"]:

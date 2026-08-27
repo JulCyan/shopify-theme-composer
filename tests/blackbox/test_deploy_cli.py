@@ -46,6 +46,24 @@ ARTIFACT_RUNTIME_REJECTION_CLAIMS = [
     "runtime manifest and artifact validation symlink preflight does not bind subsequent file reads",
     "runtime step report final read is not identity-bound to prior artifact validation",
 ]
+NO_CONTENT_CLAIM = (
+    "this deploy changed no theme-tree content and does not prove a Shopify "
+    "Connector content write"
+)
+NO_CONTENT_PASSED_CLAIMS = [
+    "Theme Check was not requested and the deploy merge cannot be claimed as Theme Check passed",
+    NO_CONTENT_CLAIM,
+    "Shopify theme publish has not been executed",
+    "all configured store rollouts have not been completed",
+    "Shopify connected branch is operator-declared and not independently read from Shopify",
+    "OpenSpec-native evidence finalization has not been completed",
+    RUNTIME_PATH_CLAIM,
+    "connected origin identity samples do not bind subsequent Git network children",
+    "runtime manifest and artifact validation symlink preflight does not bind subsequent file reads",
+    "runtime step report final read is not identity-bound to prior artifact validation",
+    "governed readback Git blob lookup has no internal timeout or cancellation context",
+    "readback temporary-directory cleanup outcome is not observable",
+]
 
 
 def runtime_source_state_claims(*, dirty: bool, detached: bool) -> list[str]:
@@ -623,6 +641,47 @@ class DeployBlackBoxTests(unittest.TestCase):
                 completed,
                 sentinel,
             )
+
+    def test_no_content_delivery_still_pushes_and_reads_back_with_exact_limitation(self) -> None:
+        self.sandbox.environment["COMPOSER_DEPLOY_NO_CONTENT"] = "1"
+
+        completed = self.sandbox.run_deploy(
+            "python-no-content",
+            json_output=True,
+        )
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        report = self.sandbox.report("python-no-content")
+        self.assertEqual(report["status"], "passed")
+        self.assertEqual(report["deployment_status"], "readback_verified")
+        push = next(step for step in report["steps"] if step["id"] == "push")
+        self.assertEqual(push["status"], "passed")
+        self.assertFalse(push["evidence"]["deploy_content_changed"])
+        self.assertEqual(push["evidence"]["deploy_delta_path_count"], 0)
+        self.assertEqual(push["evidence"]["deploy_delta_paths"], [])
+        self.assertFalse(push["evidence"]["deploy_delta_paths_withheld"])
+        self.assertEqual(report["cannot_claim"], NO_CONTENT_PASSED_CLAIMS)
+
+        runtime = self.sandbox.runtime_root("python-no-content")
+        manifest = json.loads((runtime / "run-manifest.json").read_bytes())
+        self.assertEqual(manifest["status"], "succeeded")
+        self.assertEqual(manifest["cannot_claim"], NO_CONTENT_PASSED_CLAIMS)
+
+        events = self.sandbox.events()
+        self.assertEqual(len(events), 126)
+        self.assertEqual(
+            sum(event["tool"] == "git" and "push" in event["argv"] for event in events),
+            1,
+        )
+        self.assertEqual(
+            sum(
+                event["tool"] == "shopify"
+                and event["argv"][:2] == ["theme", "pull"]
+                for event in events
+            ),
+            1,
+        )
+        self.assertTrue(all("publish" not in event["argv"] for event in events))
 
     def test_eventual_readback_retries_mismatch_then_completes_without_stopping(self) -> None:
         self.sandbox.environment["COMPOSER_DEPLOY_PULL_SCENARIO"] = "eventual"
