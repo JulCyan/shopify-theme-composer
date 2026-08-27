@@ -2689,7 +2689,11 @@ class DeployCliDifferentialTests(unittest.TestCase):
         self.assertFalse((self.reference.root / "dist" / "alpha-store").exists())
 
     def test_ambiguous_push_failure_report_artifact_and_order_match(self) -> None:
-        for scenario in ("post-push-mismatch", "post-push-unavailable"):
+        for scenario in (
+            "post-push-confirmed",
+            "post-push-mismatch",
+            "post-push-unavailable",
+        ):
             with self.subTest(scenario=scenario):
                 rust_sandbox = DeploySandbox()
                 reference_sandbox = DeploySandbox(

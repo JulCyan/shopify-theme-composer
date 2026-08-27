@@ -111,7 +111,7 @@ Execution先以source-compatible non-interactive askpass/SSH/editor env和bounde
 
 RunStep已返回success但high-level发现nonempty M0对应三SHA不完整时，source直接失败且不把returned success evidence写入report step；本项目只添加closed failure diagnostics，不能把memory中已有的full sync evidence误当作已批准证据。该分支仍保持SourceCommit after=0。
 
-Push argv始终含`git -C <connected-root> push origin <sha>:refs/heads/<branch>`，即使process cwd是project root也不能省略`-C`。Ambiguous分类忠实使用direct `*exec.ExitError` type assertion：ordinary nonzero与post-spawn CommandContext kill会做15秒WithoutCancel readback；start/pre-spawn cancel/`exec.ErrWaitDelay`返回empty StepResult且readback0。这里不能用`errors.As`或统一timeout概念扩大/缩小远程观察。
+Push argv始终含`git -C <connected-root> push origin <sha>:refs/heads/<branch>`，即使process cwd是project root也不能省略`-C`。Ambiguous分类忠实使用direct `*exec.ExitError` type assertion：ordinary nonzero与post-spawn CommandContext kill会做15秒WithoutCancel readback；start/pre-spawn cancel/`exec.ErrWaitDelay`返回empty StepResult且readback0。这里不能用`errors.As`或统一timeout概念扩大/缩小远程观察。若ambiguous readback确认exact deploy merge，report保留`pushed_ref`与`deployment_status=pushed`事实，但push step仍failed、整体仍incomplete并停止进入Shopify readback；“远端出现SHA”不能替代完整readback。
 
 Push前ancestor与delta也不是generic Git abstraction：两者使用executor-context CombinedOutput、exact merge-base/diff argv且位于remote preflight→binding→delta→origin sample的固定序列；delta success stderr会进入raw NUL parser，再由safe projection隔离。不能用Git library或Output改变该observable boundary。
 

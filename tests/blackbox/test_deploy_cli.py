@@ -46,6 +46,18 @@ ARTIFACT_RUNTIME_REJECTION_CLAIMS = [
     "runtime manifest and artifact validation symlink preflight does not bind subsequent file reads",
     "runtime step report final read is not identity-bound to prior artifact validation",
 ]
+PUSH_VERIFICATION_INCOMPLETE_CLAIMS = [
+    "deploy branch push final verification is incomplete",
+    "Shopify Connector readback has not been completed",
+    "Shopify theme publish has not been executed",
+    "all configured store rollouts have not been completed",
+    "Shopify connected branch is operator-declared and not independently read from Shopify",
+    "OpenSpec-native evidence finalization has not been completed",
+    RUNTIME_PATH_CLAIM,
+    "connected origin identity samples do not bind subsequent Git network children",
+    "runtime manifest and artifact validation symlink preflight does not bind subsequent file reads",
+    "runtime step report final read is not identity-bound to prior artifact validation",
+]
 NO_CONTENT_CLAIM = (
     "this deploy changed no theme-tree content and does not prove a Shopify "
     "Connector content write"
@@ -1210,13 +1222,20 @@ class DeployBlackBoxTests(unittest.TestCase):
         )
 
     def test_push_exit_23_keeps_ambiguous_fact_after_immediate_remote_readback(self) -> None:
-        for scenario, expected_binding, expected_remote in [
+        for scenario, expected_binding, expected_remote, expected_deployment in [
+            (
+                "post-push-confirmed",
+                "deploy_merge_confirmed",
+                CONNECTED_HEAD,
+                "pushed",
+            ),
             (
                 "post-push-mismatch",
                 "deploy_merge_not_confirmed",
                 "f" * 40,
+                "failed",
             ),
-            ("post-push-unavailable", "readback_failed", None),
+            ("post-push-unavailable", "readback_failed", None, "failed"),
         ]:
             with self.subTest(scenario=scenario):
                 sandbox = DeploySandbox()
@@ -1234,7 +1253,19 @@ class DeployBlackBoxTests(unittest.TestCase):
                     report = sandbox.report(f"python-{scenario}")
                     push = next(step for step in report["steps"] if step["id"] == "push")
                     self.assertEqual(report["status"], "incomplete")
-                    self.assertEqual(report["deployment_status"], "failed")
+                    self.assertEqual(
+                        report["deployment_status"], expected_deployment
+                    )
+                    if expected_deployment == "pushed":
+                        self.assertEqual(
+                            report["pushed_ref"], f"origin/{DEPLOY_BRANCH}"
+                        )
+                    else:
+                        self.assertNotIn("pushed_ref", report)
+                    self.assertEqual(
+                        report["cannot_claim"],
+                        PUSH_VERIFICATION_INCOMPLETE_CLAIMS,
+                    )
                     self.assertEqual(push["status"], "failed")
                     evidence = push["evidence"]
                     self.assertEqual(evidence["exit_status"], 23)
@@ -1288,6 +1319,17 @@ class DeployBlackBoxTests(unittest.TestCase):
                             and event["argv"][:2] == ["theme", "pull"]
                             for event in events
                         )
+                    )
+                    manifest = json.loads(
+                        (
+                            sandbox.runtime_root(f"python-{scenario}")
+                            / "run-manifest.json"
+                        ).read_bytes()
+                    )
+                    self.assertEqual(manifest["status"], "failed")
+                    self.assertEqual(
+                        manifest["cannot_claim"],
+                        PUSH_VERIFICATION_INCOMPLETE_CLAIMS,
                     )
                     sandbox.assert_sentinel_absent(
                         self,

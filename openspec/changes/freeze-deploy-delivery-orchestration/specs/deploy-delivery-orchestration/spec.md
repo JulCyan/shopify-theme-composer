@@ -795,6 +795,11 @@ Status projection使用下列closed matrix，不能由实现用一个泛化succe
 - **WHEN** execute处理结果
 - **THEN** 每个direct ExitError都exact一次15秒WithoutCancel remote-ref readback并按三种结果记录confirmed/not-confirmed/readback-failed；start/pre-spawn cancel/ErrWaitDelay为empty StepResult、readback0。所有case保持incomplete且不误报完整交付；uniform-any-error-readback、uniform-no-readback、timeout-as-ambiguous或post-spawn-cancel-zero-readback mutants失败
 
+#### Scenario: ambiguous push被remote ref确认仍不升级完整交付
+- **GIVEN** exact non-force push child以positive exit失败，但紧随其后的exact remote-ref readback等于governed deploy merge
+- **WHEN** execution生成push failure report与runtime manifest
+- **THEN** top-level保留child exit，`pushed_ref`存在且deployment=`pushed`，但push step=`failed`、readback=`skipped`、overall=`incomplete`；Cannot Claim使用push-verification-incomplete ordered base并只追加实际发生的conditional limitations。实现不得删除已确认pushed事实，也不得继续Shopify pull、升级readback_verified/passed或声称Publish/Live
+
 #### Scenario: local failure remains failed
 - **GIVEN** target尚未解析或artifact governance在任何remote command前失败
 - **WHEN** execute停止
