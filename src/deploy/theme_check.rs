@@ -1,11 +1,15 @@
 //! Frozen Shopify Theme Check input and command contracts.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::io::{self, Cursor, Read};
 use std::path::{Component, Path, PathBuf};
 
+use serde::de::{self, IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 
 use crate::composition::tree::{
@@ -22,8 +26,9 @@ use super::readback::{
     FrozenDeployBindingOptions, GovernedReadbackGitRunner, SystemGovernedReadbackGitRunner,
     git_commit_path_bytes_if_exists_with_runner, validate_frozen_deploy_binding_with_runner,
 };
+use super::runtime::replace_lone_surrogate_escapes;
 use super::target::{TargetProcessContext, deploy_shopify_command};
-use super::unicode15::trim_space_bytes;
+use super::unicode15::{equal_fold_ascii_key, trim_space_bytes};
 
 pub const THEME_CHECK_CONFIG_FILESYSTEM_CANNOT_CLAIM: &str = "Theme Check config filesystem reads are not regular-file, identity-bound, or internally bounded";
 pub const THEME_CHECK_SNAPSHOT_CLEANUP_CANNOT_CLAIM: &str =
@@ -133,6 +138,891 @@ impl ThemeCheckProcessOutput {
             started,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeCheckSeverity {
+    Error,
+    Warning,
+    Info,
+}
+
+impl ThemeCheckSeverity {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warning => "warning",
+            Self::Info => "info",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "error" => Some(Self::Error),
+            "warning" => Some(Self::Warning),
+            "info" => Some(Self::Info),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub struct ThemeCheckOffense {
+    check: String,
+    severity: ThemeCheckSeverity,
+    start_row: i64,
+    start_column: i64,
+    end_row: i64,
+    end_column: i64,
+    message: String,
+    path: String,
+}
+
+impl ThemeCheckOffense {
+    pub fn check(&self) -> &str {
+        &self.check
+    }
+
+    pub const fn severity(&self) -> ThemeCheckSeverity {
+        self.severity
+    }
+
+    pub const fn start_row(&self) -> i64 {
+        self.start_row
+    }
+
+    pub const fn start_column(&self) -> i64 {
+        self.start_column
+    }
+
+    pub const fn end_row(&self) -> i64 {
+        self.end_row
+    }
+
+    pub const fn end_column(&self) -> i64 {
+        self.end_column
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+}
+
+impl fmt::Debug for ThemeCheckOffense {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ThemeCheckOffense")
+            .field("severity", &self.severity)
+            .field("start_row", &self.start_row)
+            .field("start_column", &self.start_column)
+            .field("end_row", &self.end_row)
+            .field("end_column", &self.end_column)
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ThemeCheckSnapshot {
+    root_sha256: Option<String>,
+    file_sha256: BTreeMap<String, String>,
+    errors: BTreeMap<String, Vec<ThemeCheckOffense>>,
+    warnings: BTreeMap<String, Vec<ThemeCheckOffense>>,
+    infos: BTreeMap<String, Vec<ThemeCheckOffense>>,
+}
+
+impl ThemeCheckSnapshot {
+    pub fn root_sha256(&self) -> Option<&str> {
+        self.root_sha256.as_deref()
+    }
+
+    pub fn file_sha256(&self, path: &str) -> Option<&str> {
+        self.file_sha256.get(path).map(String::as_str)
+    }
+
+    pub fn file_hashes(&self) -> &BTreeMap<String, String> {
+        &self.file_sha256
+    }
+
+    pub fn offenses(&self, path: &str, severity: ThemeCheckSeverity) -> &[ThemeCheckOffense] {
+        self.offenses_by_severity(severity)
+            .get(path)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    pub fn error_count(&self) -> i64 {
+        count_theme_check_offenses(&self.errors)
+    }
+
+    pub fn warning_count(&self) -> i64 {
+        count_theme_check_offenses(&self.warnings)
+    }
+
+    pub fn info_count(&self) -> i64 {
+        count_theme_check_offenses(&self.infos)
+    }
+
+    pub fn offense_file_count(&self) -> i64 {
+        let mut paths = BTreeSet::new();
+        for offenses in [&self.errors, &self.warnings, &self.infos] {
+            for (path, values) in offenses {
+                if !values.is_empty() {
+                    paths.insert(path);
+                }
+            }
+        }
+        i64::try_from(paths.len()).expect("source-platform file count fits i64")
+    }
+
+    fn offenses_by_severity(
+        &self,
+        severity: ThemeCheckSeverity,
+    ) -> &BTreeMap<String, Vec<ThemeCheckOffense>> {
+        match severity {
+            ThemeCheckSeverity::Error => &self.errors,
+            ThemeCheckSeverity::Warning => &self.warnings,
+            ThemeCheckSeverity::Info => &self.infos,
+        }
+    }
+}
+
+fn count_theme_check_offenses(input: &BTreeMap<String, Vec<ThemeCheckOffense>>) -> i64 {
+    input.values().fold(0i64, |total, offenses| {
+        total.wrapping_add(
+            i64::try_from(offenses.len()).expect("source-platform offense count fits i64"),
+        )
+    })
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ThemeCheckTextSummary {
+    pub inspected_files: i64,
+    pub offense_files: i64,
+    pub errors: i64,
+    pub warnings: i64,
+    pub infos: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ThemeCheckBlockingError {
+    pub path: String,
+    pub severity: ThemeCheckSeverity,
+    pub start_row: i64,
+    pub start_column: i64,
+    pub end_row: i64,
+    pub end_column: i64,
+}
+
+pub fn project_theme_check_blocking_error(
+    offense: &ThemeCheckOffense,
+) -> Option<ThemeCheckBlockingError> {
+    if offense.severity != ThemeCheckSeverity::Error {
+        return None;
+    }
+    Some(ThemeCheckBlockingError {
+        path: offense.path.clone(),
+        severity: offense.severity,
+        start_row: offense.start_row,
+        start_column: offense.start_column,
+        end_row: offense.end_row,
+        end_column: offense.end_column,
+    })
+}
+
+pub fn parse_theme_check_text_summary(
+    output: &[u8],
+) -> Result<ThemeCheckTextSummary, ThemeCheckError> {
+    const MARKER: &[u8] = b"Theme Check Summary.";
+    const NO_OFFENSES: &[u8] = b"with no offenses found.";
+
+    let text = normalize_theme_check_text_output(output);
+    if text
+        .windows(MARKER.len())
+        .filter(|value| *value == MARKER)
+        .count()
+        != 1
+    {
+        return Err(ThemeCheckError::new(
+            "text-summary-marker",
+            "Theme Check text output is missing its unique summary marker",
+        ));
+    }
+    let marker = text
+        .windows(MARKER.len())
+        .rposition(|value| value == MARKER)
+        .expect("unique marker was found");
+    let summary_text = &text[marker..];
+    let inspected = first_inspected_count(summary_text)
+        .and_then(parse_target_int)
+        .filter(|value| *value > 0)
+        .ok_or_else(|| {
+            ThemeCheckError::new(
+                "text-inspected",
+                "Theme Check text output did not prove positive inspected-file coverage",
+            )
+        })?;
+    let mut summary = ThemeCheckTextSummary {
+        inspected_files: inspected,
+        ..ThemeCheckTextSummary::default()
+    };
+    if contains_bytes(summary_text, NO_OFFENSES) {
+        if first_total_counts(summary_text).is_some() {
+            return Err(ThemeCheckError::new(
+                "text-total-conflict",
+                "Theme Check text summary contains conflicting offense totals",
+            ));
+        }
+        return Ok(summary);
+    }
+    let (total, offense_files) = first_total_counts(summary_text).ok_or_else(|| {
+        ThemeCheckError::new(
+            "text-total",
+            "Theme Check text summary is missing offense totals",
+        )
+    })?;
+    let total = parse_target_int(total)
+        .filter(|value| *value > 0)
+        .ok_or_else(|| {
+            ThemeCheckError::new(
+                "text-total",
+                "Theme Check text summary has an invalid offense total",
+            )
+        })?;
+    summary.offense_files = parse_target_int(offense_files)
+        .filter(|value| *value > 0 && *value <= inspected)
+        .ok_or_else(|| {
+            ThemeCheckError::new(
+                "text-offense-files",
+                "Theme Check text summary has an invalid offense-file count",
+            )
+        })?;
+    summary.errors = optional_severity_count(summary_text, b"error")?;
+    summary.warnings = optional_severity_count(summary_text, b"warning")?;
+    summary.infos = optional_severity_count(summary_text, b"info issue")?;
+    if summary
+        .errors
+        .wrapping_add(summary.warnings)
+        .wrapping_add(summary.infos)
+        != total
+    {
+        return Err(ThemeCheckError::new(
+            "text-severity-total",
+            "Theme Check text severity counts do not match total offenses",
+        ));
+    }
+    Ok(summary)
+}
+
+pub fn parse_theme_check_snapshot(
+    body: &[u8],
+    root: &Path,
+    inspection: &FrozenTree,
+) -> Result<ThemeCheckSnapshot, ThemeCheckError> {
+    let decoded = go_lossy_utf8(body);
+    let decoded = replace_lone_surrogate_escapes(&decoded);
+    let mut deserializer = serde_json::Deserializer::from_str(&decoded);
+    let files = Option::<Vec<Option<ThemeCheckJsonFile>>>::deserialize(&mut deserializer)
+        .map_err(|_| theme_check_json_decode_error())?;
+    deserializer
+        .end()
+        .map_err(|_| theme_check_json_decode_error())?;
+
+    let file_sha256 = inspection
+        .files
+        .iter()
+        .map(|file| (file.path.clone(), sha256_hex(&file.bytes)))
+        .collect::<BTreeMap<_, _>>();
+    let mut errors = BTreeMap::<String, Vec<ThemeCheckOffense>>::new();
+    let mut warnings = BTreeMap::<String, Vec<ThemeCheckOffense>>::new();
+    let mut infos = BTreeMap::<String, Vec<ThemeCheckOffense>>::new();
+    let mut seen = BTreeSet::new();
+
+    for file in files.unwrap_or_default() {
+        let file = file.unwrap_or_default();
+        let relative = normalize_theme_check_path(root, &file.path)?;
+        if !file_sha256.contains_key(&relative) {
+            return Err(ThemeCheckError::new(
+                "json-path-membership",
+                format!("Theme Check reported a path outside frozen theme files: {relative}"),
+            ));
+        }
+        if !seen.insert(relative.clone()) {
+            return Err(ThemeCheckError::new(
+                "json-path-duplicate",
+                format!("Theme Check reported a duplicate file result: {relative}"),
+            ));
+        }
+
+        let mut error_count = 0i64;
+        let mut warning_count = 0i64;
+        let mut info_count = 0i64;
+        for offense in file.offenses {
+            let offense = offense.into_offense(&relative)?;
+            match offense.severity {
+                ThemeCheckSeverity::Error => {
+                    error_count += 1;
+                    errors.entry(relative.clone()).or_default().push(offense);
+                }
+                ThemeCheckSeverity::Warning => {
+                    warning_count += 1;
+                    warnings.entry(relative.clone()).or_default().push(offense);
+                }
+                ThemeCheckSeverity::Info => {
+                    info_count += 1;
+                    infos.entry(relative.clone()).or_default().push(offense);
+                }
+            }
+        }
+        if error_count != file.error_count
+            || warning_count != file.warning_count
+            || info_count != file.info_count
+        {
+            return Err(ThemeCheckError::new(
+                "json-counters",
+                format!("Theme Check offense counters do not match payload for {relative}"),
+            ));
+        }
+    }
+
+    Ok(ThemeCheckSnapshot {
+        root_sha256: inspection.root_sha256.clone(),
+        file_sha256,
+        errors,
+        warnings,
+        infos,
+    })
+}
+
+pub fn validate_theme_check_run_consistency(
+    summary: &ThemeCheckTextSummary,
+    text_failure: Option<ThemeCheckProcessFailure>,
+    snapshot: &ThemeCheckSnapshot,
+    json_failure: Option<ThemeCheckProcessFailure>,
+) -> Result<(), ThemeCheckError> {
+    let errors = snapshot.error_count();
+    if summary.errors != errors
+        || summary.warnings != snapshot.warning_count()
+        || summary.infos != snapshot.info_count()
+    {
+        return Err(ThemeCheckError::new(
+            "consistency-severity",
+            "Theme Check text and JSON severity totals do not match",
+        ));
+    }
+    if summary.offense_files != snapshot.offense_file_count() {
+        return Err(ThemeCheckError::new(
+            "consistency-files",
+            "Theme Check text and JSON offense-file totals do not match",
+        ));
+    }
+    validate_theme_check_exit_consistency("text", text_failure, errors)?;
+    validate_theme_check_exit_consistency("JSON", json_failure, errors)
+}
+
+fn validate_theme_check_exit_consistency(
+    label: &str,
+    failure: Option<ThemeCheckProcessFailure>,
+    error_count: i64,
+) -> Result<(), ThemeCheckError> {
+    if error_count > 0 && failure != Some(ThemeCheckProcessFailure::Exit(Some(1))) {
+        return Err(ThemeCheckError::new(
+            "consistency-exit",
+            format!("Theme Check {label} exit status does not match {error_count} errors"),
+        ));
+    }
+    if error_count == 0 && failure.is_some() {
+        return Err(ThemeCheckError::new(
+            "consistency-exit",
+            format!("Theme Check {label} exited with failure but reported zero errors"),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct ThemeCheckJsonFile {
+    path: String,
+    offenses: Vec<ThemeCheckJsonOffense>,
+    error_count: i64,
+    warning_count: i64,
+    info_count: i64,
+}
+
+impl<'de> Deserialize<'de> for ThemeCheckJsonFile {
+    fn deserialize<DeserializerType>(
+        deserializer: DeserializerType,
+    ) -> Result<Self, DeserializerType::Error>
+    where
+        DeserializerType: Deserializer<'de>,
+    {
+        struct FileVisitor;
+
+        impl<'de> Visitor<'de> for FileVisitor {
+            type Value = ThemeCheckJsonFile;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a Theme Check file result")
+            }
+
+            fn visit_map<Access>(self, mut access: Access) -> Result<Self::Value, Access::Error>
+            where
+                Access: MapAccess<'de>,
+            {
+                let mut output = ThemeCheckJsonFile::default();
+                while let Some(key) = access.next_key::<String>()? {
+                    if known_theme_check_key(&key, "path") {
+                        if let Some(value) = access.next_value::<Option<String>>()? {
+                            output.path = value;
+                        }
+                    } else if known_theme_check_key(&key, "offenses") {
+                        output.offenses = access
+                            .next_value::<Option<Vec<Option<ThemeCheckJsonOffense>>>>()?
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(Option::unwrap_or_default)
+                            .collect();
+                    } else if known_theme_check_key(&key, "errorCount") {
+                        if let ThemeCheckJsonInt::Value(value) = access.next_value()? {
+                            output.error_count = value;
+                        }
+                    } else if known_theme_check_key(&key, "warningCount") {
+                        if let ThemeCheckJsonInt::Value(value) = access.next_value()? {
+                            output.warning_count = value;
+                        }
+                    } else if known_theme_check_key(&key, "infoCount") {
+                        if let ThemeCheckJsonInt::Value(value) = access.next_value()? {
+                            output.info_count = value;
+                        }
+                    } else {
+                        access.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(output)
+            }
+        }
+
+        deserializer.deserialize_map(FileVisitor)
+    }
+}
+
+#[derive(Default)]
+struct ThemeCheckJsonOffense {
+    check: String,
+    severity: String,
+    start_row: i64,
+    start_column: i64,
+    end_row: i64,
+    end_column: i64,
+    message: String,
+}
+
+impl ThemeCheckJsonOffense {
+    fn into_offense(self, path: &str) -> Result<ThemeCheckOffense, ThemeCheckError> {
+        let Some(severity) = ThemeCheckSeverity::parse(&self.severity) else {
+            return Err(ThemeCheckError::new(
+                "json-offense-severity",
+                format!("Theme Check returned an unknown severity for {path}"),
+            ));
+        };
+        if self.check.is_empty()
+            || self.message.is_empty()
+            || self.start_row < 0
+            || self.start_column < 0
+            || self.end_row < 0
+            || self.end_column < 0
+        {
+            return Err(ThemeCheckError::new(
+                "json-offense",
+                format!("Theme Check returned a malformed offense for {path}"),
+            ));
+        }
+        Ok(ThemeCheckOffense {
+            check: self.check,
+            severity,
+            start_row: self.start_row,
+            start_column: self.start_column,
+            end_row: self.end_row,
+            end_column: self.end_column,
+            message: self.message,
+            path: path.to_owned(),
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for ThemeCheckJsonOffense {
+    fn deserialize<DeserializerType>(
+        deserializer: DeserializerType,
+    ) -> Result<Self, DeserializerType::Error>
+    where
+        DeserializerType: Deserializer<'de>,
+    {
+        struct OffenseVisitor;
+
+        impl<'de> Visitor<'de> for OffenseVisitor {
+            type Value = ThemeCheckJsonOffense;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a Theme Check offense")
+            }
+
+            fn visit_map<Access>(self, mut access: Access) -> Result<Self::Value, Access::Error>
+            where
+                Access: MapAccess<'de>,
+            {
+                let mut output = ThemeCheckJsonOffense::default();
+                while let Some(key) = access.next_key::<String>()? {
+                    if known_theme_check_key(&key, "check") {
+                        if let Some(value) = access.next_value::<Option<String>>()? {
+                            output.check = value;
+                        }
+                    } else if known_theme_check_key(&key, "severity") {
+                        if let Some(value) = access.next_value::<Option<String>>()? {
+                            output.severity = value;
+                        }
+                    } else if known_theme_check_key(&key, "start_row") {
+                        if let ThemeCheckJsonInt::Value(value) = access.next_value()? {
+                            output.start_row = value;
+                        }
+                    } else if known_theme_check_key(&key, "start_column") {
+                        if let ThemeCheckJsonInt::Value(value) = access.next_value()? {
+                            output.start_column = value;
+                        }
+                    } else if known_theme_check_key(&key, "end_row") {
+                        if let ThemeCheckJsonInt::Value(value) = access.next_value()? {
+                            output.end_row = value;
+                        }
+                    } else if known_theme_check_key(&key, "end_column") {
+                        if let ThemeCheckJsonInt::Value(value) = access.next_value()? {
+                            output.end_column = value;
+                        }
+                    } else if known_theme_check_key(&key, "message") {
+                        if let Some(value) = access.next_value::<Option<String>>()? {
+                            output.message = value;
+                        }
+                    } else {
+                        access.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(output)
+            }
+        }
+
+        deserializer.deserialize_map(OffenseVisitor)
+    }
+}
+
+fn theme_check_json_decode_error() -> ThemeCheckError {
+    ThemeCheckError::new(
+        "json-decode",
+        "Theme Check JSON could not be decoded as a single file-result array",
+    )
+}
+
+enum ThemeCheckJsonInt {
+    Null,
+    Value(i64),
+}
+
+impl<'de> Deserialize<'de> for ThemeCheckJsonInt {
+    fn deserialize<DeserializerType>(
+        deserializer: DeserializerType,
+    ) -> Result<Self, DeserializerType::Error>
+    where
+        DeserializerType: Deserializer<'de>,
+    {
+        let raw = Box::<RawValue>::deserialize(deserializer)?;
+        if raw.get() == "null" {
+            return Ok(Self::Null);
+        }
+        parse_go_json_target_int(raw.get())
+            .map(Self::Value)
+            .ok_or_else(|| de::Error::custom("expected a target-platform JSON integer"))
+    }
+}
+
+fn parse_go_json_target_int(input: &str) -> Option<i64> {
+    let bytes = input.as_bytes();
+    let digits = bytes.strip_prefix(b"-").unwrap_or(bytes);
+    if digits.is_empty()
+        || (digits[0] == b'0' && digits.len() != 1)
+        || (digits[0] != b'0' && !matches!(digits[0], b'1'..=b'9'))
+        || !digits[1..].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    input.parse().ok()
+}
+
+fn known_theme_check_key(actual: &str, expected: &str) -> bool {
+    actual == expected || equal_fold_ascii_key(actual, &expected.to_ascii_lowercase())
+}
+
+fn normalize_theme_check_path(root: &Path, raw: &str) -> Result<String, ThemeCheckError> {
+    let root = if root.is_absolute() {
+        clean_path(root)
+    } else {
+        clean_path(
+            &std::env::current_dir()
+                .map_err(|_| {
+                    ThemeCheckError::new(
+                        "json-path",
+                        "Theme Check path root could not be made absolute",
+                    )
+                })?
+                .join(root),
+        )
+    };
+    let candidate = if Path::new(raw).is_absolute() {
+        clean_path(Path::new(raw))
+    } else {
+        clean_path(&root.join(raw))
+    };
+    let relative = candidate.strip_prefix(&root).map_err(|_| {
+        ThemeCheckError::new(
+            "json-path",
+            "Theme Check reported a path outside the theme root",
+        )
+    })?;
+    if relative.as_os_str().is_empty() {
+        return Err(ThemeCheckError::new(
+            "json-path",
+            "Theme Check reported the theme root instead of a file path",
+        ));
+    }
+    Ok(relative
+        .to_string_lossy()
+        .replace(std::path::MAIN_SEPARATOR, "/"))
+}
+
+fn normalize_theme_check_text_output(output: &[u8]) -> Vec<u8> {
+    let mut normalized = Vec::with_capacity(output.len());
+    let mut index = 0usize;
+    while index < output.len() {
+        if output[index] == b'\r' {
+            normalized.push(b'\n');
+            index += 1;
+            if output.get(index) == Some(&b'\n') {
+                index += 1;
+            }
+        } else {
+            normalized.push(output[index]);
+            index += 1;
+        }
+    }
+
+    let mut stripped = Vec::with_capacity(normalized.len());
+    index = 0;
+    while index < normalized.len() {
+        if let Some(end) = ansi_csi_end(&normalized, index) {
+            index = end;
+        } else {
+            stripped.push(normalized[index]);
+            index += 1;
+        }
+    }
+    stripped
+}
+
+fn ansi_csi_end(input: &[u8], start: usize) -> Option<usize> {
+    if input.get(start..start + 2)? != b"\x1b[" {
+        return None;
+    }
+    let mut cursor = start + 2;
+    while input
+        .get(cursor)
+        .is_some_and(|byte| (0x30..=0x3f).contains(byte))
+    {
+        cursor += 1;
+    }
+    while input
+        .get(cursor)
+        .is_some_and(|byte| (0x20..=0x2f).contains(byte))
+    {
+        cursor += 1;
+    }
+    input
+        .get(cursor)
+        .is_some_and(|byte| (0x40..=0x7e).contains(byte))
+        .then_some(cursor + 1)
+}
+
+fn first_inspected_count(input: &[u8]) -> Option<&[u8]> {
+    for start in 0..input.len() {
+        let Some((digits, cursor)) = digit_capture(input, start) else {
+            continue;
+        };
+        let Some(cursor) = ascii_spaces(input, cursor) else {
+            continue;
+        };
+        let Some(cursor) = literal(input, cursor, b"file") else {
+            continue;
+        };
+        let cursor = optional_plural(input, cursor);
+        let Some(cursor) = ascii_spaces(input, cursor) else {
+            continue;
+        };
+        if literal(input, cursor, b"inspected").is_some() {
+            return Some(digits);
+        }
+    }
+    None
+}
+
+fn first_total_counts(input: &[u8]) -> Option<(&[u8], &[u8])> {
+    for start in 0..input.len() {
+        let Some((total, cursor)) = digit_capture(input, start) else {
+            continue;
+        };
+        let Some(cursor) = ascii_spaces(input, cursor) else {
+            continue;
+        };
+        let Some(cursor) = literal(input, cursor, b"total offenses found across") else {
+            continue;
+        };
+        let Some(cursor) = ascii_spaces(input, cursor) else {
+            continue;
+        };
+        let Some((files, cursor)) = digit_capture(input, cursor) else {
+            continue;
+        };
+        let Some(cursor) = ascii_spaces(input, cursor) else {
+            continue;
+        };
+        let Some(cursor) = literal(input, cursor, b"file") else {
+            continue;
+        };
+        let cursor = optional_plural(input, cursor);
+        if input.get(cursor) == Some(&b'.') {
+            return Some((total, files));
+        }
+    }
+    None
+}
+
+fn optional_severity_count(input: &[u8], stem: &[u8]) -> Result<i64, ThemeCheckError> {
+    let mut captures = Vec::new();
+    let mut search = 0usize;
+    while let Some((capture, end)) = next_severity_count(input, search, stem) {
+        captures.push(capture);
+        search = end;
+    }
+    if captures.is_empty() {
+        return Ok(0);
+    }
+    if captures.len() != 1 {
+        return Err(ThemeCheckError::new(
+            "text-severity-ambiguous",
+            "Theme Check text summary contains ambiguous severity counts",
+        ));
+    }
+    parse_target_int(captures[0])
+        .filter(|value| *value > 0)
+        .ok_or_else(|| {
+            ThemeCheckError::new(
+                "text-severity",
+                "Theme Check text summary contains an invalid severity count",
+            )
+        })
+}
+
+fn next_severity_count<'a>(
+    input: &'a [u8],
+    search: usize,
+    stem: &[u8],
+) -> Option<(&'a [u8], usize)> {
+    for start in search..input.len() {
+        let Some((digits, cursor)) = digit_capture(input, start) else {
+            continue;
+        };
+        let Some(cursor) = ascii_spaces(input, cursor) else {
+            continue;
+        };
+        let Some(cursor) = literal(input, cursor, stem) else {
+            continue;
+        };
+        let cursor = optional_plural(input, cursor);
+        if input.get(cursor) == Some(&b'.') {
+            return Some((digits, cursor + 1));
+        }
+    }
+    None
+}
+
+fn digit_capture(input: &[u8], start: usize) -> Option<(&[u8], usize)> {
+    if !input.get(start).is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    let mut end = start + 1;
+    while input.get(end).is_some_and(u8::is_ascii_digit) {
+        end += 1;
+    }
+    Some((&input[start..end], end))
+}
+
+fn ascii_spaces(input: &[u8], start: usize) -> Option<usize> {
+    if !input
+        .get(start)
+        .is_some_and(|byte| is_go_regexp_space(*byte))
+    {
+        return None;
+    }
+    let mut end = start + 1;
+    while input.get(end).is_some_and(|byte| is_go_regexp_space(*byte)) {
+        end += 1;
+    }
+    Some(end)
+}
+
+fn is_go_regexp_space(byte: u8) -> bool {
+    matches!(byte, b'\t' | b'\n' | b'\x0c' | b'\r' | b' ')
+}
+
+fn literal(input: &[u8], start: usize, expected: &[u8]) -> Option<usize> {
+    (input.get(start..start + expected.len()) == Some(expected)).then_some(start + expected.len())
+}
+
+fn optional_plural(input: &[u8], cursor: usize) -> usize {
+    if input.get(cursor) == Some(&b's') {
+        cursor + 1
+    } else {
+        cursor
+    }
+}
+
+fn parse_target_int(input: &[u8]) -> Option<i64> {
+    std::str::from_utf8(input).ok()?.parse().ok()
+}
+
+fn contains_bytes(input: &[u8], expected: &[u8]) -> bool {
+    input
+        .windows(expected.len())
+        .any(|candidate| candidate == expected)
+}
+
+fn go_lossy_utf8(bytes: &[u8]) -> String {
+    let mut remaining = bytes;
+    let mut output = String::new();
+    while !remaining.is_empty() {
+        match std::str::from_utf8(remaining) {
+            Ok(valid) => {
+                output.push_str(valid);
+                break;
+            }
+            Err(error) => {
+                let valid = &remaining[..error.valid_up_to()];
+                output.push_str(std::str::from_utf8(valid).expect("verified UTF-8 prefix"));
+                output.push('\u{fffd}');
+                remaining = &remaining[error.valid_up_to() + 1..];
+            }
+        }
+    }
+    output
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
