@@ -30,6 +30,7 @@ STORE = "alpha-store"
 RUN_ID = "lineage-differential"
 BRANCH = "deploy/dev/alpha-store"
 FIXED_EPOCH = "1700000000"
+TAINTED_IDENTITY = "synthetic-tainted-identity"
 
 
 class LineageSandbox:
@@ -53,6 +54,7 @@ class LineageSandbox:
                 "GIT_COMMITTER_DATE": f"@{FIXED_EPOCH} +0000",
             }
         )
+        self.git_event_log: Path | None = None
         self._git(self.root, "init", "-b", "dev")
         self._configure(self.root, "Neutral Source", "source@example.invalid")
         self._git(self.root, "add", ".")
@@ -165,6 +167,113 @@ class LineageSandbox:
             "--json",
         )
 
+    def install_tainted_git(self, stage: str) -> None:
+        allowed = {
+            "rev-list",
+            "ls-tree",
+            "hash-object",
+            "artifact-write-tree",
+            "native-candidate",
+            "native-merge",
+        }
+        if stage not in allowed:
+            raise AssertionError("unsupported tainted Git stage")
+        real_git = shutil.which("git", path=self.environment.get("PATH"))
+        if real_git is None:
+            raise AssertionError("Git is unavailable for tainted differential")
+        binary_root = self.base / "tainted-bin"
+        binary_root.mkdir(exist_ok=True)
+        wrapper = binary_root / "git"
+        self.git_event_log = self.base / "tainted-git-events.jsonl"
+        counter = self.base / "tainted-git-counter.json"
+        wrapper.write_text(
+            r'''#!/usr/bin/env python3
+import json
+import os
+from pathlib import Path
+import sys
+
+TAINT = os.environ["COMPOSER_TAINT_VALUE"]
+
+arguments = sys.argv[1:]
+if arguments[:2] == ["--no-replace-objects", "-C"]:
+    command = arguments[3:]
+elif len(arguments) > 1 and arguments[0] == "--no-replace-objects" and arguments[1].startswith("--git-dir="):
+    command = arguments[2:]
+elif arguments and arguments[0] == "-C":
+    command = arguments[2:]
+else:
+    command = arguments
+
+counter_path = Path(os.environ["COMPOSER_TAINT_COUNTER"])
+if counter_path.exists():
+    counters = json.loads(counter_path.read_text(encoding="ascii"))
+else:
+    counters = {"sequence": 0, "matches": 0}
+counters["sequence"] += 1
+
+stage = os.environ["COMPOSER_TAINT_STAGE"]
+match = False
+target_occurrence = 1
+if stage == "rev-list":
+    match = command[:2] == ["rev-list", "--first-parent"]
+elif stage == "ls-tree":
+    match = command[:4] == ["ls-tree", "-r", "-z", "--full-tree"]
+elif stage == "hash-object":
+    match = command[:3] == ["hash-object", "-w", "--stdin"]
+elif stage == "artifact-write-tree":
+    match = command == ["write-tree"]
+elif stage == "native-candidate":
+    match = command == ["write-tree"]
+    target_occurrence = 2
+elif stage == "native-merge":
+    match = command == ["rev-parse", "HEAD"]
+    target_occurrence = 4
+if match:
+    counters["matches"] += 1
+inject = match and counters["matches"] == target_occurrence
+counter_path.write_text(json.dumps(counters, sort_keys=True), encoding="ascii")
+
+event = {
+    "command": command[0] if command else "<empty>",
+    "injected": inject,
+    "sequence": counters["sequence"],
+    "tainted_argv": any(TAINT in value for value in command),
+}
+with Path(os.environ["COMPOSER_TAINT_EVENT_LOG"]).open("a", encoding="utf-8") as log:
+    log.write(json.dumps(event, sort_keys=True, separators=(",", ":")) + "\n")
+
+if inject:
+    if stage == "ls-tree":
+        os.write(1, ("100644 blob " + TAINT + "\tlayout/theme.liquid\0").encode())
+    else:
+        os.write(1, (TAINT + "\n").encode())
+    raise SystemExit(0)
+os.execv(os.environ["COMPOSER_REAL_GIT"], [os.environ["COMPOSER_REAL_GIT"], *arguments])
+''',
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o700)
+        self.environment.update(
+            {
+                "PATH": str(binary_root) + os.pathsep + self.environment["PATH"],
+                "COMPOSER_REAL_GIT": real_git,
+                "COMPOSER_TAINT_STAGE": stage,
+                "COMPOSER_TAINT_COUNTER": str(counter),
+                "COMPOSER_TAINT_EVENT_LOG": str(self.git_event_log),
+                "COMPOSER_TAINT_VALUE": TAINTED_IDENTITY,
+            }
+        )
+
+    def tainted_git_events(self) -> list[dict[str, object]]:
+        if self.git_event_log is None or not self.git_event_log.exists():
+            return []
+        return [
+            json.loads(line)
+            for line in self.git_event_log.read_text(encoding="utf-8").splitlines()
+            if line
+        ]
+
     def report(self) -> dict[str, object]:
         path = (
             self.root
@@ -254,13 +363,16 @@ class DeployLineageDifferentialTests(unittest.TestCase):
                 "source lineage namespaces were not supplied through the isolated audit "
                 "environment"
             )
+        self.oracle = oracle.resolve()
+        self.go_artifact_namespace = go_artifact_namespace
+        self.go_deploy_namespace = go_deploy_namespace
         self.rust = LineageSandbox(
             composer_binary(),
             artifact_namespace="Shopify-Theme-Composer-Artifact-",
             deploy_namespace="Shopify-Theme-Composer-Deploy-Lineage-",
         )
         self.go = LineageSandbox(
-            oracle.resolve(),
+            self.oracle,
             artifact_namespace=go_artifact_namespace,
             deploy_namespace=go_deploy_namespace,
         )
@@ -274,8 +386,8 @@ class DeployLineageDifferentialTests(unittest.TestCase):
     def test_governed_lineage_report_and_commit_identities_match(self) -> None:
         rust = self.rust.run_lineage()
         go = self.go.run_lineage()
-        self.assertEqual(rust.returncode, go.returncode, (rust.stderr, go.stderr))
-        self.assertEqual(rust.returncode, 0, rust.stderr)
+        if rust.returncode != go.returncode or rust.returncode != 0:
+            self.fail("governed lineage differential did not complete successfully")
         rust_report = normalize_report(self.rust.report(), self.rust)
         go_report = normalize_report(self.go.report(), self.go)
         differing_keys = sorted(
@@ -284,6 +396,92 @@ class DeployLineageDifferentialTests(unittest.TestCase):
             if rust_report.get(key) != go_report.get(key)
         )
         self.assertEqual(differing_keys, [], f"differing report keys: {differing_keys}")
+
+    def test_tainted_identity_stops_before_cross_child_argv(self) -> None:
+        cases = {
+            "rev-list": (16, 17, 128, 16, "show"),
+            "ls-tree": (9, 10, 128, 9, "cat-file"),
+            "hash-object": (36, 37, 129, 36, "update-index"),
+            "artifact-write-tree": (45, 46, 128, 44, "commit-tree"),
+            "native-candidate": (77, 78, 128, 77, "ls-tree"),
+            "native-merge": (85, 86, 128, 85, "show"),
+        }
+        for stage, (
+            rust_count,
+            go_count,
+            go_exit,
+            injection_call,
+            consumer_command,
+        ) in cases.items():
+            with self.subTest(stage=stage):
+                rust_sandbox = LineageSandbox(
+                    composer_binary(),
+                    artifact_namespace="Shopify-Theme-Composer-Artifact-",
+                    deploy_namespace="Shopify-Theme-Composer-Deploy-Lineage-",
+                )
+                go_sandbox = LineageSandbox(
+                    self.oracle,
+                    artifact_namespace=self.go_artifact_namespace,
+                    deploy_namespace=self.go_deploy_namespace,
+                )
+                try:
+                    rust_sandbox.install_tainted_git(stage)
+                    go_sandbox.install_tainted_git(stage)
+                    rust = rust_sandbox.run_lineage()
+                    go = go_sandbox.run_lineage()
+                    self.assertEqual(rust.returncode, 1)
+                    self.assertEqual(go.returncode, go_exit)
+
+                    rust_events = rust_sandbox.tainted_git_events()
+                    go_events = go_sandbox.tainted_git_events()
+                    self.assertEqual(len(rust_events), rust_count)
+                    self.assertEqual(len(go_events), go_count)
+                    self.assertEqual(
+                        [event["sequence"] for event in rust_events],
+                        list(range(1, rust_count + 1)),
+                    )
+                    self.assertEqual(
+                        [event["sequence"] for event in go_events],
+                        list(range(1, go_count + 1)),
+                    )
+                    self.assertEqual(rust_events, go_events[:rust_count])
+                    self.assertEqual(
+                        sum(bool(event["injected"]) for event in rust_events),
+                        1,
+                    )
+                    self.assertTrue(rust_events[injection_call - 1]["injected"])
+                    self.assertFalse(
+                        any(bool(event["tainted_argv"]) for event in rust_events)
+                    )
+                    self.assertEqual(
+                        sum(bool(event["tainted_argv"]) for event in go_events),
+                        1,
+                    )
+                    self.assertTrue(go_events[-1]["tainted_argv"])
+                    self.assertEqual(go_events[-1]["command"], consumer_command)
+                    assert_tainted_identity_absent_from_rust_outputs(
+                        rust,
+                        rust_sandbox.root / ".runtime",
+                    )
+                finally:
+                    rust_sandbox.close()
+                    go_sandbox.close()
+
+
+def assert_tainted_identity_absent_from_rust_outputs(
+    completed: subprocess.CompletedProcess[str],
+    runtime_root: Path,
+) -> None:
+    if TAINTED_IDENTITY in completed.stdout or TAINTED_IDENTITY in completed.stderr:
+        raise AssertionError("Rust tainted identity reached a user-visible process stream")
+    if not runtime_root.exists():
+        return
+    tainted = TAINTED_IDENTITY.encode("utf-8")
+    for path in runtime_root.rglob("*"):
+        if path.is_symlink() or not path.is_file():
+            continue
+        if tainted in path.read_bytes():
+            raise AssertionError("Rust tainted identity reached runtime evidence")
 
 
 def normalize_report(

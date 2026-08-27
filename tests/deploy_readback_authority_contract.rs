@@ -233,6 +233,7 @@ fn empty_tree_output_is_missing_and_unicode_fields_without_terminal_nul_remain_a
 #[test]
 fn malformed_tree_records_fail_before_cat_file() {
     let cases = [
+        b"100644 blob synthetic-tainted-identity\tassets/theme.js\0".to_vec(),
         b"100644 tree 7777777777777777777777777777777777777777\tassets/theme.js\0".to_vec(),
         b"100600 blob 7777777777777777777777777777777777777777\tassets/theme.js\0".to_vec(),
         b"100644 blob 7777777777777777777777777777777777777777\tassets/other.js\0".to_vec(),

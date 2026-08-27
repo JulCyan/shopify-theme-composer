@@ -153,8 +153,13 @@ sequence = next_count("COMPOSER_DEPLOY_EVENT_COUNT")
 stdin_bytes = sys.stdin.buffer.read()
 stdout_stat = os.fstat(sys.stdout.fileno())
 stderr_stat = os.fstat(sys.stderr.fileno())
+taint_value = os.environ.get("COMPOSER_DEPLOY_TAINT_VALUE", "")
+logged_argv = [
+    value.replace(taint_value, "<tainted-identity>") if taint_value else value
+    for value in sys.argv[1:]
+]
 event = {
-    "argv": sys.argv[1:],
+    "argv": logged_argv,
     "call": call,
     "combined_output": (stdout_stat.st_dev, stdout_stat.st_ino) == (stderr_stat.st_dev, stderr_stat.st_ino),
     "cwd": os.getcwd(),
@@ -163,6 +168,8 @@ event = {
     "stdin": "data" if stdin_bytes else "eof",
     "tool": "git",
 }
+if taint_value:
+    event["tainted_argv"] = any(taint_value in value for value in sys.argv[1:])
 with Path(os.environ["COMPOSER_DEPLOY_EVENT_LOG"]).open("a", encoding="utf-8") as log:
     log.write(json.dumps(event, sort_keys=True, separators=(",", ":")) + "\n")
 
@@ -322,7 +329,11 @@ elif command == ["rev-parse", "-q", "--verify", "MERGE_HEAD"]:
 elif command[:3] == ["ls-tree", "-r", "-z"] and command[3] == "--full-tree":
     output = full_tree_listing()
 elif command[:2] == ["ls-tree", "-z"] and "--" in command:
-    output = path_listing(command[command.index("--") + 1])
+    relative = command[command.index("--") + 1]
+    if os.environ.get("COMPOSER_DEPLOY_TAINT_READBACK_OID") == "1":
+        output = ("100644 blob " + taint_value + "\t" + relative).encode() + b"\0"
+    else:
+        output = path_listing(relative)
 elif command[:2] == ["cat-file", "blob"]:
     output = blob_bytes(command[2])
 elif command[:2] == ["rev-list", "--first-parent"]:

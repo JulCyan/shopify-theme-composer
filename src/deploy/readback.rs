@@ -1128,6 +1128,7 @@ pub fn git_commit_path_bytes_if_exists_with_runner<Runner: GovernedReadbackGitRu
         || fields.len() != 3
         || fields[1] != b"blob"
         || !matches!(fields[0], b"100644" | b"100755")
+        || !canonical_sha_bytes(fields[2])
     {
         return Err(unique_regular_blob_error());
     }

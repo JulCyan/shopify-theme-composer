@@ -33,11 +33,13 @@ LINEAGE_SOURCE_SHA256 = (
     "286cc7a06a73ab3cd621171ca24366ec66e9c6b534b40b67dd04b9ac87be74da"
 )
 
+NEUTRAL_FIXED_STORE_CLAIM = "all configured store rollouts have not been completed"
+TAINTED_IDENTITY = "synthetic-tainted-identity"
 NEUTRAL_INITIAL_CLAIMS = [
     "deploy branch push has not been executed",
     "Shopify Connector readback has not been executed",
     "Shopify theme push or publish has not been executed",
-    "all configured store rollouts have not been completed",
+    NEUTRAL_FIXED_STORE_CLAIM,
     "Shopify connected branch is operator-declared and not independently read from Shopify",
     "OpenSpec-native evidence finalization has not been completed",
     "runtime path preflight does not bind subsequent directory creation or mutation to the validated root",
@@ -59,7 +61,7 @@ NEUTRAL_PUSH_INCOMPLETE_CLAIMS = [
     "deploy branch push final verification is incomplete",
     "Shopify Connector readback has not been completed",
     "Shopify theme publish has not been executed",
-    "all configured store rollouts have not been completed",
+    NEUTRAL_FIXED_STORE_CLAIM,
     "Shopify connected branch is operator-declared and not independently read from Shopify",
     "OpenSpec-native evidence finalization has not been completed",
     RUNTIME_PATH_CLAIM,
@@ -77,7 +79,7 @@ STEP_SUMMARIES = [
 NEUTRAL_PASSED_CLAIMS = [
     "Theme Check was not requested and the deploy merge cannot be claimed as Theme Check passed",
     "Shopify theme publish has not been executed",
-    "all configured store rollouts have not been completed",
+    NEUTRAL_FIXED_STORE_CLAIM,
     "Shopify connected branch is operator-declared and not independently read from Shopify",
     "OpenSpec-native evidence finalization has not been completed",
     "runtime path preflight does not bind subsequent directory creation or mutation to the validated root",
@@ -771,6 +773,141 @@ class DeployCliDifferentialTests(unittest.TestCase):
                     rust_sandbox.close()
                     reference_sandbox.close()
 
+    def test_fixed_store_claim_slot_rejects_broad_reorder_delete_mutants(self) -> None:
+        source_claims = list(self.source_initial_claims)
+        normalized = normalize_claim_vector(
+            source_claims,
+            rust_side=False,
+            source_claims=source_claims,
+            neutral_claims=NEUTRAL_INITIAL_CLAIMS,
+            fixed_index=3,
+        )
+        self.assertEqual(normalized, NEUTRAL_INITIAL_CLAIMS)
+        self.assertEqual(
+            normalize_claim_vector(
+                list(NEUTRAL_INITIAL_CLAIMS),
+                rust_side=True,
+                source_claims=source_claims,
+                neutral_claims=NEUTRAL_INITIAL_CLAIMS,
+                fixed_index=3,
+            ),
+            NEUTRAL_INITIAL_CLAIMS,
+        )
+
+        number = re.search(r"\d+", source_claims[3])
+        if number is None:
+            self.fail("audited fixed-store claim no longer has a numeric slot")
+        numeric_mutant = list(source_claims)
+        numeric_mutant[3] = (
+            source_claims[3][: number.start()]
+            + str(int(number.group()) + 1)
+            + source_claims[3][number.end() :]
+        )
+        reordered = list(source_claims)
+        reordered[2], reordered[3] = reordered[3], reordered[2]
+        deleted = [*source_claims[:3], *source_claims[4:]]
+        nonfixed_mutant = list(source_claims)
+        nonfixed_mutant[0] = nonfixed_mutant[0] + chr(0x78)
+        for label, mutant in (
+            ("numeric", numeric_mutant),
+            ("reordered", reordered),
+            ("deleted", deleted),
+            ("nonfixed", nonfixed_mutant),
+            ("skipped", []),
+        ):
+            try:
+                normalize_claim_vector(
+                    mutant,
+                    rust_side=False,
+                    source_claims=source_claims,
+                    neutral_claims=NEUTRAL_INITIAL_CLAIMS,
+                    fixed_index=3,
+                )
+            except AssertionError:
+                continue
+            self.fail(f"claim normalizer accepted the {label} mutant")
+
+        fixed_bytes = source_claims[3].encode("utf-8")
+        tracked = subprocess.check_output(
+            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"]
+        )
+        for raw_path in tracked.split(b"\0"):
+            if not raw_path:
+                continue
+            path = Path(os.fsdecode(raw_path))
+            if path.name == ".env" or path.name.startswith(".env."):
+                continue
+            body = path.read_bytes()
+            if b"\0" not in body[:8192] and fixed_bytes in body:
+                self.fail("audited fixed-store claim leaked into a tracked project file")
+
+    def test_readback_oid_taint_stops_before_cross_child_argv(self) -> None:
+        run_id = "deploy-cli-readback-oid-taint-differential"
+        for sandbox in (self.rust, self.reference):
+            sandbox.environment["COMPOSER_DEPLOY_TAINT_VALUE"] = TAINTED_IDENTITY
+            sandbox.environment["COMPOSER_DEPLOY_TAINT_READBACK_OID"] = "1"
+
+        rust = self.rust.run_deploy(
+            run_id,
+            binary=composer_binary(),
+            json_output=True,
+        )
+        reference = self.reference.run_deploy(
+            run_id,
+            binary=self.oracle,
+            json_output=True,
+        )
+
+        self.assertEqual((rust.returncode, reference.returncode), (1, 97))
+        rust_events = normalize_full_events(
+            self.rust.events(), self.rust, composer_binary(), rust_side=True
+        )
+        reference_events = normalize_full_events(
+            self.reference.events(), self.reference, self.oracle, rust_side=False
+        )
+        self.assertEqual((len(rust_events), len(reference_events)), (123, 124))
+        assert_safe_equal(
+            self,
+            rust_events[:122],
+            reference_events[:122],
+            "readback OID taint pre-injection child order",
+        )
+        self.assertFalse(any(event.get("tainted_argv") for event in rust_events))
+        tainted_reference = [
+            event for event in reference_events if event.get("tainted_argv")
+        ]
+        self.assertEqual(len(tainted_reference), 1)
+        self.assertEqual(
+            tainted_reference[0]["argv"][-3:],
+            ["cat-file", "blob", "<tainted-identity>"],
+        )
+        self.assertEqual(
+            (tainted_reference[0]["call"], tainted_reference[0]["sequence"]),
+            (121, 123),
+        )
+
+        rust_final = copy.deepcopy(rust_events[-1])
+        reference_final = copy.deepcopy(reference_events[-1])
+        self.assertEqual(
+            (rust_final.pop("call"), rust_final.pop("sequence")),
+            (121, 123),
+        )
+        self.assertEqual(
+            (reference_final.pop("call"), reference_final.pop("sequence")),
+            (122, 124),
+        )
+        assert_safe_equal(
+            self,
+            rust_final,
+            reference_final,
+            "readback OID taint post-stop bookkeeping child",
+        )
+        assert_tainted_identity_absent_from_rust_outputs(
+            self,
+            rust,
+            self.rust.runtime_root(run_id),
+        )
+
     def test_lineage_parent_failure_exit_report_and_child_stop_order_match(self) -> None:
         run_id = "deploy-cli-lineage-parent-failure-differential"
         self.rust.environment["COMPOSER_DEPLOY_GIT_FAIL_CALL"] = "14"
@@ -852,6 +989,23 @@ def audited_source_file(path: Path, expected_sha256: str) -> str:
     if hashlib.sha256(body).hexdigest() != expected_sha256:
         raise AssertionError("audited Go deploy CLI source locator drifted")
     return body.decode("utf-8", errors="strict")
+
+
+def assert_tainted_identity_absent_from_rust_outputs(
+    test_case: unittest.TestCase,
+    completed: subprocess.CompletedProcess[str],
+    runtime_root: Path,
+) -> None:
+    taint = TAINTED_IDENTITY.encode("utf-8")
+    if taint in completed.stdout.encode() or taint in completed.stderr.encode():
+        test_case.fail("tainted identity escaped into Rust process output")
+    if not runtime_root.exists():
+        return
+    for path in runtime_root.rglob("*"):
+        if path.is_symlink() or not path.is_file():
+            continue
+        if taint in path.read_bytes():
+            test_case.fail("tainted identity escaped into a Rust runtime artifact")
 
 
 def extract_source_initial_claims(source: str) -> list[str]:
@@ -1041,6 +1195,35 @@ def normalize_runtime_claim_vector(
     value["cannot_claim"] = [RUNTIME_REMOTE_CLAIM, RUNTIME_PATH_CLAIM]
 
 
+def normalize_claim_vector(
+    value: object,
+    *,
+    rust_side: bool,
+    source_claims: list[str],
+    neutral_claims: list[str],
+    fixed_index: int,
+) -> list[str]:
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise AssertionError("Cannot Claim vector shape drifted")
+    if fixed_index < 0 or fixed_index >= len(source_claims):
+        raise AssertionError("fixed-store claim slot is unavailable")
+    if len(neutral_claims) < len(source_claims):
+        raise AssertionError("neutral Cannot Claim prefix is incomplete")
+    if neutral_claims[fixed_index] != NEUTRAL_FIXED_STORE_CLAIM:
+        raise AssertionError("neutral fixed-store claim slot drifted")
+    source_fixed = source_claims[fixed_index]
+    if (
+        not source_fixed
+        or source_fixed == NEUTRAL_FIXED_STORE_CLAIM
+        or source_claims.count(source_fixed) != 1
+    ):
+        raise AssertionError("source fixed-store claim slot shape drifted")
+    expected = neutral_claims if rust_side else source_claims
+    if value != expected:
+        raise AssertionError("Cannot Claim bytes, order, or length drifted")
+    return list(neutral_claims)
+
+
 def normalize_diagnostic_field(
     value: dict[str, object],
     field: str,
@@ -1164,13 +1347,13 @@ def normalize_execution_failure_base(
     else:
         normalized["stage"] = "Shopify Theme Composer deploy execution"
 
-    claims = normalized.get("cannot_claim")
-    if rust_side:
-        if claims != neutral_claims:
-            raise AssertionError("Rust failure Cannot Claim vector drifted")
-    elif claims != source_claims:
-        raise AssertionError("source failure Cannot Claim vector drifted")
-    normalized["cannot_claim"] = list(neutral_claims)
+    normalized["cannot_claim"] = normalize_claim_vector(
+        normalized.get("cannot_claim"),
+        rust_side=rust_side,
+        source_claims=source_claims,
+        neutral_claims=neutral_claims,
+        fixed_index=3,
+    )
 
     steps = normalized.get("steps")
     expected_ids = [
@@ -1351,13 +1534,13 @@ def normalize_execution_failure_manifest(
 ) -> dict[str, object]:
     normalized = copy.deepcopy(value)
     normalize_manifest_timestamps(normalized)
-    claims = normalized.get("cannot_claim")
-    if rust_side:
-        if claims != neutral_claims:
-            raise AssertionError("Rust failure manifest Cannot Claim vector drifted")
-    elif claims != source_claims:
-        raise AssertionError("source failure manifest Cannot Claim vector drifted")
-    normalized["cannot_claim"] = list(neutral_claims)
+    normalized["cannot_claim"] = normalize_claim_vector(
+        normalized.get("cannot_claim"),
+        rust_side=rust_side,
+        source_claims=source_claims,
+        neutral_claims=neutral_claims,
+        fixed_index=3,
+    )
     normalize_registered_report(normalized, report_bytes)
     normalize_diagnostic_field(
         normalized,
@@ -1392,14 +1575,13 @@ def normalize_dry_plan(
     elif evidence_finalize is not None:
         raise AssertionError("source persisted report unexpectedly included trace action")
 
-    claims = normalized.get("cannot_claim")
-    if rust_side:
-        if claims != NEUTRAL_INITIAL_CLAIMS:
-            raise AssertionError("Rust dry Cannot Claim vector drifted")
-    else:
-        if claims != source_initial_claims:
-            raise AssertionError("source dry Cannot Claim vector drifted")
-        normalized["cannot_claim"] = list(NEUTRAL_INITIAL_CLAIMS)
+    normalized["cannot_claim"] = normalize_claim_vector(
+        normalized.get("cannot_claim"),
+        rust_side=rust_side,
+        source_claims=source_initial_claims,
+        neutral_claims=NEUTRAL_INITIAL_CLAIMS,
+        fixed_index=3,
+    )
 
     requested_target = normalized.get("requested_target")
     if not isinstance(requested_target, dict):
@@ -1510,14 +1692,13 @@ def normalize_full_report(
     else:
         normalized["stage"] = "Shopify Theme Composer deploy execution"
 
-    claims = normalized.get("cannot_claim")
-    if rust_side:
-        if claims != NEUTRAL_PASSED_CLAIMS:
-            raise AssertionError("Rust passed Cannot Claim vector drifted")
-    else:
-        if claims != source_passed_claims:
-            raise AssertionError("source passed Cannot Claim vector drifted")
-        normalized["cannot_claim"] = list(NEUTRAL_PASSED_CLAIMS)
+    normalized["cannot_claim"] = normalize_claim_vector(
+        normalized.get("cannot_claim"),
+        rust_side=rust_side,
+        source_claims=source_passed_claims,
+        neutral_claims=NEUTRAL_PASSED_CLAIMS,
+        fixed_index=2,
+    )
 
     steps = normalized.get("steps")
     expected_ids = [
@@ -1587,14 +1768,13 @@ def normalize_plan_payload(
     rust_side: bool,
     source_initial_claims: list[str],
 ) -> None:
-    claims = plan.get("cannot_claim")
-    if rust_side:
-        if claims != NEUTRAL_INITIAL_CLAIMS:
-            raise AssertionError("Rust nested Plan Cannot Claim vector drifted")
-    else:
-        if claims != source_initial_claims:
-            raise AssertionError("source nested Plan Cannot Claim vector drifted")
-        plan["cannot_claim"] = list(NEUTRAL_INITIAL_CLAIMS)
+    plan["cannot_claim"] = normalize_claim_vector(
+        plan.get("cannot_claim"),
+        rust_side=rust_side,
+        source_claims=source_initial_claims,
+        neutral_claims=NEUTRAL_INITIAL_CLAIMS,
+        fixed_index=3,
+    )
 
     steps = plan.get("steps")
     if not isinstance(steps, list) or len(steps) != len(STEP_SUMMARIES):
@@ -1685,14 +1865,13 @@ def normalize_execution_manifest(
 ) -> dict[str, object]:
     normalized = copy.deepcopy(value)
     normalize_manifest_timestamps(normalized)
-    claims = normalized.get("cannot_claim")
-    if rust_side:
-        if claims != NEUTRAL_PASSED_CLAIMS:
-            raise AssertionError("Rust execution manifest Cannot Claim vector drifted")
-    else:
-        if claims != source_passed_claims:
-            raise AssertionError("source execution manifest Cannot Claim vector drifted")
-        normalized["cannot_claim"] = list(NEUTRAL_PASSED_CLAIMS)
+    normalized["cannot_claim"] = normalize_claim_vector(
+        normalized.get("cannot_claim"),
+        rust_side=rust_side,
+        source_claims=source_passed_claims,
+        neutral_claims=NEUTRAL_PASSED_CLAIMS,
+        fixed_index=2,
+    )
     normalize_registered_report(normalized, report_bytes)
     return normalize_paths(normalized, sandbox, None)
 
