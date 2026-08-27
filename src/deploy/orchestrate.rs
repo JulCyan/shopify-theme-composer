@@ -479,11 +479,7 @@ fn finish_execution_attempt(
         .error
         .as_ref()
         .map(|error| DeployError::with_exit_code(error.to_string(), error.observed_exit_code()));
-    let cannot_claim = if outcome.report.cannot_claim.is_empty() {
-        runtime_claims
-    } else {
-        outcome.report.cannot_claim.clone()
-    };
+    let cannot_claim = execution_finish_cannot_claim(&outcome.report.cannot_claim, runtime_claims);
     let (trace, machine_json, result_error) = finalize_machine_output(
         runtime,
         CAPABILITY,
@@ -502,6 +498,17 @@ fn finish_execution_attempt(
         json_requested,
         result_error,
     })
+}
+
+fn execution_finish_cannot_claim(
+    report_claims: &[String],
+    runtime_claims: Vec<String>,
+) -> Vec<String> {
+    if report_claims.is_empty() {
+        runtime_claims
+    } else {
+        report_claims.to_vec()
+    }
 }
 
 fn finish_early_failure(
@@ -865,6 +872,7 @@ mod tests {
         manifest_calls: usize,
         artifact_calls: usize,
         finish_status: Option<RunStatus>,
+        finish_cannot_claim: Option<Vec<String>>,
         finish_error: Option<String>,
     }
 
@@ -920,10 +928,11 @@ mod tests {
         fn finish(
             &mut self,
             status: RunStatus,
-            _cannot_claim: Vec<String>,
+            cannot_claim: Vec<String>,
             error: Option<String>,
         ) -> Result<(), DeployError> {
             self.finish_status = Some(status);
+            self.finish_cannot_claim = Some(cannot_claim);
             self.finish_error = error;
             self.record("finish".to_owned())
         }
@@ -977,8 +986,30 @@ mod tests {
             ]
         );
         assert_eq!(runtime.finish_status, Some(RunStatus::Failed));
+        assert_eq!(
+            runtime.finish_cannot_claim,
+            Some(vec!["fixture limitation".to_owned()])
+        );
         assert_eq!(runtime.finish_error.as_deref(), Some("operation failed"));
         assert_eq!(result.expect("operation result").exit_code(), 23);
+    }
+
+    #[test]
+    fn executor_finish_uses_report_vector_or_runtime_fallback_without_union() {
+        let runtime = vec![
+            "Shopify remote state was not read back by this local run".to_owned(),
+            "runtime path preflight does not bind subsequent directory creation or mutation to the validated root".to_owned(),
+        ];
+        let report = vec![
+            "Shopify theme publish has not been executed".to_owned(),
+            "runtime path preflight does not bind subsequent directory creation or mutation to the validated root".to_owned(),
+        ];
+
+        assert_eq!(
+            execution_finish_cannot_claim(&report, runtime.clone()),
+            report
+        );
+        assert_eq!(execution_finish_cannot_claim(&[], runtime.clone()), runtime);
     }
 
     #[test]
@@ -1138,6 +1169,71 @@ mod tests {
         )
         .expect("copy neutral store registry");
         (temporary, root)
+    }
+
+    #[test]
+    fn early_failure_body_and_finish_share_each_exact_provenance_vector() {
+        const REMOTE: &str = "Shopify remote state was not read back by this local run";
+        const UNAVAILABLE: &str =
+            "source commit unavailable because the project root is not a Git worktree";
+        const DIRTY: &str = "source worktree was dirty when the runtime run began";
+        const DETACHED: &str = "source HEAD was detached when the runtime run began";
+        const RUNTIME_ROOT: &str = "runtime path preflight does not bind subsequent directory creation or mutation to the validated root";
+
+        for (run_id, selected) in [
+            ("early-clean", vec![REMOTE, RUNTIME_ROOT]),
+            ("early-dirty", vec![REMOTE, DIRTY, RUNTIME_ROOT]),
+            ("early-detached", vec![REMOTE, DETACHED, RUNTIME_ROOT]),
+            (
+                "early-dirty-detached",
+                vec![REMOTE, DIRTY, DETACHED, RUNTIME_ROOT],
+            ),
+            (
+                "early-unavailable",
+                vec![REMOTE, UNAVAILABLE, DIRTY, DETACHED, RUNTIME_ROOT],
+            ),
+        ] {
+            let (_temporary, root) = runtime_project();
+            let mut runtime =
+                Run::create(runtime_options(root, run_id)).expect("create early runtime");
+            let selected = selected.into_iter().map(str::to_owned).collect::<Vec<_>>();
+            let operation_error = DeployError::new("synthetic early failure");
+
+            let returned = finish_early_failure(
+                &mut runtime,
+                EarlyFailure {
+                    phase: EarlyFailurePhase::PlanValidation,
+                    store: "alpha-store",
+                    source_class: "main",
+                    deploy_branch: "deploy/main/store/default",
+                    source_inspection: None,
+                    target_resolution: None,
+                },
+                &operation_error,
+                &selected,
+            );
+
+            assert_eq!(
+                returned.to_string(),
+                operation_error.to_string(),
+                "{run_id}"
+            );
+            let report: serde_json::Value = serde_json::from_slice(
+                &fs::read(runtime.path().join("reports/deploy.json")).expect("read early report"),
+            )
+            .expect("decode early report");
+            let manifest: serde_json::Value = serde_json::from_slice(
+                &fs::read(runtime.manifest_path()).expect("read early manifest"),
+            )
+            .expect("decode early manifest");
+            assert_eq!(
+                report["cannot_claim"],
+                serde_json::json!(selected),
+                "{run_id}"
+            );
+            assert_eq!(manifest["cannot_claim"], report["cannot_claim"], "{run_id}");
+            assert_eq!(manifest["status"], "failed", "{run_id}");
+        }
     }
 
     #[test]

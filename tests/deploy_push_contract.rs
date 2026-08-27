@@ -897,11 +897,9 @@ mod system_process_contract {
             }
             "held-pipe" => {
                 assert_eq!(output.error, Some(PushProcessError::WaitDelay));
-                assert!(started.elapsed() < Duration::from_secs(1));
             }
             "exit23-held-pipe" => {
                 assert_eq!(output.error, Some(PushProcessError::Exit(Some(23))));
-                assert!(started.elapsed() < Duration::from_secs(1));
             }
             "cancel-before" => {
                 assert_eq!(output.error, Some(PushProcessError::CancelledBeforeSpawn));

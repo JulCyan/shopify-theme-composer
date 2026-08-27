@@ -166,6 +166,7 @@ fn artifact_command_nonzero_preserves_exit_but_withholds_all_child_output() {
             "process_category": "nonzero",
         }))
     );
+    assert!(result.cannot_claim.is_empty());
     assert!(!error.to_string().contains("synthetic-credential-sentinel"));
     assert_eq!(adapter.process_runner().calls.len(), 1);
     assert_eq!(adapter.process_runner().calls[0].cwd, Some(root));
@@ -320,6 +321,7 @@ fn lineage_command_uses_same_generic_boundary_and_withholds_nonzero_output() {
             "process_category": "nonzero",
         }))
     );
+    assert!(result.cannot_claim.is_empty());
     assert!(
         !error
             .to_string()

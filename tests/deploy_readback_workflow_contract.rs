@@ -17,12 +17,13 @@ use shopify_theme_composer::deploy::push::{
     PushGitCall, PushGitOutput, PushGitRunner, PushProcessContext, PushProcessError,
 };
 use shopify_theme_composer::deploy::readback::{
-    FrozenDeployBindingOptions, FrozenReadbackAuthority, GovernedGitKind, GovernedReadbackGitCall,
-    GovernedReadbackGitRunner, GovernedReadbackOptions, ReadbackDeliveryError,
-    ReadbackDeliveryOptions, ReadbackDeliveryResult, ReadbackFilesystem, ReadbackMetadata,
-    ReadbackPollTimer, ReadbackPollWake, ReadbackResult, ReadbackStatus, ShopifyProcessError,
-    ThemePullCommand, ThemePullRunner, freeze_governed_readback_with_runner,
-    run_readback_delivery_with, validate_frozen_deploy_binding_with_runner,
+    FrozenDeployBindingOptions, FrozenReadbackAuthority, GOVERNED_BLOB_LOOKUP_CANNOT_CLAIM,
+    GovernedGitKind, GovernedReadbackGitCall, GovernedReadbackGitRunner, GovernedReadbackOptions,
+    ReadbackDeliveryError, ReadbackDeliveryOptions, ReadbackDeliveryResult, ReadbackFilesystem,
+    ReadbackMetadata, ReadbackPollTimer, ReadbackPollWake, ReadbackResult, ReadbackStatus,
+    ShopifyProcessError, TEMP_CLEANUP_CANNOT_CLAIM, ThemePullCommand, ThemePullRunner,
+    freeze_governed_readback_with_runner, run_readback_delivery_with,
+    validate_frozen_deploy_binding_with_runner,
 };
 use shopify_theme_composer::deploy::target::{
     RequestedTarget, Resolution, ResolutionStatus, Target, TargetProcessContext,
@@ -41,6 +42,7 @@ enum Scenario {
     DriftBetweenFirstAndSecond,
     DriftBetweenSecondAndThird,
     LocalArtifactAuthority,
+    InvalidRemotePathBeforeLookup,
 }
 
 struct FakeReadbackRuntime {
@@ -118,6 +120,12 @@ impl ReadbackStepRuntime for FakeReadbackRuntime {
             options.connected_root,
             PathBuf::from("/synthetic/connected")
         );
+        if self.scenario == Scenario::InvalidRemotePathBeforeLookup {
+            assert_eq!(paths, ["../unsafe"]);
+            return Err(ExecutionError::new(
+                "readback deploy path is unsafe or non-canonical",
+            ));
+        }
         assert_eq!(paths, ["layout/theme.liquid"]);
         Ok(FrozenReadbackAuthority {
             expected_files: BTreeMap::from([(
@@ -806,6 +814,18 @@ fn co_mutated_present_duplicate_stops_after_two_authority_git_calls_in_serial_wo
             "process_category": "validation",
         }))
     );
+    assert!(
+        outcome
+            .report
+            .cannot_claim
+            .contains(&GOVERNED_BLOB_LOOKUP_CANNOT_CLAIM.to_owned())
+    );
+    assert!(
+        !outcome
+            .report
+            .cannot_claim
+            .contains(&TEMP_CLEANUP_CANNOT_CLAIM.to_owned())
+    );
 }
 
 #[test]
@@ -911,6 +931,18 @@ fn three_scans_precede_binding_freeze_and_post_third_scan_dist_drift_cannot_chan
     );
     assert_eq!(outcome.report.status, ExecutionStatus::Incomplete);
     assert!(outcome.report.readback.is_some());
+    assert!(
+        outcome
+            .report
+            .cannot_claim
+            .contains(&GOVERNED_BLOB_LOOKUP_CANNOT_CLAIM.to_owned())
+    );
+    assert!(
+        outcome
+            .report
+            .cannot_claim
+            .contains(&TEMP_CLEANUP_CANNOT_CLAIM.to_owned())
+    );
 }
 
 #[test]
@@ -975,6 +1007,41 @@ fn local_readback_uses_third_scan_artifact_bytes_without_remote_binding_or_git_f
     assert_eq!(runtime.log.borrow().as_slice(), ["scan2", "scan3", "pull"]);
     assert!(runtime.delivered_commit_bytes);
     assert!(result.readback.is_some());
+    assert_eq!(result.readback_poll_interval_nanos, Some(5_000_000_000));
+    assert_eq!(result.readback_poll_timeout_nanos, Some(120_000_000_000));
+    assert_eq!(result.cannot_claim, [TEMP_CLEANUP_CANNOT_CLAIM.to_owned()]);
+}
+
+#[test]
+fn invalid_first_remote_path_fails_before_governed_blob_lookup_limitation_exists() {
+    let mut configured = plan();
+    configured.readback_paths = vec!["../unsafe".to_owned()];
+    let artifact = artifact_report();
+    let lineage = lineage_report();
+    let mut runtime = FakeReadbackRuntime {
+        scenario: Scenario::InvalidRemotePathBeforeLookup,
+        log: Rc::new(RefCell::new(Vec::new())),
+        fail_second_scan: false,
+        current_dist_bytes: b"local-artifact-bytes".to_vec(),
+        delivered_commit_bytes: false,
+    };
+
+    let (result, error) = run_readback_step_with_runtime(
+        &mut runtime,
+        &configured,
+        Some(&artifact),
+        Some(&lineage),
+        &TargetProcessContext::background(),
+        &PushProcessContext::background(),
+    );
+
+    assert!(error.is_some());
+    assert_eq!(
+        runtime.log.borrow().as_slice(),
+        ["scan2", "scan3", "binding", "git-freeze"]
+    );
+    assert!(!runtime.delivered_commit_bytes);
+    assert!(result.cannot_claim.is_empty());
 }
 
 #[cfg(unix)]

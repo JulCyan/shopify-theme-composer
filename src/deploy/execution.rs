@@ -23,17 +23,22 @@ use super::lineage::{
     consume_lineage_runtime_report_staged, project_safe_theme_path,
     revalidate_governed_lineage_staged,
 };
-use super::plan::{Plan, Step, StepId, StepStatus, ThemeCheckMode, readback_command};
+use super::plan::{
+    DEFAULT_THEME_CHECK_CONFIG, Plan, Step, StepId, StepStatus, ThemeCheckMode, readback_command,
+};
 use super::push::{
     PushGitRunner, PushOptions, PushProcessContext, PushSuccessReport, SystemPushGitRunner,
     push_governed_deploy_with_runner,
 };
 use super::readback::{
-    FrozenDeployBindingOptions, FrozenReadbackAuthority, GovernedReadbackOptions,
-    ReadbackDeliveryError, ReadbackDeliveryOptions, ReadbackDeliveryResult,
-    SystemGovernedReadbackGitRunner, SystemReadbackFilesystem, SystemReadbackPollTimer,
-    SystemThemePullRunner, clean_readback_path, freeze_governed_readback_with_runner,
-    run_readback_delivery_with, validate_frozen_deploy_binding_with_runner,
+    DEFAULT_READBACK_POLL_INTERVAL_NANOS, DEFAULT_READBACK_POLL_TIMEOUT_NANOS,
+    FrozenDeployBindingOptions, FrozenReadbackAuthority, GOVERNED_BLOB_LOOKUP_CANNOT_CLAIM,
+    GovernedReadbackOptions, ReadbackDeliveryError, ReadbackDeliveryOptions,
+    ReadbackDeliveryResult, SystemGovernedReadbackGitRunner, SystemReadbackFilesystem,
+    SystemReadbackPollTimer, SystemThemePullRunner, TEMP_CLEANUP_CANNOT_CLAIM, clean_readback_path,
+    effective_readback_poll_interval, effective_readback_poll_timeout,
+    freeze_governed_readback_with_runner, go_duration_string, run_readback_delivery_with,
+    validate_frozen_deploy_binding_with_runner,
 };
 use super::runtime::Run;
 use super::source_gate::{SourceBranchGateStatus, inspect_source_branch_gate_with_git};
@@ -41,7 +46,11 @@ use super::sync::{
     SyncGitRunner, SyncProcessContext, synchronize_deploy_branch_with_runner_and_context,
 };
 use super::target::{ResolutionStatus, TargetProcessContext, revalidate_shopify_target};
-use super::theme_check::{ThemeCheckCandidateAuthority, run_theme_check_workflow};
+use super::theme_check::{
+    THEME_CHECK_CONFIG_FILESYSTEM_CANNOT_CLAIM, THEME_CHECK_EXECUTABLE_IDENTITY_CANNOT_CLAIM,
+    THEME_CHECK_JSON_CAPTURE_CANNOT_CLAIM, THEME_CHECK_SNAPSHOT_CLEANUP_CANNOT_CLAIM,
+    ThemeCheckCandidateAuthority, ThemeCheckWorkflowOutcome, run_theme_check_workflow,
+};
 use super::unicode15::trim_space;
 
 const REPORT_STAGE: &str = "Shopify Theme Composer deploy execution";
@@ -53,6 +62,72 @@ const SOURCE_OBJECT_RESIDUE_LIMITATION: &str =
 const RUNTIME_READER_PREFLIGHT_LIMITATION: &str = "runtime manifest and artifact validation symlink preflight does not bind subsequent file reads";
 const RUNTIME_READER_FINAL_READ_LIMITATION: &str =
     "runtime step report final read is not identity-bound to prior artifact validation";
+const RUNTIME_ROOT_LIMITATION: &str = "runtime path preflight does not bind subsequent directory creation or mutation to the validated root";
+const CONNECTOR_READBACK_LIMITATION: &str = "Shopify Connector readback has not been completed";
+const PUBLISH_LIMITATION: &str = "Shopify theme publish has not been executed";
+const ROLLOUT_LIMITATION: &str = "all configured store rollouts have not been completed";
+const BINDING_LIMITATION: &str =
+    "Shopify connected branch is operator-declared and not independently read from Shopify";
+const FINALIZATION_LIMITATION: &str =
+    "OpenSpec-native evidence finalization has not been completed";
+const PUSH_VERIFICATION_LIMITATION: &str = "deploy branch push final verification is incomplete";
+const FINAL_CAS_LIMITATION: &str = "deploy branch final remote CAS is incomplete";
+const THEME_CHECK_NONE_LIMITATION: &str =
+    "Theme Check was not requested and the deploy merge cannot be claimed as Theme Check passed";
+const NO_CONTENT_LIMITATION: &str = "this deploy changed no theme-tree content and does not prove a Shopify Connector content write";
+const POST_THEME_CHECK_LIMITATION: &str = "post-deploy Theme Check did not pass";
+const ARTIFACT_REACHABILITY_THEME_CHECK_LIMITATION: &str = "artifact reachability through the deploy merge second parent does not prove Theme Check passed";
+const LINEAGE_TEMP_CLEANUP_LIMITATION: &str =
+    "lineage temporary-index cleanup outcome is not observable";
+const LINEAGE_ROLLBACK_LIMITATION: &str =
+    "lineage failure does not prove local Git state was rolled back";
+
+const PUSHED_READBACK_INCOMPLETE_BASE: [&str; 6] = [
+    CONNECTOR_READBACK_LIMITATION,
+    PUBLISH_LIMITATION,
+    ROLLOUT_LIMITATION,
+    BINDING_LIMITATION,
+    FINALIZATION_LIMITATION,
+    RUNTIME_ROOT_LIMITATION,
+];
+const FINAL_CAS_INCOMPLETE_BASE: [&str; 6] = [
+    FINAL_CAS_LIMITATION,
+    PUBLISH_LIMITATION,
+    ROLLOUT_LIMITATION,
+    BINDING_LIMITATION,
+    FINALIZATION_LIMITATION,
+    RUNTIME_ROOT_LIMITATION,
+];
+const PASSED_BASE: [&str; 5] = [
+    PUBLISH_LIMITATION,
+    ROLLOUT_LIMITATION,
+    BINDING_LIMITATION,
+    FINALIZATION_LIMITATION,
+    RUNTIME_ROOT_LIMITATION,
+];
+const POST_THEME_CHECK_FAILURE_BASE: [&str; 7] = [
+    POST_THEME_CHECK_LIMITATION,
+    ARTIFACT_REACHABILITY_THEME_CHECK_LIMITATION,
+    PUBLISH_LIMITATION,
+    ROLLOUT_LIMITATION,
+    BINDING_LIMITATION,
+    FINALIZATION_LIMITATION,
+    RUNTIME_ROOT_LIMITATION,
+];
+const CONDITIONAL_LIMITATIONS: [&str; 12] = [
+    RUNTIME_READER_PREFLIGHT_LIMITATION,
+    RUNTIME_READER_FINAL_READ_LIMITATION,
+    CONNECTED_ORIGIN_SAMPLE_LIMITATION,
+    SOURCE_OBJECT_RESIDUE_LIMITATION,
+    THEME_CHECK_CONFIG_FILESYSTEM_CANNOT_CLAIM,
+    THEME_CHECK_EXECUTABLE_IDENTITY_CANNOT_CLAIM,
+    THEME_CHECK_SNAPSHOT_CLEANUP_CANNOT_CLAIM,
+    THEME_CHECK_JSON_CAPTURE_CANNOT_CLAIM,
+    GOVERNED_BLOB_LOOKUP_CANNOT_CLAIM,
+    TEMP_CLEANUP_CANNOT_CLAIM,
+    LINEAGE_TEMP_CLEANUP_LIMITATION,
+    LINEAGE_ROLLBACK_LIMITATION,
+];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -161,6 +236,8 @@ pub struct ExecutionStepResult {
     pub readback_paths: Vec<String>,
     pub pushed_ref: Option<String>,
     pub readback: Option<serde_json::Value>,
+    pub readback_poll_interval_nanos: Option<i64>,
+    pub readback_poll_timeout_nanos: Option<i64>,
     pub connected_network_attempted: bool,
     pub commit_availability_fetch_attempted: bool,
     pub runtime_report_reader_attempted: bool,
@@ -718,21 +795,7 @@ where
                 &self.context.target,
                 &self.context.push,
             );
-            return (
-                ExecutionStepResult {
-                    summary: outcome.summary,
-                    evidence: outcome.evidence,
-                    cannot_claim: outcome
-                        .cannot_claim
-                        .into_iter()
-                        .map(str::to_owned)
-                        .collect(),
-                    ..ExecutionStepResult::default()
-                },
-                outcome.error.map(|error| {
-                    ExecutionError::with_exit_code(error.to_string(), error.exit_code())
-                }),
-            );
+            return project_theme_check_workflow_outcome(outcome);
         }
         if step.id == StepId::DeployBranchSync {
             let source_root = if self.root.as_os_str().is_empty() {
@@ -791,10 +854,52 @@ fn unavailable_theme_check_authority(
 ) -> (ExecutionStepResult, Option<ExecutionError>) {
     (
         ExecutionStepResult {
-            summary: "Theme Check failed during input-freeze".to_owned(),
+            summary: "step theme-check failed during input-freeze".to_owned(),
+            evidence: Some(serde_json::json!({
+                "failure_phase": "input-freeze",
+                "process_category": "validation",
+            })),
             ..ExecutionStepResult::default()
         },
         Some(ExecutionError::new(context)),
+    )
+}
+
+fn project_theme_check_workflow_outcome(
+    outcome: ThemeCheckWorkflowOutcome,
+) -> (ExecutionStepResult, Option<ExecutionError>) {
+    let ThemeCheckWorkflowOutcome {
+        summary,
+        mut evidence,
+        cannot_claim,
+        error,
+    } = outcome;
+    let error = error.map(|error| {
+        let phase = theme_check_report_phase(error.category());
+        let evidence = evidence.get_or_insert_with(|| serde_json::json!({}));
+        let evidence = evidence
+            .as_object_mut()
+            .expect("Theme Check safe evidence is an object");
+        evidence.insert("failure_phase".to_owned(), serde_json::json!(phase));
+        if let Some(exit_code) = error.exit_code().filter(|exit_code| *exit_code > 0) {
+            evidence.insert("process_category".to_owned(), serde_json::json!("nonzero"));
+            evidence.insert("exit_status".to_owned(), serde_json::json!(exit_code));
+        } else if !matches!(phase, "cli-identity" | "text-process" | "json-process") {
+            evidence.insert(
+                "process_category".to_owned(),
+                serde_json::json!("validation"),
+            );
+        }
+        ExecutionError::with_exit_code(error.to_string(), error.exit_code())
+    });
+    (
+        ExecutionStepResult {
+            summary,
+            evidence,
+            cannot_claim: cannot_claim.into_iter().map(str::to_owned).collect(),
+            ..ExecutionStepResult::default()
+        },
+        error,
     )
 }
 
@@ -1025,9 +1130,19 @@ pub fn run_readback_step_with_runtime<Runtime: ReadbackStepRuntime + ?Sized>(
             artifact_commit: artifact_commit.clone(),
             context: push_context.clone(),
         };
+        let governed_blob_lookup_attempted =
+            governed_blob_lookup_will_attempt(&plan.readback_paths);
         let authority = match runtime.freeze_remote_authority(&governed, &plan.readback_paths) {
             Ok(authority) => authority,
-            Err(error) => return readback_step_failure("expected-freeze", error),
+            Err(error) => {
+                let (mut result, error) = readback_step_failure("expected-freeze", error);
+                if governed_blob_lookup_attempted {
+                    result
+                        .cannot_claim
+                        .push(GOVERNED_BLOB_LOOKUP_CANNOT_CLAIM.to_owned());
+                }
+                return (result, error);
+            }
         };
         (
             authority,
@@ -1049,6 +1164,16 @@ pub fn run_readback_step_with_runtime<Runtime: ReadbackStepRuntime + ?Sized>(
             String::new(),
         )
     };
+    let result_deploy_commit = nonempty(expected_deploy_commit.clone());
+    let result_artifact_commit = nonempty(artifact_commit.clone());
+    let result_lineage_commit = lineage_report.and_then(|report| report.lineage_commit.clone());
+    let result_lineage_outcome = lineage_report.and_then(|report| report.outcome);
+    let configured_poll_interval_nanos = runtime.configured_poll_interval_nanos();
+    let configured_poll_timeout_nanos = runtime.configured_poll_timeout_nanos();
+    let readback_poll_interval_nanos =
+        effective_readback_poll_interval(configured_poll_interval_nanos);
+    let readback_poll_timeout_nanos =
+        effective_readback_poll_timeout(configured_poll_timeout_nanos);
     let delivery_options = ReadbackDeliveryOptions {
         pull: super::readback::PullOptions {
             store: target.shopify_store.clone(),
@@ -1067,18 +1192,31 @@ pub fn run_readback_step_with_runtime<Runtime: ReadbackStepRuntime + ?Sized>(
         deploy_branch: plan.deploy_branch.clone(),
         governed_deploy_commit,
         artifact_commit,
-        configured_poll_interval_nanos: runtime.configured_poll_interval_nanos(),
-        configured_poll_timeout_nanos: runtime.configured_poll_timeout_nanos(),
+        configured_poll_interval_nanos,
+        configured_poll_timeout_nanos,
     };
     let (delivery, error) = runtime.deliver(delivery_options, target_context, push_context);
     let readback = delivery
         .readback
         .as_ref()
         .map(|readback| serde_json::to_value(readback).expect("readback result serializes"));
+    let mut cannot_claim = Vec::with_capacity(2);
+    if plan.remote_write && governed_blob_lookup_will_attempt(&plan.readback_paths) {
+        cannot_claim.push(GOVERNED_BLOB_LOOKUP_CANNOT_CLAIM.to_owned());
+    }
+    cannot_claim.push(TEMP_CLEANUP_CANNOT_CLAIM.to_owned());
     let result = ExecutionStepResult {
         summary: delivery.summary,
         evidence: Some(delivery.evidence),
+        cannot_claim,
         readback,
+        deploy_commit: result_deploy_commit,
+        artifact_commit: result_artifact_commit,
+        lineage_commit: result_lineage_commit,
+        lineage_outcome: result_lineage_outcome,
+        readback_paths: plan.readback_paths.clone(),
+        readback_poll_interval_nanos: Some(readback_poll_interval_nanos),
+        readback_poll_timeout_nanos: Some(readback_poll_timeout_nanos),
         ..ExecutionStepResult::default()
     };
     let error =
@@ -1114,12 +1252,19 @@ fn freeze_local_readback_authority(
     })
 }
 
+fn governed_blob_lookup_will_attempt(paths: &[String]) -> bool {
+    let Some(raw) = paths.first() else {
+        return false;
+    };
+    clean_readback_path(raw).is_ok_and(|path| path == *raw)
+}
+
 fn readback_step_failure(
     phase: &'static str,
     error: ExecutionError,
 ) -> (ExecutionStepResult, Option<ExecutionError>) {
     let mut evidence = serde_json::Map::new();
-    if let Some(exit_status) = error.discovered_exit_code {
+    if let Some(exit_status) = error.discovered_exit_code.filter(|status| *status > 0) {
         evidence.insert("exit_status".to_owned(), serde_json::json!(exit_status));
     }
     evidence.insert("failure_phase".to_owned(), serde_json::json!(phase));
@@ -1560,6 +1705,7 @@ pub fn execute_with_adapter<Adapter: ExecutionAdapter>(
     let source_before = safe_source_commit(adapter.source_commit());
     let mut report = new_execution_report(plan.clone(), &source_before);
     let mut validated_artifact_report: Option<DeployArtifactReport> = None;
+    let mut validated_lineage_report: Option<LineageReport> = None;
 
     if let Err(error) = adapter.validate_execution(&plan) {
         report.status = ExecutionStatus::Failed;
@@ -1646,9 +1792,17 @@ pub fn execute_with_adapter<Adapter: ExecutionAdapter>(
             }
         }
         let (mut result, error) = adapter.run_step(&step, &plan);
-        for limitation in &result.cannot_claim {
-            append_limitation_once(&mut report.cannot_claim, limitation);
-        }
+        let returned_readback = result.readback.take();
+        let returned_readback_present = returned_readback.is_some();
+        let returned_readback_passed = returned_readback.as_ref().is_some_and(readback_passed);
+        result.readback = if step.id == StepId::Readback {
+            returned_readback
+                .as_ref()
+                .and_then(|readback| project_readback_fact(&plan, readback))
+        } else {
+            None
+        };
+        append_closed_step_limitations(step.id, &mut report.cannot_claim, &result.cannot_claim);
         if result.runtime_report_reader_attempted {
             append_limitation_once(
                 &mut report.cannot_claim,
@@ -1680,11 +1834,134 @@ pub fn execute_with_adapter<Adapter: ExecutionAdapter>(
                 .push(SOURCE_OBJECT_RESIDUE_LIMITATION.to_owned());
         }
         if let Some(error) = error {
-            if step.id == StepId::Push {
-                result.evidence = Some(project_push_failure_evidence(result.evidence.as_ref()));
+            result.evidence = Some(project_step_failure_evidence(
+                step.id,
+                result.evidence.as_ref(),
+            ));
+            if result
+                .evidence
+                .as_ref()
+                .and_then(|evidence| evidence.get("failure_phase"))
+                .and_then(serde_json::Value::as_str)
+                .is_none()
+            {
+                return step_projection_failure_with_exit_code(
+                    report,
+                    index,
+                    adapter,
+                    &source_before,
+                    step.id,
+                    default_failure_phase(step.id),
+                    error.observed_exit_code(),
+                );
+            }
+            if step.id == StepId::DeployBranchSync {
+                let Some(evidence) =
+                    bind_sync_failure_evidence(&plan, &result, result.evidence.as_ref())
+                else {
+                    return step_projection_failure_with_exit_code(
+                        report,
+                        index,
+                        adapter,
+                        &source_before,
+                        step.id,
+                        "result-identity",
+                        error.observed_exit_code(),
+                    );
+                };
+                result.evidence = Some(evidence);
+            }
+            if step.id == StepId::ThemeCheck
+                && theme_check_failure_requires_authority(result.evidence.as_ref())
+            {
+                let Some(evidence) = bind_theme_check_evidence(
+                    &plan,
+                    &report,
+                    validated_artifact_report.as_ref(),
+                    validated_lineage_report.as_ref(),
+                    result.evidence.as_ref(),
+                    ThemeCheckProjectionKind::RatchetFailure,
+                ) else {
+                    return step_projection_failure_with_exit_code(
+                        report,
+                        index,
+                        adapter,
+                        &source_before,
+                        step.id,
+                        "consistency",
+                        error.observed_exit_code(),
+                    );
+                };
+                result.evidence = Some(evidence);
+            }
+            if step.id == StepId::Readback
+                && !readback_failure_requires_passed_fact(result.evidence.as_ref())
+            {
+                result.readback = None;
+            }
+            if step.id == StepId::Readback
+                && readback_failure_requires_passed_fact(result.evidence.as_ref())
+            {
+                if !returned_readback_passed {
+                    return step_projection_failure_with_exit_code(
+                        report,
+                        index,
+                        adapter,
+                        &source_before,
+                        step.id,
+                        "result-construction",
+                        error.observed_exit_code(),
+                    );
+                }
+                let bound = bind_readback_evidence(
+                    &plan,
+                    &report,
+                    validated_artifact_report.as_ref(),
+                    validated_lineage_report.as_ref(),
+                    &result,
+                    result.evidence.as_ref(),
+                    ReadbackProjectionKind::LateFailure,
+                );
+                let Some(evidence) = bound.filter(|evidence| {
+                    result.readback.is_some()
+                        && readback_fact_matches_evidence(result.readback.as_ref(), Some(evidence))
+                }) else {
+                    return step_projection_failure_with_exit_code(
+                        report,
+                        index,
+                        adapter,
+                        &source_before,
+                        step.id,
+                        "result-construction",
+                        error.observed_exit_code(),
+                    );
+                };
+                result.evidence = Some(evidence);
+            }
+            if step.id == StepId::Push && push_failure_has_domain(result.evidence.as_ref()) {
+                let Some(evidence) = bind_push_failure_evidence(
+                    &plan,
+                    &result,
+                    report.deploy_commit.as_deref(),
+                    result.evidence.as_ref(),
+                ) else {
+                    return step_projection_failure_with_exit_code(
+                        report,
+                        index,
+                        adapter,
+                        &source_before,
+                        step.id,
+                        "post-push-remote-binding",
+                        error.observed_exit_code(),
+                    );
+                };
+                result.evidence = Some(evidence);
+            }
+            if step.id == StepId::Push && push_command_attempted(result.evidence.as_ref()) {
+                report.cannot_claim =
+                    push_verification_incomplete_cannot_claim(&report.cannot_claim);
             }
             if step.id == StepId::Readback {
-                result.evidence = Some(project_readback_failure_evidence(result.evidence.as_ref()));
                 if let Some(readback) = result.readback.take() {
                     if readback_passed(&readback) {
                         report.deployment_status = DeploymentStatus::ReadbackVerified;
@@ -1716,6 +1993,14 @@ pub fn execute_with_adapter<Adapter: ExecutionAdapter>(
             report.stop_reason = Some(format!("{} failed: {error}", step.id));
             if step.id == StepId::ThemeCheck {
                 report.theme_check_status = ThemeCheckStatus::Failed;
+                if plan.theme_check_mode == ThemeCheckMode::Post
+                    && report.deployment_status == DeploymentStatus::ReadbackVerified
+                {
+                    report.cannot_claim = post_theme_check_failure_cannot_claim(
+                        &report.cannot_claim,
+                        report_deploy_content_changed(&report),
+                    );
+                }
             }
             if report.deployment_status == DeploymentStatus::NotStarted
                 && step.id != StepId::ThemeCheck
@@ -1723,12 +2008,9 @@ pub fn execute_with_adapter<Adapter: ExecutionAdapter>(
                 report.deployment_status = DeploymentStatus::Failed;
             }
             report.steps[index].status = Some(StepStatus::Failed);
-            report.steps[index].summary = error.to_string();
+            report.steps[index].summary = closed_failure_summary(step.id, result.evidence.as_ref());
             if evidence_present(result.evidence.as_ref()) {
                 report.steps[index].evidence = result.evidence;
-            }
-            if !trim_space(&result.summary).is_empty() {
-                report.steps[index].summary = result.summary;
             }
             mark_all(&mut report.steps[index + 1..], StepStatus::Skipped);
             report.source_commit_after = source_after(adapter, &source_before);
@@ -1814,7 +2096,7 @@ pub fn execute_with_adapter<Adapter: ExecutionAdapter>(
 
         if step.id == StepId::ArtifactLineageMerge {
             let Some(lineage_report) = result.lineage_report.as_ref() else {
-                return step_precheck_failure(
+                return step_post_result_failure(
                     report,
                     index,
                     adapter,
@@ -1822,10 +2104,12 @@ pub fn execute_with_adapter<Adapter: ExecutionAdapter>(
                     step.id,
                     "report-binding",
                     ExecutionError::new("lineage step returned no structured governed result"),
+                    ExecutionStatus::Failed,
+                    DeploymentStatus::Failed,
                 );
             };
             if !valid_lineage_structured_result(lineage_report) {
-                return step_precheck_failure(
+                return step_post_result_failure(
                     report,
                     index,
                     adapter,
@@ -1833,6 +2117,8 @@ pub fn execute_with_adapter<Adapter: ExecutionAdapter>(
                     step.id,
                     "report-binding",
                     ExecutionError::new("lineage step returned invalid governed identities"),
+                    ExecutionStatus::Failed,
+                    DeploymentStatus::Failed,
                 );
             }
             result.summary = "Governed artifact lineage validated".to_owned();
@@ -1842,6 +2128,7 @@ pub fn execute_with_adapter<Adapter: ExecutionAdapter>(
             result.lineage_commit = lineage_report.lineage_commit.clone();
             result.lineage_outcome = lineage_report.outcome;
             result.readback_paths = lineage_report.readback_paths.clone().unwrap_or_default();
+            validated_lineage_report = Some(lineage_report.clone());
             let deploy_commit = lineage_report
                 .deploy_commit
                 .as_deref()
@@ -1863,7 +2150,7 @@ pub fn execute_with_adapter<Adapter: ExecutionAdapter>(
 
         if step.id == StepId::Push {
             let Some(push_report) = result.push_report.as_ref() else {
-                return step_precheck_failure(
+                return step_post_result_failure(
                     report,
                     index,
                     adapter,
@@ -1871,6 +2158,8 @@ pub fn execute_with_adapter<Adapter: ExecutionAdapter>(
                     step.id,
                     "post-push-remote-binding",
                     ExecutionError::new("push step returned no structured confirmed result"),
+                    ExecutionStatus::Incomplete,
+                    DeploymentStatus::Failed,
                 );
             };
             if !valid_push_structured_result(
@@ -1878,7 +2167,7 @@ pub fn execute_with_adapter<Adapter: ExecutionAdapter>(
                 report.deploy_commit.as_deref(),
                 &plan.deploy_branch,
             ) {
-                return step_precheck_failure(
+                return step_post_result_failure(
                     report,
                     index,
                     adapter,
@@ -1886,6 +2175,8 @@ pub fn execute_with_adapter<Adapter: ExecutionAdapter>(
                     step.id,
                     "post-push-remote-binding",
                     ExecutionError::new("push step returned invalid confirmed identities"),
+                    ExecutionStatus::Incomplete,
+                    DeploymentStatus::Failed,
                 );
             }
             result.summary =
@@ -1894,16 +2185,116 @@ pub fn execute_with_adapter<Adapter: ExecutionAdapter>(
             result.pushed_ref = Some(push_report.pushed_ref.clone());
         }
 
+        result.evidence = match project_step_success_evidence(
+            step.id,
+            result.evidence.as_ref(),
+            plan.remote_write,
+        ) {
+            Ok(evidence) => Some(evidence),
+            Err(phase) => {
+                return step_projection_failure(
+                    report,
+                    index,
+                    adapter,
+                    &source_before,
+                    step.id,
+                    phase,
+                );
+            }
+        };
+        if step.id == StepId::DeployBranchSync {
+            let Some(evidence) =
+                bind_sync_success_evidence(&plan, &result, result.evidence.as_ref())
+            else {
+                return step_validation_failure(
+                    report,
+                    index,
+                    adapter,
+                    &source_before,
+                    step.id,
+                    "result-identity",
+                    ExecutionError::new(
+                        "deploy-branch-sync returned an incomplete or invalid safe evidence projection",
+                    ),
+                    ExecutionStatus::Failed,
+                    None,
+                );
+            };
+            result.evidence = Some(evidence);
+        }
+        if step.id == StepId::ThemeCheck {
+            let Some(evidence) = bind_theme_check_evidence(
+                &plan,
+                &report,
+                validated_artifact_report.as_ref(),
+                validated_lineage_report.as_ref(),
+                result.evidence.as_ref(),
+                ThemeCheckProjectionKind::Success,
+            ) else {
+                return step_projection_failure(
+                    report,
+                    index,
+                    adapter,
+                    &source_before,
+                    step.id,
+                    "consistency",
+                );
+            };
+            result.evidence = Some(evidence);
+        }
+        if step.id == StepId::Readback {
+            let Some(evidence) = bind_readback_evidence(
+                &plan,
+                &report,
+                validated_artifact_report.as_ref(),
+                validated_lineage_report.as_ref(),
+                &result,
+                result.evidence.as_ref(),
+                ReadbackProjectionKind::Success,
+            ) else {
+                return step_projection_failure(
+                    report,
+                    index,
+                    adapter,
+                    &source_before,
+                    step.id,
+                    "result-construction",
+                );
+            };
+            result.evidence = Some(evidence);
+        }
+        if step.id == StepId::Readback
+            && (!returned_readback_present
+                || result.readback.is_none()
+                || !readback_fact_matches_evidence(
+                    result.readback.as_ref(),
+                    result.evidence.as_ref(),
+                ))
+        {
+            return step_projection_failure(
+                report,
+                index,
+                adapter,
+                &source_before,
+                step.id,
+                "result-construction",
+            );
+        }
+        result.summary =
+            closed_success_summary(step.id, plan.theme_check_mode, result.evidence.as_ref());
+
         report.steps[index].status = Some(StepStatus::Passed);
         report.steps[index].summary = result.summary;
         report.steps[index].evidence = result.evidence;
         if step.id == StepId::ThemeCheck {
             report.theme_check_status = ThemeCheckStatus::Passed;
         }
-        if let Some(deploy_commit) = result.deploy_commit.filter(|value| canonical_sha(value)) {
+        if step.id == StepId::ArtifactLineageMerge
+            && let Some(deploy_commit) = result.deploy_commit.filter(|value| canonical_sha(value))
+        {
             report.deploy_commit = Some(deploy_commit);
         }
-        if !result.readback_paths.is_empty() {
+        if step.id == StepId::ArtifactLineageMerge && !result.readback_paths.is_empty() {
             plan.readback_paths.clone_from(&result.readback_paths);
             report
                 .plan
@@ -1914,11 +2305,22 @@ pub fn execute_with_adapter<Adapter: ExecutionAdapter>(
             replace_readback_command(&mut report.steps, &command);
             report.plan.steps.clone_from(&plan.steps);
         }
-        if let Some(pushed_ref) = result.pushed_ref {
+        if step.id == StepId::Push
+            && let Some(pushed_ref) = result.pushed_ref
+        {
             report.pushed_ref = Some(pushed_ref);
             report.deployment_status = DeploymentStatus::Pushed;
+            if step.id == StepId::Push {
+                report.cannot_claim = select_cannot_claim_base(
+                    &report.cannot_claim,
+                    &[],
+                    &PUSHED_READBACK_INCOMPLETE_BASE,
+                );
+            }
         }
-        if let Some(readback) = result.readback {
+        if step.id == StepId::Readback
+            && let Some(readback) = result.readback
+        {
             if readback_passed(&readback) {
                 report.deployment_status = DeploymentStatus::ReadbackVerified;
             }
@@ -1939,6 +2341,7 @@ pub fn execute_with_adapter<Adapter: ExecutionAdapter>(
         };
     }
     report.status = ExecutionStatus::Passed;
+    report.cannot_claim = passed_cannot_claim(&report);
     ExecutionOutcome {
         report,
         error: None,
@@ -2118,6 +2521,7 @@ fn confirmed_ambiguous_push(
         .and_then(serde_json::Value::as_object);
     let expected_commit = expected_deploy_commit.filter(|commit| canonical_sha(commit));
     result.pushed_ref.as_deref() == Some(expected_ref.as_str())
+        && evidence.is_some_and(valid_ambiguous_push_failure_evidence)
         && evidence
             .and_then(|evidence| evidence.get("remote_binding_status"))
             .and_then(serde_json::Value::as_str)
@@ -2132,9 +2536,961 @@ fn confirmed_ambiguous_push(
             == expected_commit
 }
 
+fn project_step_failure_evidence(
+    step: StepId,
+    evidence: Option<&serde_json::Value>,
+) -> serde_json::Value {
+    match step {
+        StepId::DeployBranchSync => project_sync_failure_evidence(evidence),
+        StepId::Artifact | StepId::ArtifactLineageMerge => {
+            project_diagnostic_evidence(step, evidence)
+        }
+        StepId::ThemeCheck => project_theme_check_failure_evidence(evidence),
+        StepId::Push => project_push_failure_evidence(evidence),
+        StepId::Readback => project_readback_failure_evidence(evidence),
+    }
+}
+
+fn project_step_success_evidence(
+    step: StepId,
+    evidence: Option<&serde_json::Value>,
+    remote_write: bool,
+) -> Result<serde_json::Value, &'static str> {
+    let projected = match step {
+        StepId::DeployBranchSync => project_sync_success_evidence(evidence),
+        StepId::Artifact => project_artifact_evidence(evidence),
+        StepId::ArtifactLineageMerge => project_lineage_success_evidence(evidence),
+        StepId::ThemeCheck => project_theme_check_success_evidence(evidence),
+        StepId::Push => project_push_success_evidence(evidence),
+        StepId::Readback => project_readback_success_evidence(evidence),
+    };
+    if valid_projected_success_evidence(step, &projected, remote_write) {
+        Ok(projected)
+    } else {
+        Err(match step {
+            StepId::DeployBranchSync => "result-identity",
+            StepId::Artifact => "structured-result",
+            StepId::ArtifactLineageMerge => "report-binding",
+            StepId::ThemeCheck => "consistency",
+            StepId::Push => "post-push-remote-binding",
+            StepId::Readback => "result-construction",
+        })
+    }
+}
+
+fn valid_projected_success_evidence(
+    step: StepId,
+    evidence: &serde_json::Value,
+    remote_write: bool,
+) -> bool {
+    let Some(evidence) = evidence.as_object() else {
+        return false;
+    };
+    match step {
+        StepId::DeployBranchSync => {
+            // The frozen source allows an empty M0 fake seam to pass the high-level
+            // identity gate and continue. Production sync returns the full 12-key shape.
+            evidence.is_empty() || evidence.len() == 12
+        }
+        StepId::Artifact => evidence.len() == 5,
+        StepId::ArtifactLineageMerge => {
+            evidence.len() == 10
+                && evidence
+                    .get("readback_paths")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|paths| !paths.is_empty())
+        }
+        StepId::Push => {
+            let count = evidence
+                .get("deploy_delta_path_count")
+                .and_then(serde_json::Value::as_u64);
+            let paths = evidence
+                .get("deploy_delta_paths")
+                .and_then(serde_json::Value::as_array);
+            evidence.len() == 11
+                && count.zip(paths).is_some_and(|(count, paths)| {
+                    count >= paths.len() as u64
+                        && evidence
+                            .get("deploy_content_changed")
+                            .and_then(serde_json::Value::as_bool)
+                            == Some(count > 0)
+                        && (evidence
+                            .get("deploy_delta_paths_withheld")
+                            .and_then(serde_json::Value::as_bool)
+                            == Some(true)
+                            || count == paths.len() as u64)
+                })
+        }
+        StepId::Readback => {
+            let expected_len = if remote_write { 13 } else { 12 };
+            let expected_commit = evidence
+                .get("readback_expected_deploy_commit")
+                .and_then(serde_json::Value::as_str);
+            let final_remote_sha = evidence
+                .get("final_remote_sha")
+                .and_then(serde_json::Value::as_str);
+            let remote_shape = evidence
+                .get("final_remote_cas_status")
+                .and_then(serde_json::Value::as_str)
+                == Some(if remote_write {
+                    "passed"
+                } else {
+                    "not_applicable"
+                })
+                && if remote_write {
+                    expected_commit.is_some_and(canonical_sha)
+                        && final_remote_sha == expected_commit
+                } else {
+                    expected_commit == Some("") && final_remote_sha == Some("")
+                }
+                && evidence.get("expected_missing_paths").is_some_and(|paths| {
+                    if remote_write {
+                        paths.is_array()
+                    } else {
+                        paths.is_null()
+                    }
+                })
+                && evidence
+                    .get("readback_expected_source")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(if remote_write {
+                        "governed_deploy_commit"
+                    } else {
+                        "deploy_artifact"
+                    });
+            evidence.len() == expected_len
+                && evidence.contains_key("readback_attempts")
+                && evidence.contains_key("artifact_root_sha256")
+                && evidence.contains_key("verified_paths")
+                && evidence.contains_key("theme_id")
+                && evidence.contains_key("theme_name")
+                && evidence.contains_key("readback_poll_interval")
+                && evidence.contains_key("readback_poll_timeout")
+                && remote_shape
+                && evidence.contains_key("readback_expected_deploy_commit")
+                && evidence.contains_key("artifact_commit") == remote_write
+        }
+        StepId::ThemeCheck => match evidence.get("policy").and_then(serde_json::Value::as_str) {
+            Some("absolute-zero-errors") => evidence.len() == 11,
+            Some("frozen-deploy-changed-file-ratchet-v1") => evidence.len() == 27,
+            _ => false,
+        },
+    }
+}
+
+fn closed_failure_summary(step: StepId, evidence: Option<&serde_json::Value>) -> String {
+    let phase = evidence
+        .and_then(serde_json::Value::as_object)
+        .and_then(|evidence| evidence.get("failure_phase"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|phase| valid_failure_phase(step, phase))
+        .unwrap_or_else(|| default_failure_phase(step));
+    format!("step {step} failed during {phase}")
+}
+
+fn closed_success_summary(
+    step: StepId,
+    theme_check_mode: ThemeCheckMode,
+    evidence: Option<&serde_json::Value>,
+) -> String {
+    match step {
+        StepId::DeployBranchSync => {
+            let mode = evidence
+                .and_then(|evidence| evidence.get("sync_mode"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|mode| valid_sync_mode(mode))
+                .unwrap_or("merge");
+            format!("Connected deploy branch synchronization completed ({mode})")
+        }
+        StepId::Artifact => "Deploy artifact governance validated".to_owned(),
+        StepId::ArtifactLineageMerge => "Governed artifact lineage validated".to_owned(),
+        StepId::Push => {
+            "Deploy branch push and post-push remote-ref verification passed".to_owned()
+        }
+        StepId::Readback => "Shopify theme readback passed and final remote CAS matched".to_owned(),
+        StepId::ThemeCheck if theme_check_mode == ThemeCheckMode::Pre => {
+            "Pre-push Theme Check passed".to_owned()
+        }
+        StepId::ThemeCheck => "Post-readback Theme Check passed".to_owned(),
+    }
+}
+
+fn default_failure_phase(step: StepId) -> &'static str {
+    match step {
+        StepId::DeployBranchSync => "local-head",
+        StepId::Artifact => "command",
+        StepId::ArtifactLineageMerge => "command",
+        StepId::ThemeCheck => "input-freeze",
+        StepId::Push => "command-binding",
+        StepId::Readback => "path-authority",
+    }
+}
+
+fn valid_failure_phase(step: StepId, phase: &str) -> bool {
+    match step {
+        StepId::DeployBranchSync => matches!(
+            phase,
+            "local-head"
+                | "pull"
+                | "remote-head-after-pull"
+                | "conflict-inspection"
+                | "identity-validation"
+                | "merged-head"
+                | "local-ancestry"
+                | "remote-ancestry"
+                | "connected-readiness"
+                | "source-fetch"
+                | "source-remote-head"
+                | "commit-availability"
+                | "final-remote-cas"
+                | "result-identity"
+        ),
+        StepId::Artifact => matches!(
+            phase,
+            "command"
+                | "runtime-report-load"
+                | "report-decode"
+                | "governance-validation"
+                | "structured-result"
+        ),
+        StepId::ArtifactLineageMerge => matches!(
+            phase,
+            "source-revalidation"
+                | "artifact-authority"
+                | "command"
+                | "runtime-report-load"
+                | "report-decode"
+                | "report-binding"
+                | "governed-commit-validation"
+                | "readback-path-authority"
+        ),
+        StepId::Push => matches!(
+            phase,
+            "source-revalidation"
+                | "target-revalidation"
+                | "artifact-authority"
+                | "command-binding"
+                | "remote-preflight"
+                | "parent-ancestry"
+                | "governed-binding"
+                | "deploy-delta"
+                | "origin-revalidation"
+                | "push-command"
+                | "post-push-remote-binding"
+        ),
+        StepId::Readback => matches!(
+            phase,
+            "artifact-authority"
+                | "path-authority"
+                | "expected-freeze"
+                | "pull-polling"
+                | "result-construction"
+                | "final-remote-cas"
+                | "artifact-reachability"
+        ),
+        StepId::ThemeCheck => matches!(
+            phase,
+            "input-freeze"
+                | "snapshot-materialization"
+                | "cli-identity"
+                | "text-process"
+                | "json-process"
+                | "text-parse"
+                | "json-parse"
+                | "consistency"
+                | "ratchet"
+        ),
+    }
+}
+
+fn theme_check_report_phase(category: &str) -> &'static str {
+    if category.starts_with("snapshot-")
+        || matches!(category, "candidate-snapshot" | "baseline-snapshot")
+    {
+        return "snapshot-materialization";
+    }
+    if category.starts_with("identity-") {
+        return "cli-identity";
+    }
+    if matches!(category, "text-process" | "text-limit" | "process-command") {
+        return "text-process";
+    }
+    if category == "json-process" {
+        return "json-process";
+    }
+    if category.starts_with("text-") {
+        return "text-parse";
+    }
+    if category.starts_with("json-") {
+        return "json-parse";
+    }
+    if category.starts_with("consistency-") {
+        return "consistency";
+    }
+    if category == "ratchet" {
+        return "ratchet";
+    }
+    "input-freeze"
+}
+
+fn project_diagnostic_evidence(
+    step: StepId,
+    evidence: Option<&serde_json::Value>,
+) -> serde_json::Value {
+    let source = evidence.and_then(serde_json::Value::as_object);
+    let mut projected = serde_json::Map::new();
+    project_diagnostics(step, source, &mut projected);
+    serde_json::Value::Object(projected)
+}
+
+fn project_diagnostics(
+    step: StepId,
+    source: Option<&serde_json::Map<String, serde_json::Value>>,
+    projected: &mut serde_json::Map<String, serde_json::Value>,
+) -> Option<String> {
+    let phase = source
+        .and_then(|source| source.get("failure_phase"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|phase| valid_failure_phase(step, phase));
+    if let Some(phase) = phase {
+        projected.insert(
+            "failure_phase".to_owned(),
+            serde_json::Value::String(phase.to_owned()),
+        );
+    }
+    copy_if(source, projected, "process_category", |value| {
+        value.as_str().is_some_and(|category| {
+            matches!(
+                category,
+                "start" | "nonzero" | "cancelled" | "timeout" | "io" | "decode" | "validation"
+            )
+        })
+    });
+    copy_if(source, projected, "exit_status", |value| {
+        value
+            .as_i64()
+            .is_some_and(|status| status > 0 && i32::try_from(status).is_ok())
+    });
+    phase.map(str::to_owned)
+}
+
+fn copy_if(
+    source: Option<&serde_json::Map<String, serde_json::Value>>,
+    projected: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    valid: impl FnOnce(&serde_json::Value) -> bool,
+) {
+    if let Some(value) = source.and_then(|source| source.get(key))
+        && valid(value)
+    {
+        projected.insert(key.to_owned(), value.clone());
+    }
+}
+
+fn canonical_hash(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+}
+
+fn canonical_or_unavailable_sha(value: &str) -> bool {
+    canonical_sha(value) || value == UNAVAILABLE_COMMIT
+}
+
+fn valid_sync_mode(value: &str) -> bool {
+    matches!(
+        value,
+        "up-to-date" | "fast-forward" | "local-ahead" | "merge"
+    )
+}
+
+fn safe_theme_path_array(value: &serde_json::Value) -> bool {
+    value.as_array().is_some_and(|paths| {
+        paths.iter().all(|path| {
+            path.as_str().is_some_and(|path| {
+                project_safe_theme_path(path.as_bytes()).as_deref() == Some(path)
+            })
+        })
+    })
+}
+
+fn string_array(value: &serde_json::Value) -> bool {
+    value
+        .as_array()
+        .is_some_and(|values| values.iter().all(serde_json::Value::is_string))
+}
+
+fn project_sync_failure_evidence(evidence: Option<&serde_json::Value>) -> serde_json::Value {
+    let source = evidence.and_then(serde_json::Value::as_object);
+    let phase = source
+        .and_then(|source| source.get("failure_phase"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|phase| valid_failure_phase(StepId::DeployBranchSync, phase));
+    let mut projected = serde_json::Map::new();
+    match phase {
+        Some("pull" | "remote-head-after-pull" | "conflict-inspection" | "merged-head") => {
+            project_sync_p(source, &mut projected);
+            if phase == Some("pull") {
+                copy_if(
+                    source,
+                    &mut projected,
+                    "conflict_paths",
+                    safe_theme_path_array,
+                );
+                copy_if(
+                    source,
+                    &mut projected,
+                    "conflict_paths_withheld",
+                    serde_json::Value::is_boolean,
+                );
+                copy_if(
+                    source,
+                    &mut projected,
+                    "recovery_abort_command",
+                    string_array,
+                );
+            }
+        }
+        Some("identity-validation" | "local-ancestry" | "remote-ancestry") => {
+            project_sync_m(source, &mut projected);
+        }
+        Some("connected-readiness") => {
+            project_sync_m(source, &mut projected);
+            copy_exact_string(source, &mut projected, "post_pull_validation", &["failed"]);
+        }
+        Some("source-fetch") => {
+            project_sync_r(source, &mut projected);
+            copy_exact_string(source, &mut projected, "source_fetch_status", &["failed"]);
+        }
+        Some("source-remote-head") => {
+            project_sync_r(source, &mut projected);
+            copy_exact_string(
+                source,
+                &mut projected,
+                "source_fetch_status",
+                &["succeeded"],
+            );
+            copy_if(source, &mut projected, "source_remote_head", |value| {
+                value.as_str().is_some_and(canonical_sha)
+            });
+        }
+        Some("commit-availability") => project_sync_s(source, &mut projected),
+        Some("final-remote-cas") => {
+            project_sync_s(source, &mut projected);
+            copy_if(source, &mut projected, "remote_cas_head", |value| {
+                value.as_str().is_some_and(canonical_sha)
+            });
+        }
+        Some("local-head" | "result-identity") | None => {}
+        Some(_) => {}
+    }
+    project_diagnostics(StepId::DeployBranchSync, source, &mut projected);
+    serde_json::Value::Object(projected)
+}
+
+fn project_sync_success_evidence(evidence: Option<&serde_json::Value>) -> serde_json::Value {
+    let source = evidence.and_then(serde_json::Value::as_object);
+    let mut projected = serde_json::Map::new();
+    project_sync_s(source, &mut projected);
+    copy_if(source, &mut projected, "remote_cas_head", |value| {
+        value.as_str().is_some_and(canonical_or_unavailable_sha)
+    });
+    serde_json::Value::Object(projected)
+}
+
+fn bind_sync_failure_evidence(
+    plan: &Plan,
+    result: &ExecutionStepResult,
+    evidence: Option<&serde_json::Value>,
+) -> Option<serde_json::Value> {
+    let evidence = evidence?.as_object()?;
+    let phase = evidence.get("failure_phase")?.as_str()?;
+    let mut required = vec!["failure_phase"];
+    let mut optional = vec!["process_category", "exit_status"];
+    let has_p = !matches!(phase, "local-head" | "result-identity");
+    let has_m = matches!(
+        phase,
+        "identity-validation"
+            | "local-ancestry"
+            | "remote-ancestry"
+            | "connected-readiness"
+            | "source-fetch"
+            | "source-remote-head"
+            | "commit-availability"
+            | "final-remote-cas"
+    );
+    let has_r = matches!(
+        phase,
+        "source-fetch" | "source-remote-head" | "commit-availability" | "final-remote-cas"
+    );
+    let has_s = matches!(phase, "commit-availability" | "final-remote-cas");
+    if has_p {
+        required.extend([
+            "local_head_before",
+            "remote_head_after_pull",
+            "pull_command",
+            "non_interactive",
+            "pull_status",
+            "remote_head_status",
+        ]);
+    }
+    if phase == "pull" {
+        required.extend(["conflict_paths", "conflict_paths_withheld"]);
+        optional.push("recovery_abort_command");
+    }
+    if has_m {
+        required.push("connected_head_after_pull");
+    }
+    if has_r {
+        required.extend(["post_pull_validation", "sync_mode"]);
+    }
+    if phase == "connected-readiness" {
+        required.push("post_pull_validation");
+    }
+    if phase == "source-fetch" {
+        required.push("source_fetch_status");
+    }
+    if phase == "source-remote-head" {
+        required.push("source_fetch_status");
+        optional.push("source_remote_head");
+    }
+    if has_s {
+        required.extend(["source_fetch_status", "source_remote_head"]);
+    }
+    if phase == "final-remote-cas" {
+        optional.push("remote_cas_head");
+    }
+    if !required_and_optional_keys(evidence, &required, &optional) {
+        return None;
+    }
+    if has_p
+        && (!sync_sha_matches(
+            evidence,
+            "local_head_before",
+            result.connected_head_before.as_deref(),
+        ) || !sync_sha_matches(
+            evidence,
+            "remote_head_after_pull",
+            result.remote_deploy_ref.as_deref(),
+        ) || evidence
+            .get("non_interactive")
+            .and_then(serde_json::Value::as_bool)
+            != Some(true))
+    {
+        return None;
+    }
+    if has_m
+        && !sync_sha_matches(
+            evidence,
+            "connected_head_after_pull",
+            result.deploy_ref.as_deref(),
+        )
+    {
+        return None;
+    }
+    if has_r && !sync_mode_matches_frozen_heads(evidence, result) {
+        return None;
+    }
+    let frozen_remote = result
+        .remote_deploy_ref
+        .as_deref()
+        .filter(|value| canonical_sha(value));
+    if has_s
+        && evidence
+            .get("source_remote_head")
+            .and_then(serde_json::Value::as_str)
+            != frozen_remote
+    {
+        return None;
+    }
+    if phase == "source-remote-head"
+        && evidence
+            .get("source_remote_head")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|source_remote| Some(source_remote) == frozen_remote)
+    {
+        return None;
+    }
+    if phase == "final-remote-cas"
+        && evidence
+            .get("remote_cas_head")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|remote_cas| Some(remote_cas) == frozen_remote)
+    {
+        return None;
+    }
+    if !valid_sync_failure_statuses(evidence, phase) {
+        return None;
+    }
+    if phase == "pull" {
+        if !evidence
+            .get("conflict_paths")
+            .is_some_and(sorted_safe_theme_path_array)
+        {
+            return None;
+        }
+        let paths_present = !evidence.get("conflict_paths")?.as_array()?.is_empty();
+        let paths_withheld = evidence.get("conflict_paths_withheld")?.as_bool()?;
+        if evidence.contains_key("recovery_abort_command") != (paths_present || paths_withheld) {
+            return None;
+        }
+    }
+
+    let mut bound = evidence.clone();
+    if has_p {
+        bound.insert("pull_command".to_owned(), sync_pull_command(plan));
+    }
+    if phase == "pull" && bound.contains_key("recovery_abort_command") {
+        bound.insert(
+            "recovery_abort_command".to_owned(),
+            sync_recovery_command(plan),
+        );
+    }
+    Some(serde_json::Value::Object(bound))
+}
+
+fn bind_sync_success_evidence(
+    plan: &Plan,
+    result: &ExecutionStepResult,
+    evidence: Option<&serde_json::Value>,
+) -> Option<serde_json::Value> {
+    let evidence = evidence?.as_object()?;
+    if evidence.is_empty() {
+        return result
+            .deploy_ref
+            .is_none()
+            .then(|| serde_json::Value::Object(evidence.clone()));
+    }
+    const REQUIRED: [&str; 12] = [
+        "connected_head_after_pull",
+        "local_head_before",
+        "non_interactive",
+        "post_pull_validation",
+        "pull_command",
+        "pull_status",
+        "remote_cas_head",
+        "remote_head_after_pull",
+        "remote_head_status",
+        "source_fetch_status",
+        "source_remote_head",
+        "sync_mode",
+    ];
+    if !required_and_optional_keys(evidence, &REQUIRED, &[])
+        || evidence
+            .get("non_interactive")
+            .and_then(serde_json::Value::as_bool)
+            != Some(true)
+        || evidence
+            .get("pull_status")
+            .and_then(serde_json::Value::as_str)
+            != Some("succeeded")
+        || evidence
+            .get("remote_head_status")
+            .and_then(serde_json::Value::as_str)
+            != Some("resolved")
+        || evidence
+            .get("post_pull_validation")
+            .and_then(serde_json::Value::as_str)
+            != Some("passed")
+        || evidence
+            .get("source_fetch_status")
+            .and_then(serde_json::Value::as_str)
+            != Some("succeeded")
+    {
+        return None;
+    }
+    let local = result
+        .connected_head_before
+        .as_deref()
+        .filter(|value| canonical_sha(value))?;
+    let remote = result
+        .remote_deploy_ref
+        .as_deref()
+        .filter(|value| canonical_sha(value))?;
+    let merged = result
+        .deploy_ref
+        .as_deref()
+        .filter(|value| canonical_sha(value))?;
+    if plan.connected_head_before != local
+        || plan.remote_deploy_ref != remote
+        || plan.deploy_ref != merged
+        || evidence.get("local_head_before")?.as_str()? != local
+        || evidence.get("remote_head_after_pull")?.as_str()? != remote
+        || evidence.get("connected_head_after_pull")?.as_str()? != merged
+        || evidence.get("source_remote_head")?.as_str()? != remote
+        || evidence.get("remote_cas_head")?.as_str()? != remote
+        || !sync_mode_matches_frozen_heads(evidence, result)
+    {
+        return None;
+    }
+    let mut bound = evidence.clone();
+    bound.insert("pull_command".to_owned(), sync_pull_command(plan));
+    Some(serde_json::Value::Object(bound))
+}
+
+fn sync_mode_matches_frozen_heads(
+    evidence: &serde_json::Map<String, serde_json::Value>,
+    result: &ExecutionStepResult,
+) -> bool {
+    let local = result
+        .connected_head_before
+        .as_deref()
+        .filter(|value| canonical_sha(value));
+    let remote = result
+        .remote_deploy_ref
+        .as_deref()
+        .filter(|value| canonical_sha(value));
+    let merged = result
+        .deploy_ref
+        .as_deref()
+        .filter(|value| canonical_sha(value));
+    let (Some(local), Some(remote), Some(merged)) = (local, remote, merged) else {
+        return false;
+    };
+    let expected = if local == remote && merged == remote {
+        "up-to-date"
+    } else if merged == remote {
+        "fast-forward"
+    } else if merged == local {
+        "local-ahead"
+    } else {
+        "merge"
+    };
+    evidence
+        .get("sync_mode")
+        .and_then(serde_json::Value::as_str)
+        == Some(expected)
+}
+
+fn sync_sha_matches(
+    evidence: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    expected: Option<&str>,
+) -> bool {
+    let expected = expected
+        .filter(|value| canonical_sha(value))
+        .unwrap_or(UNAVAILABLE_COMMIT);
+    evidence.get(key).and_then(serde_json::Value::as_str) == Some(expected)
+}
+
+fn valid_sync_failure_statuses(
+    evidence: &serde_json::Map<String, serde_json::Value>,
+    phase: &str,
+) -> bool {
+    if matches!(phase, "local-head" | "result-identity") {
+        return true;
+    }
+    let pull_status = evidence
+        .get("pull_status")
+        .and_then(serde_json::Value::as_str);
+    let remote_status = evidence
+        .get("remote_head_status")
+        .and_then(serde_json::Value::as_str);
+    let pull_valid = match phase {
+        "pull" | "conflict-inspection" => pull_status == Some("failed"),
+        "remote-head-after-pull" => matches!(pull_status, Some("succeeded" | "failed")),
+        _ => pull_status == Some("succeeded"),
+    };
+    let remote_valid = if phase == "remote-head-after-pull" {
+        remote_status == Some("failed")
+    } else {
+        remote_status == Some("resolved")
+    };
+    pull_valid
+        && remote_valid
+        && (phase != "connected-readiness"
+            || evidence
+                .get("post_pull_validation")
+                .and_then(serde_json::Value::as_str)
+                == Some("failed"))
+}
+
+fn sync_pull_command(plan: &Plan) -> serde_json::Value {
+    serde_json::json!([
+        "git",
+        "-C",
+        plan.connected_root,
+        "pull",
+        "--no-rebase",
+        "--no-edit",
+        "origin",
+        plan.deploy_branch,
+    ])
+}
+
+fn sync_recovery_command(plan: &Plan) -> serde_json::Value {
+    serde_json::json!(["git", "-C", plan.connected_root, "merge", "--abort"])
+}
+
+fn project_sync_p(
+    source: Option<&serde_json::Map<String, serde_json::Value>>,
+    projected: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    for key in ["local_head_before", "remote_head_after_pull"] {
+        copy_if(source, projected, key, |value| {
+            value.as_str().is_some_and(canonical_or_unavailable_sha)
+        });
+    }
+    copy_if(source, projected, "pull_command", string_array);
+    copy_if(source, projected, "non_interactive", |value| {
+        value.as_bool() == Some(true)
+    });
+    copy_exact_string(source, projected, "pull_status", &["succeeded", "failed"]);
+    copy_exact_string(
+        source,
+        projected,
+        "remote_head_status",
+        &["resolved", "failed"],
+    );
+}
+
+fn project_sync_m(
+    source: Option<&serde_json::Map<String, serde_json::Value>>,
+    projected: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    project_sync_p(source, projected);
+    copy_if(source, projected, "connected_head_after_pull", |value| {
+        value.as_str().is_some_and(canonical_or_unavailable_sha)
+    });
+}
+
+fn project_sync_r(
+    source: Option<&serde_json::Map<String, serde_json::Value>>,
+    projected: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    project_sync_m(source, projected);
+    copy_exact_string(source, projected, "post_pull_validation", &["passed"]);
+    copy_if(source, projected, "sync_mode", |value| {
+        value.as_str().is_some_and(valid_sync_mode)
+    });
+}
+
+fn project_sync_s(
+    source: Option<&serde_json::Map<String, serde_json::Value>>,
+    projected: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    project_sync_r(source, projected);
+    copy_exact_string(source, projected, "source_fetch_status", &["succeeded"]);
+    copy_if(source, projected, "source_remote_head", |value| {
+        value.as_str().is_some_and(canonical_or_unavailable_sha)
+    });
+}
+
+fn copy_exact_string(
+    source: Option<&serde_json::Map<String, serde_json::Value>>,
+    projected: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    allowed: &[&str],
+) {
+    copy_if(source, projected, key, |value| {
+        value.as_str().is_some_and(|value| allowed.contains(&value))
+    });
+}
+
 fn project_push_failure_evidence(evidence: Option<&serde_json::Value>) -> serde_json::Value {
-    const DIAGNOSTIC: [&str; 3] = ["exit_status", "failure_phase", "process_category"];
-    const AMBIGUOUS: [&str; 14] = [
+    let source = evidence.and_then(serde_json::Value::as_object);
+    let phase = source
+        .and_then(|source| source.get("failure_phase"))
+        .and_then(serde_json::Value::as_str);
+    let command_status = source
+        .and_then(|source| source.get("push_command_status"))
+        .and_then(serde_json::Value::as_str);
+    let mut projected = serde_json::Map::new();
+    if phase == Some("push-command") && command_status == Some("ambiguous") {
+        project_push_common(source, &mut projected);
+        copy_exact_string(
+            source,
+            &mut projected,
+            "post_push_verification_stage",
+            &["push-command-outcome"],
+        );
+        copy_exact_string(
+            source,
+            &mut projected,
+            "post_push_verification_status",
+            &["incomplete"],
+        );
+        copy_if(source, &mut projected, "push_command_attempted", |value| {
+            value.as_bool() == Some(true)
+        });
+        copy_exact_string(
+            source,
+            &mut projected,
+            "push_command_status",
+            &["ambiguous"],
+        );
+        copy_if(source, &mut projected, "push_command_succeeded", |value| {
+            value.as_bool() == Some(false)
+        });
+        copy_if(
+            source,
+            &mut projected,
+            "remote_binding_readback_attempted",
+            |value| value.as_bool() == Some(true),
+        );
+        copy_exact_string(
+            source,
+            &mut projected,
+            "remote_binding_status",
+            &[
+                "deploy_merge_confirmed",
+                "deploy_merge_not_confirmed",
+                "readback_failed",
+            ],
+        );
+        copy_if(source, &mut projected, "remote_sha", |value| {
+            value.as_str().is_some_and(canonical_sha)
+        });
+    } else if phase == Some("post-push-remote-binding") {
+        project_push_common(source, &mut projected);
+        copy_exact_string(
+            source,
+            &mut projected,
+            "post_push_verification_stage",
+            &["remote-binding"],
+        );
+        copy_exact_string(
+            source,
+            &mut projected,
+            "post_push_verification_status",
+            &["failed"],
+        );
+        copy_if(source, &mut projected, "push_command_attempted", |value| {
+            value.as_bool() == Some(true)
+        });
+        copy_exact_string(
+            source,
+            &mut projected,
+            "push_command_status",
+            &["succeeded"],
+        );
+        copy_if(source, &mut projected, "push_command_succeeded", |value| {
+            value.as_bool() == Some(true)
+        });
+        copy_if(source, &mut projected, "remote_sha", |value| {
+            value.as_str().is_some_and(canonical_sha)
+        });
+    }
+    project_diagnostics(StepId::Push, source, &mut projected);
+    let valid_domain = match phase {
+        Some("push-command") if command_status == Some("ambiguous") => {
+            valid_ambiguous_push_failure_evidence(&projected)
+        }
+        Some("post-push-remote-binding") => valid_post_binding_push_failure_evidence(&projected),
+        _ => true,
+    };
+    if !valid_domain {
+        projected.clear();
+        project_diagnostics(StepId::Push, source, &mut projected);
+    }
+    serde_json::Value::Object(projected)
+}
+
+fn valid_ambiguous_push_failure_evidence(
+    evidence: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    const REQUIRED: [&str; 14] = [
         "deploy_commit",
         "deploy_content_changed",
         "deploy_delta_path_count",
@@ -2148,9 +3504,117 @@ fn project_push_failure_evidence(evidence: Option<&serde_json::Value>) -> serde_
         "push_result",
         "remote_binding_readback_attempted",
         "remote_binding_status",
-        "remote_sha",
+        "failure_phase",
     ];
-    const POST_BINDING: [&str; 12] = [
+    if !required_and_optional_keys(
+        evidence,
+        &REQUIRED,
+        &["remote_sha", "process_category", "exit_status"],
+    ) || !valid_push_common_evidence(evidence)
+        || evidence
+            .get("post_push_verification_stage")
+            .and_then(serde_json::Value::as_str)
+            != Some("push-command-outcome")
+        || evidence
+            .get("post_push_verification_status")
+            .and_then(serde_json::Value::as_str)
+            != Some("incomplete")
+        || evidence
+            .get("push_command_attempted")
+            .and_then(serde_json::Value::as_bool)
+            != Some(true)
+        || evidence
+            .get("push_command_status")
+            .and_then(serde_json::Value::as_str)
+            != Some("ambiguous")
+        || evidence
+            .get("push_command_succeeded")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+        || evidence
+            .get("remote_binding_readback_attempted")
+            .and_then(serde_json::Value::as_bool)
+            != Some(true)
+    {
+        return false;
+    }
+    let deploy_commit = evidence
+        .get("deploy_commit")
+        .and_then(serde_json::Value::as_str);
+    match evidence
+        .get("remote_binding_status")
+        .and_then(serde_json::Value::as_str)
+    {
+        Some("deploy_merge_confirmed") => {
+            evidence
+                .get("remote_sha")
+                .and_then(serde_json::Value::as_str)
+                == deploy_commit
+        }
+        Some("deploy_merge_not_confirmed") => evidence
+            .get("remote_sha")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|remote| canonical_sha(remote) && Some(remote) != deploy_commit),
+        Some("readback_failed") => !evidence.contains_key("remote_sha"),
+        _ => false,
+    }
+}
+
+fn push_failure_has_domain(evidence: Option<&serde_json::Value>) -> bool {
+    evidence
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|evidence| evidence.contains_key("deploy_commit"))
+}
+
+fn bind_push_failure_evidence(
+    plan: &Plan,
+    result: &ExecutionStepResult,
+    expected_deploy_commit: Option<&str>,
+    evidence: Option<&serde_json::Value>,
+) -> Option<serde_json::Value> {
+    let expected = expected_deploy_commit.filter(|value| canonical_sha(value))?;
+    let evidence = evidence?.as_object()?;
+    if evidence
+        .get("deploy_commit")
+        .and_then(serde_json::Value::as_str)
+        != Some(expected)
+    {
+        return None;
+    }
+    let phase = evidence.get("failure_phase")?.as_str()?;
+    let remote_sha = evidence
+        .get("remote_sha")
+        .and_then(serde_json::Value::as_str);
+    let expected_pushed_ref = format!("origin/{}", plan.deploy_branch);
+    let valid_remote = match phase {
+        "push-command" => match evidence
+            .get("remote_binding_status")
+            .and_then(serde_json::Value::as_str)
+        {
+            Some("deploy_merge_confirmed") => {
+                remote_sha == Some(expected)
+                    && result.pushed_ref.as_deref() == Some(expected_pushed_ref.as_str())
+            }
+            Some("deploy_merge_not_confirmed") => {
+                result.pushed_ref.is_none()
+                    && remote_sha.is_some_and(|remote| canonical_sha(remote) && remote != expected)
+            }
+            Some("readback_failed") => result.pushed_ref.is_none() && remote_sha.is_none(),
+            _ => false,
+        },
+        "post-push-remote-binding" => {
+            result.pushed_ref.is_none()
+                && remote_sha.is_none_or(|remote| canonical_sha(remote) && remote != expected)
+        }
+        _ => false,
+    };
+    valid_remote.then(|| serde_json::Value::Object(evidence.clone()))
+}
+
+fn valid_post_binding_push_failure_evidence(
+    evidence: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    const REQUIRED: [&str; 12] = [
         "deploy_commit",
         "deploy_content_changed",
         "deploy_delta_path_count",
@@ -2162,34 +3626,434 @@ fn project_push_failure_evidence(evidence: Option<&serde_json::Value>) -> serde_
         "push_command_status",
         "push_command_succeeded",
         "push_result",
-        "remote_sha",
+        "failure_phase",
     ];
+    required_and_optional_keys(
+        evidence,
+        &REQUIRED,
+        &["remote_sha", "process_category", "exit_status"],
+    ) && valid_push_common_evidence(evidence)
+        && evidence
+            .get("post_push_verification_stage")
+            .and_then(serde_json::Value::as_str)
+            == Some("remote-binding")
+        && evidence
+            .get("post_push_verification_status")
+            .and_then(serde_json::Value::as_str)
+            == Some("failed")
+        && evidence
+            .get("push_command_attempted")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        && evidence
+            .get("push_command_status")
+            .and_then(serde_json::Value::as_str)
+            == Some("succeeded")
+        && evidence
+            .get("push_command_succeeded")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+}
+
+fn valid_push_common_evidence(evidence: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let count = evidence
+        .get("deploy_delta_path_count")
+        .and_then(serde_json::Value::as_u64);
+    let paths = evidence
+        .get("deploy_delta_paths")
+        .and_then(serde_json::Value::as_array);
+    count.zip(paths).is_some_and(|(count, paths)| {
+        evidence
+            .get("deploy_commit")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(canonical_sha)
+            && count >= paths.len() as u64
+            && evidence
+                .get("deploy_content_changed")
+                .and_then(serde_json::Value::as_bool)
+                == Some(count > 0)
+            && (evidence
+                .get("deploy_delta_paths_withheld")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+                || count == paths.len() as u64)
+            && evidence
+                .get("push_result")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|value| matches!(value, "updated" | "up_to_date"))
+    })
+}
+
+fn required_and_optional_keys(
+    evidence: &serde_json::Map<String, serde_json::Value>,
+    required: &[&str],
+    optional: &[&str],
+) -> bool {
+    required.iter().all(|key| evidence.contains_key(*key))
+        && evidence
+            .keys()
+            .all(|key| required.contains(&key.as_str()) || optional.contains(&key.as_str()))
+}
+
+fn project_push_success_evidence(evidence: Option<&serde_json::Value>) -> serde_json::Value {
+    let source = evidence.and_then(serde_json::Value::as_object);
+    let mut projected = serde_json::Map::new();
+    project_push_common(source, &mut projected);
+    copy_exact_string(
+        source,
+        &mut projected,
+        "post_push_verification_status",
+        &["passed"],
+    );
+    copy_if(source, &mut projected, "push_command_attempted", |value| {
+        value.as_bool() == Some(true)
+    });
+    copy_exact_string(
+        source,
+        &mut projected,
+        "push_command_status",
+        &["succeeded"],
+    );
+    copy_if(source, &mut projected, "push_command_succeeded", |value| {
+        value.as_bool() == Some(true)
+    });
+    copy_if(source, &mut projected, "remote_sha", |value| {
+        value.as_str().is_some_and(canonical_sha)
+    });
+    serde_json::Value::Object(projected)
+}
+
+fn project_push_common(
+    source: Option<&serde_json::Map<String, serde_json::Value>>,
+    projected: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    copy_if(source, projected, "deploy_commit", |value| {
+        value.as_str().is_some_and(canonical_sha)
+    });
+    copy_if(
+        source,
+        projected,
+        "deploy_content_changed",
+        serde_json::Value::is_boolean,
+    );
+    copy_if(source, projected, "deploy_delta_path_count", |value| {
+        value.as_u64().is_some()
+    });
+    copy_if(
+        source,
+        projected,
+        "deploy_delta_paths",
+        sorted_safe_theme_path_array,
+    );
+    copy_if(
+        source,
+        projected,
+        "deploy_delta_paths_withheld",
+        serde_json::Value::is_boolean,
+    );
+    copy_exact_string(source, projected, "push_result", &["updated", "up_to_date"]);
+}
+
+fn sorted_safe_theme_path_array(value: &serde_json::Value) -> bool {
+    let Some(paths) = value.as_array() else {
+        return false;
+    };
+    if !safe_theme_path_array(value) {
+        return false;
+    }
+    paths.windows(2).all(|pair| {
+        pair[0]
+            .as_str()
+            .zip(pair[1].as_str())
+            .is_some_and(|(left, right)| left.as_bytes() <= right.as_bytes())
+    })
+}
+
+fn project_readback_failure_evidence(evidence: Option<&serde_json::Value>) -> serde_json::Value {
     let source = evidence.and_then(serde_json::Value::as_object);
     let phase = source
         .and_then(|source| source.get("failure_phase"))
         .and_then(serde_json::Value::as_str);
-    let command_status = source
-        .and_then(|source| source.get("push_command_status"))
-        .and_then(serde_json::Value::as_str);
-    let domain = if phase == Some("push-command") && command_status == Some("ambiguous") {
-        AMBIGUOUS.as_slice()
-    } else if phase == Some("post-push-remote-binding") {
-        POST_BINDING.as_slice()
-    } else {
-        &[]
-    };
     let mut projected = serde_json::Map::new();
-    for key in domain.iter().chain(DIAGNOSTIC.iter()) {
-        if let Some(value) = source.and_then(|source| source.get(*key)) {
-            projected.insert((*key).to_owned(), value.clone());
-        }
+    if matches!(phase, Some("final-remote-cas" | "artifact-reachability")) {
+        project_readback_common(source, &mut projected, false);
     }
+    project_diagnostics(StepId::Readback, source, &mut projected);
     serde_json::Value::Object(projected)
 }
 
-fn project_readback_failure_evidence(evidence: Option<&serde_json::Value>) -> serde_json::Value {
-    const DIAGNOSTIC: [&str; 3] = ["exit_status", "failure_phase", "process_category"];
-    const LATE_READBACK: [&str; 12] = [
+fn project_readback_success_evidence(evidence: Option<&serde_json::Value>) -> serde_json::Value {
+    let source = evidence.and_then(serde_json::Value::as_object);
+    let mut projected = serde_json::Map::new();
+    project_readback_common(source, &mut projected, true);
+    serde_json::Value::Object(projected)
+}
+
+fn project_readback_common(
+    source: Option<&serde_json::Map<String, serde_json::Value>>,
+    projected: &mut serde_json::Map<String, serde_json::Value>,
+    include_artifact_commit: bool,
+) {
+    if include_artifact_commit {
+        copy_if(source, projected, "artifact_commit", |value| {
+            value.as_str().is_some_and(canonical_sha)
+        });
+    }
+    copy_if(source, projected, "artifact_root_sha256", |value| {
+        value.as_str().is_some_and(canonical_hash)
+    });
+    copy_if(source, projected, "expected_missing_paths", |value| {
+        value.is_null() || safe_theme_path_array(value)
+    });
+    copy_exact_string(
+        source,
+        projected,
+        "final_remote_cas_status",
+        &["passed", "failed", "not_applicable"],
+    );
+    copy_if(source, projected, "final_remote_sha", |value| {
+        value
+            .as_str()
+            .is_some_and(|value| value.is_empty() || canonical_sha(value))
+    });
+    copy_if(source, projected, "readback_attempts", |value| {
+        value.as_u64().is_some_and(|attempts| attempts > 0)
+    });
+    copy_if(
+        source,
+        projected,
+        "readback_expected_deploy_commit",
+        |value| {
+            value
+                .as_str()
+                .is_some_and(|value| value.is_empty() || canonical_sha(value))
+        },
+    );
+    copy_exact_string(
+        source,
+        projected,
+        "readback_expected_source",
+        &["governed_deploy_commit", "deploy_artifact"],
+    );
+    for key in ["readback_poll_interval", "readback_poll_timeout"] {
+        copy_if(source, projected, key, |value| {
+            value.as_str().is_some_and(|value| {
+                !value.is_empty() && value.len() <= 64 && !value.chars().any(char::is_control)
+            })
+        });
+    }
+    copy_if(source, projected, "theme_id", |value| {
+        value.as_str().is_some_and(|value| {
+            !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+        })
+    });
+    copy_if(
+        source,
+        projected,
+        "theme_name",
+        serde_json::Value::is_string,
+    );
+    copy_if(source, projected, "verified_paths", safe_theme_path_array);
+}
+
+fn project_readback_fact(plan: &Plan, value: &serde_json::Value) -> Option<serde_json::Value> {
+    let source = value.as_object()?;
+    if source.get("status")?.as_str()? != "passed" {
+        return None;
+    }
+    let target = plan.target.as_ref()?;
+    for (key, expected) in [
+        ("theme_id", target.theme_id.as_str()),
+        ("theme_name", target.theme_name.as_str()),
+        ("role", target.role.as_str()),
+        ("connected_branch", target.connected_branch.as_str()),
+        ("preview_url", target.preview_url.as_str()),
+        ("editor_url", target.editor_url.as_str()),
+    ] {
+        if expected.is_empty() || source.get(key)?.as_str()? != expected {
+            return None;
+        }
+    }
+    let verified_paths = source.get("verified_paths")?;
+    if !safe_theme_path_array(verified_paths)
+        || plan.readback_paths.is_empty()
+        || !json_paths_equal(verified_paths, &plan.readback_paths)
+    {
+        return None;
+    }
+    Some(serde_json::json!({
+        "status": "passed",
+        "theme_id": target.theme_id,
+        "theme_name": target.theme_name,
+        "role": target.role,
+        "connected_branch": target.connected_branch,
+        "preview_url": target.preview_url,
+        "editor_url": target.editor_url,
+        "verified_paths": plan.readback_paths,
+    }))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReadbackProjectionKind {
+    Success,
+    LateFailure,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ReadbackReportAuthority {
+    deploy_commit: Option<String>,
+    artifact_commit: Option<String>,
+    artifact_root_sha256: String,
+    verified_paths: Vec<String>,
+}
+
+fn bind_readback_evidence(
+    plan: &Plan,
+    report: &ExecutionReport,
+    artifact: Option<&DeployArtifactReport>,
+    lineage: Option<&LineageReport>,
+    result: &ExecutionStepResult,
+    evidence: Option<&serde_json::Value>,
+    kind: ReadbackProjectionKind,
+) -> Option<serde_json::Value> {
+    let source = evidence?.as_object()?;
+    if kind == ReadbackProjectionKind::LateFailure && !valid_late_readback_domain(source) {
+        return None;
+    }
+    let target = plan.target.as_ref()?;
+    let authority = readback_report_authority(plan, report, artifact, lineage, result)?;
+    if !json_paths_equal(source.get("verified_paths")?, &authority.verified_paths)
+        || plan.readback_paths.is_empty()
+        || !json_paths_equal(source.get("verified_paths")?, &plan.readback_paths)
+        || source.get("theme_id")?.as_str()? != target.theme_id
+        || source.get("theme_name")?.as_str()? != target.theme_name
+        || source.get("artifact_root_sha256")?.as_str()? != authority.artifact_root_sha256
+    {
+        return None;
+    }
+    let expected_poll_interval = match result.readback_poll_interval_nanos {
+        Some(value) if value > 0 => value,
+        Some(_) => return None,
+        None => DEFAULT_READBACK_POLL_INTERVAL_NANOS,
+    };
+    let expected_poll_timeout = match result.readback_poll_timeout_nanos {
+        Some(value) if value > 0 => value,
+        Some(_) => return None,
+        None => DEFAULT_READBACK_POLL_TIMEOUT_NANOS,
+    };
+    if source
+        .get("readback_poll_interval")
+        .and_then(serde_json::Value::as_str)
+        != Some(go_duration_string(expected_poll_interval).as_str())
+        || source
+            .get("readback_poll_timeout")
+            .and_then(serde_json::Value::as_str)
+            != Some(go_duration_string(expected_poll_timeout).as_str())
+    {
+        return None;
+    }
+    if plan.remote_write {
+        if source
+            .get("readback_expected_source")
+            .and_then(serde_json::Value::as_str)
+            != Some("governed_deploy_commit")
+            || !source
+                .get("expected_missing_paths")
+                .is_some_and(serde_json::Value::is_array)
+        {
+            return None;
+        }
+    } else if source
+        .get("readback_expected_source")
+        .and_then(serde_json::Value::as_str)
+        != Some("deploy_artifact")
+        || !source
+            .get("expected_missing_paths")
+            .is_some_and(serde_json::Value::is_null)
+    {
+        return None;
+    }
+
+    let mut bound = source.clone();
+    bound.insert(
+        "artifact_root_sha256".to_owned(),
+        serde_json::json!(authority.artifact_root_sha256),
+    );
+    bound.insert("theme_id".to_owned(), serde_json::json!(target.theme_id));
+    bound.insert(
+        "theme_name".to_owned(),
+        serde_json::json!(target.theme_name),
+    );
+    bound.insert(
+        "verified_paths".to_owned(),
+        serde_json::json!(authority.verified_paths),
+    );
+
+    if plan.remote_write {
+        let deploy_commit = authority.deploy_commit.as_deref()?;
+        let artifact_commit = authority.artifact_commit.as_deref()?;
+        if source.get("readback_expected_deploy_commit")?.as_str()? != deploy_commit {
+            return None;
+        }
+        bound.insert(
+            "readback_expected_deploy_commit".to_owned(),
+            serde_json::json!(deploy_commit),
+        );
+
+        match kind {
+            ReadbackProjectionKind::Success => {
+                if source.get("final_remote_sha")?.as_str()? != deploy_commit
+                    || source.get("artifact_commit")?.as_str()? != artifact_commit
+                {
+                    return None;
+                }
+                bound.insert(
+                    "artifact_commit".to_owned(),
+                    serde_json::json!(artifact_commit),
+                );
+                bound.insert(
+                    "final_remote_sha".to_owned(),
+                    serde_json::json!(deploy_commit),
+                );
+            }
+            ReadbackProjectionKind::LateFailure => {
+                let phase = source.get("failure_phase")?.as_str()?;
+                let cas_status = source.get("final_remote_cas_status")?.as_str()?;
+                let final_remote_sha = source.get("final_remote_sha")?.as_str()?;
+                if (phase == "artifact-reachability"
+                    && (cas_status != "passed" || final_remote_sha != deploy_commit))
+                    || (phase == "final-remote-cas"
+                        && (cas_status != "failed" || final_remote_sha == deploy_commit))
+                    || !matches!(phase, "artifact-reachability" | "final-remote-cas")
+                {
+                    return None;
+                }
+            }
+        }
+    } else if source.get("artifact_commit").is_some()
+        || !source
+            .get("readback_expected_deploy_commit")?
+            .as_str()?
+            .is_empty()
+        || !source.get("final_remote_sha")?.as_str()?.is_empty()
+    {
+        return None;
+    }
+
+    Some(serde_json::Value::Object(bound))
+}
+
+fn readback_failure_requires_passed_fact(evidence: Option<&serde_json::Value>) -> bool {
+    matches!(
+        evidence
+            .and_then(|evidence| evidence.get("failure_phase"))
+            .and_then(serde_json::Value::as_str),
+        Some("final-remote-cas" | "artifact-reachability")
+    )
+}
+
+fn valid_late_readback_domain(source: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let required = [
         "artifact_root_sha256",
         "expected_missing_paths",
         "final_remote_cas_status",
@@ -2202,59 +4066,564 @@ fn project_readback_failure_evidence(evidence: Option<&serde_json::Value>) -> se
         "theme_id",
         "theme_name",
         "verified_paths",
+        "failure_phase",
     ];
+    required_and_optional_keys(source, &required, &["process_category", "exit_status"])
+}
+
+fn readback_report_authority(
+    plan: &Plan,
+    report: &ExecutionReport,
+    artifact: Option<&DeployArtifactReport>,
+    lineage: Option<&LineageReport>,
+    result: &ExecutionStepResult,
+) -> Option<ReadbackReportAuthority> {
+    let artifact = artifact?;
+    if !full_sha256(&artifact.artifact_root_sha256)
+        || plan.readback_paths.is_empty()
+        || !plan
+            .readback_paths
+            .iter()
+            .all(|path| project_safe_theme_path(path.as_bytes()).as_deref() == Some(path.as_str()))
+    {
+        return None;
+    }
+    if let Some(paths) = lineage.and_then(|lineage| lineage.readback_paths.as_deref())
+        && paths != plan.readback_paths
+    {
+        return None;
+    }
+    if !result.readback_paths.is_empty() && result.readback_paths != plan.readback_paths {
+        return None;
+    }
+
+    if !plan.remote_write {
+        if report.deploy_commit.is_some()
+            || result.deploy_commit.is_some()
+            || result.artifact_commit.is_some()
+            || lineage.is_some()
+        {
+            return None;
+        }
+        return Some(ReadbackReportAuthority {
+            deploy_commit: None,
+            artifact_commit: None,
+            artifact_root_sha256: artifact.artifact_root_sha256.clone(),
+            verified_paths: plan.readback_paths.clone(),
+        });
+    }
+
+    let mut deploy_commit: Option<&str> = None;
+    for candidate in [
+        report.deploy_commit.as_deref(),
+        lineage.and_then(|lineage| lineage.deploy_commit.as_deref()),
+        result.deploy_commit.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !canonical_sha(candidate) || deploy_commit.is_some_and(|current| current != candidate) {
+            return None;
+        }
+        deploy_commit = Some(candidate);
+    }
+
+    let mut artifact_commit: Option<&str> = None;
+    for candidate in [
+        lineage.and_then(|lineage| lineage.artifact_commit.as_deref()),
+        result.artifact_commit.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !canonical_sha(candidate) || artifact_commit.is_some_and(|current| current != candidate)
+        {
+            return None;
+        }
+        artifact_commit = Some(candidate);
+    }
+
+    if let Some(lineage) = lineage {
+        if lineage.artifact_root_sha256 != artifact.artifact_root_sha256 {
+            return None;
+        }
+        if let Some(result_lineage_commit) = result.lineage_commit.as_deref()
+            && lineage.lineage_commit.as_deref() != Some(result_lineage_commit)
+        {
+            return None;
+        }
+        if let Some(result_outcome) = result.lineage_outcome
+            && lineage.outcome != Some(result_outcome)
+        {
+            return None;
+        }
+    } else if !result.lineage_commit.as_deref().is_some_and(canonical_sha)
+        || result.lineage_outcome.is_none()
+        || result.readback_paths != plan.readback_paths
+    {
+        return None;
+    }
+
+    Some(ReadbackReportAuthority {
+        deploy_commit: Some(deploy_commit?.to_owned()),
+        artifact_commit: Some(artifact_commit?.to_owned()),
+        artifact_root_sha256: artifact.artifact_root_sha256.clone(),
+        verified_paths: plan.readback_paths.clone(),
+    })
+}
+
+fn json_paths_equal(value: &serde_json::Value, expected: &[String]) -> bool {
+    value.as_array().is_some_and(|paths| {
+        paths.len() == expected.len()
+            && paths
+                .iter()
+                .zip(expected)
+                .all(|(actual, expected)| actual.as_str() == Some(expected.as_str()))
+    })
+}
+
+fn readback_fact_matches_evidence(
+    readback: Option<&serde_json::Value>,
+    evidence: Option<&serde_json::Value>,
+) -> bool {
+    let (Some(readback), Some(evidence)) = (readback, evidence) else {
+        return false;
+    };
+    for key in ["theme_id", "theme_name", "verified_paths"] {
+        if readback.get(key) != evidence.get(key) {
+            return false;
+        }
+    }
+    true
+}
+
+fn project_lineage_success_evidence(evidence: Option<&serde_json::Value>) -> serde_json::Value {
+    let source = evidence.and_then(serde_json::Value::as_object);
+    let mut projected = serde_json::Map::new();
+    for key in [
+        "artifact_commit",
+        "deploy_commit",
+        "lineage_commit",
+        "parent_commit",
+        "readback_base",
+        "source_commit",
+    ] {
+        copy_if(source, &mut projected, key, |value| {
+            value.as_str().is_some_and(canonical_sha)
+        });
+    }
+    copy_if(source, &mut projected, "artifact_root_sha256", |value| {
+        value.as_str().is_some_and(canonical_hash)
+    });
+    copy_exact_string(source, &mut projected, "outcome", &["merged", "reused"]);
+    copy_if(
+        source,
+        &mut projected,
+        "readback_paths",
+        safe_theme_path_array,
+    );
+    copy_if(source, &mut projected, "readback_paths_withheld", |value| {
+        value.as_bool() == Some(false)
+    });
+    serde_json::Value::Object(projected)
+}
+
+fn project_theme_check_failure_evidence(evidence: Option<&serde_json::Value>) -> serde_json::Value {
     let source = evidence.and_then(serde_json::Value::as_object);
     let phase = source
         .and_then(|source| source.get("failure_phase"))
         .and_then(serde_json::Value::as_str);
-    let domain = if matches!(phase, Some("final-remote-cas" | "artifact-reachability")) {
-        LATE_READBACK.as_slice()
+    let mut projected = if phase == Some("ratchet") {
+        project_theme_check_evidence_map(source, true)
     } else {
-        &[]
+        serde_json::Map::new()
     };
-    let mut projected = serde_json::Map::new();
-    for key in domain.iter().chain(DIAGNOSTIC.iter()) {
-        if let Some(value) = source.and_then(|source| source.get(*key)) {
-            projected.insert((*key).to_owned(), value.clone());
+    project_diagnostics(StepId::ThemeCheck, source, &mut projected);
+    serde_json::Value::Object(projected)
+}
+
+fn project_theme_check_success_evidence(evidence: Option<&serde_json::Value>) -> serde_json::Value {
+    let source = evidence.and_then(serde_json::Value::as_object);
+    let ratchet = source
+        .and_then(|source| source.get("policy"))
+        .and_then(serde_json::Value::as_str)
+        == Some("frozen-deploy-changed-file-ratchet-v1");
+    serde_json::Value::Object(project_theme_check_evidence_map(source, ratchet))
+}
+
+fn theme_check_failure_requires_authority(evidence: Option<&serde_json::Value>) -> bool {
+    evidence
+        .and_then(serde_json::Value::as_object)
+        .and_then(|evidence| evidence.get("failure_phase"))
+        .and_then(serde_json::Value::as_str)
+        == Some("ratchet")
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ThemeCheckProjectionKind {
+    Success,
+    RatchetFailure,
+}
+
+fn bind_theme_check_evidence(
+    plan: &Plan,
+    report: &ExecutionReport,
+    artifact: Option<&DeployArtifactReport>,
+    lineage: Option<&LineageReport>,
+    evidence: Option<&serde_json::Value>,
+    kind: ThemeCheckProjectionKind,
+) -> Option<serde_json::Value> {
+    let artifact = artifact?;
+    let evidence = evidence?.as_object()?;
+    if kind == ThemeCheckProjectionKind::RatchetFailure {
+        let mut domain = evidence.clone();
+        for key in ["failure_phase", "process_category", "exit_status"] {
+            domain.remove(key);
+        }
+        if !valid_projected_success_evidence(
+            StepId::ThemeCheck,
+            &serde_json::Value::Object(domain),
+            plan.remote_write,
+        ) {
+            return None;
         }
     }
-    serde_json::Value::Object(projected)
+    if evidence
+        .get("candidate_root_sha256")
+        .and_then(serde_json::Value::as_str)
+        != Some(artifact.artifact_root_sha256.as_str())
+    {
+        return None;
+    }
+
+    let (candidate_source, candidate_commit) = match plan.theme_check_mode {
+        ThemeCheckMode::Pre | ThemeCheckMode::Post => {
+            let lineage = lineage?;
+            let deploy_commit = report
+                .deploy_commit
+                .as_deref()
+                .filter(|value| canonical_sha(value))?;
+            if lineage.deploy_commit.as_deref() != Some(deploy_commit)
+                || lineage.artifact_root_sha256 != artifact.artifact_root_sha256
+            {
+                return None;
+            }
+            ("governed_deploy_commit", deploy_commit)
+        }
+        ThemeCheckMode::None => return None,
+    };
+    if evidence
+        .get("candidate_source")
+        .and_then(serde_json::Value::as_str)
+        != Some(candidate_source)
+        || evidence
+            .get("candidate_commit")
+            .and_then(serde_json::Value::as_str)
+            != Some(candidate_commit)
+    {
+        return None;
+    }
+
+    let (config_source, config_source_commit) = theme_check_config_authority(plan)?;
+    if evidence
+        .get("config_source")
+        .and_then(serde_json::Value::as_str)
+        != Some(config_source)
+        || evidence
+            .get("config_source_commit")
+            .and_then(serde_json::Value::as_str)
+            != Some(config_source_commit.as_str())
+    {
+        return None;
+    }
+
+    if evidence.get("policy").and_then(serde_json::Value::as_str)
+        == Some("frozen-deploy-changed-file-ratchet-v1")
+    {
+        if evidence
+            .get("baseline_commit")
+            .and_then(serde_json::Value::as_str)
+            != Some(plan.deploy_ref.as_str())
+        {
+            return None;
+        }
+        let has_blockers = !evidence
+            .get("blocking_errors")
+            .and_then(serde_json::Value::as_array)?
+            .is_empty();
+        let has_mismatches = !evidence
+            .get("unchanged_mismatch_files")
+            .and_then(serde_json::Value::as_array)?
+            .is_empty();
+        let decision_failed = has_blockers || has_mismatches;
+        if (kind == ThemeCheckProjectionKind::Success && decision_failed)
+            || (kind == ThemeCheckProjectionKind::RatchetFailure && !decision_failed)
+        {
+            return None;
+        }
+    } else if kind == ThemeCheckProjectionKind::RatchetFailure {
+        return None;
+    }
+    Some(serde_json::Value::Object(evidence.clone()))
+}
+
+fn theme_check_config_authority(plan: &Plan) -> Option<(&'static str, String)> {
+    let config_path =
+        absolute_clean_path(Path::new(&plan.theme_check_config_path), &plan.project_root).ok()?;
+    let default_path =
+        absolute_clean_path(Path::new(DEFAULT_THEME_CHECK_CONFIG), &plan.project_root).ok()?;
+    if !plan.remote_write {
+        return Some(("source-commit", String::new()));
+    }
+    if config_path != default_path {
+        return Some(("explicit-tooling-path", String::new()));
+    }
+    let source_commit = plan
+        .source_branch_gate
+        .as_ref()
+        .and_then(|gate| gate.head.as_deref())
+        .filter(|value| canonical_sha(value))?;
+    Some(("source-commit", source_commit.to_owned()))
+}
+
+fn project_theme_check_evidence_map(
+    source: Option<&serde_json::Map<String, serde_json::Value>>,
+    ratchet: bool,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut projected = serde_json::Map::new();
+    copy_exact_string(
+        source,
+        &mut projected,
+        "policy",
+        if ratchet {
+            &["frozen-deploy-changed-file-ratchet-v1"]
+        } else {
+            &["absolute-zero-errors"]
+        },
+    );
+    copy_if(
+        source,
+        &mut projected,
+        "candidate_inspected_files",
+        |value| value.as_i64().is_some_and(|count| count > 0),
+    );
+    copy_if(source, &mut projected, "candidate_root_sha256", |value| {
+        value.as_str().is_some_and(canonical_hash)
+    });
+    copy_exact_string(
+        source,
+        &mut projected,
+        "candidate_source",
+        &["deploy_artifact", "governed_deploy_commit"],
+    );
+    copy_if(source, &mut projected, "candidate_commit", |value| {
+        value
+            .as_str()
+            .is_some_and(|value| value.is_empty() || canonical_sha(value))
+    });
+    copy_if(source, &mut projected, "config_sha256", |value| {
+        value.as_str().is_some_and(canonical_hash)
+    });
+    copy_exact_string(
+        source,
+        &mut projected,
+        "config_source",
+        &["source-commit", "explicit-tooling-path"],
+    );
+    copy_if(source, &mut projected, "config_source_commit", |value| {
+        value
+            .as_str()
+            .is_some_and(|value| value.is_empty() || canonical_sha(value))
+    });
+    if let Some(identity) = source
+        .and_then(|source| source.get("shopify_cli_identity"))
+        .and_then(serde_json::Value::as_object)
+    {
+        let mut projected_identity = serde_json::Map::new();
+        copy_if(
+            Some(identity),
+            &mut projected_identity,
+            "executable_path",
+            |value| value.as_str().is_some_and(|value| !value.is_empty()),
+        );
+        copy_if(
+            Some(identity),
+            &mut projected_identity,
+            "executable_sha256",
+            |value| value.as_str().is_some_and(canonical_hash),
+        );
+        copy_exact_string(
+            Some(identity),
+            &mut projected_identity,
+            "version_identity",
+            &["matched"],
+        );
+        if projected_identity.len() == 3 {
+            projected.insert(
+                "shopify_cli_identity".to_owned(),
+                serde_json::Value::Object(projected_identity),
+            );
+        }
+    }
+    copy_exact_string(source, &mut projected, "candidate_text_status", &["parsed"]);
+    copy_exact_string(source, &mut projected, "candidate_json_status", &["parsed"]);
+    if ratchet {
+        copy_if(source, &mut projected, "baseline_commit", |value| {
+            value.as_str().is_some_and(canonical_sha)
+        });
+        copy_if(
+            source,
+            &mut projected,
+            "baseline_inspected_files",
+            |value| value.as_i64().is_some_and(|count| count > 0),
+        );
+        copy_if(source, &mut projected, "baseline_root_sha256", |value| {
+            value.as_str().is_some_and(canonical_hash)
+        });
+        for key in [
+            "candidate_errors",
+            "baseline_errors",
+            "candidate_warnings",
+            "baseline_warnings",
+            "candidate_infos",
+            "baseline_infos",
+        ] {
+            copy_if(source, &mut projected, key, |value| {
+                value.as_i64().is_some_and(|count| count >= 0)
+            });
+        }
+        copy_if(source, &mut projected, "warning_delta", |value| {
+            value.as_i64().is_some()
+        });
+        for key in ["changed_files", "removed_files", "unchanged_mismatch_files"] {
+            copy_if(source, &mut projected, key, safe_theme_path_array);
+        }
+        if let Some(blockers) = source
+            .and_then(|source| source.get("blocking_errors"))
+            .and_then(project_theme_check_blockers)
+        {
+            projected.insert("blocking_errors".to_owned(), blockers);
+        }
+        copy_exact_string(source, &mut projected, "baseline_text_status", &["parsed"]);
+        copy_exact_string(source, &mut projected, "baseline_json_status", &["parsed"]);
+    }
+    projected
+}
+
+fn project_theme_check_blockers(value: &serde_json::Value) -> Option<serde_json::Value> {
+    let blockers = value.as_array()?;
+    let mut projected = Vec::with_capacity(blockers.len());
+    for blocker in blockers {
+        let blocker = blocker.as_object()?;
+        let path = blocker.get("path")?.as_str()?;
+        if project_safe_theme_path(path.as_bytes()).as_deref() != Some(path) {
+            return None;
+        }
+        if blocker.get("severity")?.as_str()? != "error" {
+            return None;
+        }
+        let mut safe = serde_json::Map::new();
+        safe.insert("path".to_owned(), serde_json::json!(path));
+        safe.insert("severity".to_owned(), serde_json::json!("error"));
+        for key in ["start_row", "start_column", "end_row", "end_column"] {
+            let value = blocker.get(key)?.as_i64()?;
+            if value < 0 {
+                return None;
+            }
+            safe.insert(key.to_owned(), serde_json::json!(value));
+        }
+        projected.push(serde_json::Value::Object(safe));
+    }
+    Some(serde_json::Value::Array(projected))
 }
 
 fn failed_readback_cannot_claim(
     evidence: Option<&serde_json::Value>,
     prior: &[String],
 ) -> Vec<String> {
-    const PUBLISH: &str = "Shopify theme publish has not been executed";
-    const ROLLOUT: &str = "all configured store rollouts have not been completed";
-    const BINDING: &str =
-        "Shopify connected branch is operator-declared and not independently read from Shopify";
-    const FINALIZATION: &str = "OpenSpec-native evidence finalization has not been completed";
-    const RUNTIME_ROOT: &str = "runtime path preflight does not bind subsequent directory creation or mutation to the validated root";
     let final_cas_failed = evidence
         .and_then(|evidence| evidence.get("final_remote_cas_status"))
         .and_then(serde_json::Value::as_str)
         == Some("failed");
-    let first = if final_cas_failed {
-        "deploy branch final remote CAS is incomplete"
+    if final_cas_failed {
+        select_cannot_claim_base(prior, &[], &FINAL_CAS_INCOMPLETE_BASE)
     } else {
-        "Shopify Connector readback has not been completed"
+        select_cannot_claim_base(prior, &[], &PUSHED_READBACK_INCOMPLETE_BASE)
+    }
+}
+
+fn push_verification_incomplete_cannot_claim(prior: &[String]) -> Vec<String> {
+    select_cannot_claim_base(
+        prior,
+        &[PUSH_VERIFICATION_LIMITATION],
+        &PUSHED_READBACK_INCOMPLETE_BASE,
+    )
+}
+
+fn post_theme_check_failure_cannot_claim(prior: &[String], content_changed: bool) -> Vec<String> {
+    let prefixes: &[&str] = if content_changed {
+        &[]
+    } else {
+        &[NO_CONTENT_LIMITATION]
     };
-    let mut claims = [first, PUBLISH, ROLLOUT, BINDING, FINALIZATION, RUNTIME_ROOT]
-        .into_iter()
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    for limitation in [
-        RUNTIME_READER_PREFLIGHT_LIMITATION,
-        RUNTIME_READER_FINAL_READ_LIMITATION,
-        CONNECTED_ORIGIN_SAMPLE_LIMITATION,
-        SOURCE_OBJECT_RESIDUE_LIMITATION,
-    ] {
-        if prior.iter().any(|claim| claim == limitation) {
-            claims.push(limitation.to_owned());
+    select_cannot_claim_base(prior, prefixes, &POST_THEME_CHECK_FAILURE_BASE)
+}
+
+fn passed_cannot_claim(report: &ExecutionReport) -> Vec<String> {
+    let mut prefixes = Vec::with_capacity(2);
+    if report.plan.theme_check_mode == ThemeCheckMode::None {
+        prefixes.push(THEME_CHECK_NONE_LIMITATION);
+    }
+    if !report_deploy_content_changed(report) {
+        prefixes.push(NO_CONTENT_LIMITATION);
+    }
+    select_cannot_claim_base(&report.cannot_claim, &prefixes, &PASSED_BASE)
+}
+
+fn select_cannot_claim_base(prior: &[String], prefixes: &[&str], base: &[&str]) -> Vec<String> {
+    let mut selected = Vec::with_capacity(prefixes.len() + base.len() + prior.len());
+    for limitation in prefixes.iter().chain(base.iter()) {
+        append_limitation_once(&mut selected, limitation);
+    }
+    for limitation in prior {
+        if is_conditional_limitation(limitation) {
+            append_limitation_once(&mut selected, limitation);
         }
     }
-    claims
+    selected
+}
+
+fn append_closed_step_limitations(step: StepId, claims: &mut Vec<String>, candidates: &[String]) {
+    for limitation in candidates {
+        if step_can_observe_limitation(step, limitation) {
+            append_limitation_once(claims, limitation);
+        }
+    }
+}
+
+fn step_can_observe_limitation(step: StepId, limitation: &str) -> bool {
+    match step {
+        StepId::ThemeCheck => matches!(
+            limitation,
+            THEME_CHECK_CONFIG_FILESYSTEM_CANNOT_CLAIM
+                | THEME_CHECK_EXECUTABLE_IDENTITY_CANNOT_CLAIM
+                | THEME_CHECK_SNAPSHOT_CLEANUP_CANNOT_CLAIM
+                | THEME_CHECK_JSON_CAPTURE_CANNOT_CLAIM
+        ),
+        StepId::Readback => matches!(
+            limitation,
+            GOVERNED_BLOB_LOOKUP_CANNOT_CLAIM | TEMP_CLEANUP_CANNOT_CLAIM
+        ),
+        StepId::ArtifactLineageMerge => matches!(
+            limitation,
+            LINEAGE_TEMP_CLEANUP_LIMITATION | LINEAGE_ROLLBACK_LIMITATION
+        ),
+        StepId::DeployBranchSync | StepId::Artifact | StepId::Push => false,
+    }
+}
+
+fn is_conditional_limitation(limitation: &str) -> bool {
+    CONDITIONAL_LIMITATIONS.contains(&limitation)
 }
 
 fn append_limitation_once(claims: &mut Vec<String>, limitation: &str) {
@@ -2263,21 +4632,55 @@ fn append_limitation_once(claims: &mut Vec<String>, limitation: &str) {
     }
 }
 
+fn push_command_attempted(evidence: Option<&serde_json::Value>) -> bool {
+    let attempted = evidence
+        .and_then(|evidence| evidence.get("push_command_attempted"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let succeeded = evidence
+        .and_then(|evidence| evidence.get("push_command_succeeded"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    attempted || succeeded
+}
+
+fn report_deploy_content_changed(report: &ExecutionReport) -> bool {
+    report
+        .steps
+        .iter()
+        .find(|step| step.id == StepId::Push)
+        .and_then(|step| step.evidence.as_ref())
+        .and_then(|evidence| evidence.get("deploy_content_changed"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
 fn project_artifact_evidence(evidence: Option<&serde_json::Value>) -> serde_json::Value {
-    const KEYS: [&str; 5] = [
-        "artifact_published",
-        "artifact_root_sha256",
-        "deliverable",
-        "evaluation_ref",
-        "evaluation_sha256",
-    ];
     let source = evidence.and_then(serde_json::Value::as_object);
     let mut projected = serde_json::Map::new();
-    for key in KEYS {
-        if let Some(value) = source.and_then(|source| source.get(key)) {
-            projected.insert(key.to_owned(), value.clone());
-        }
-    }
+    copy_if(
+        source,
+        &mut projected,
+        "artifact_published",
+        serde_json::Value::is_boolean,
+    );
+    copy_if(source, &mut projected, "artifact_root_sha256", |value| {
+        value.as_str().is_some_and(canonical_hash)
+    });
+    copy_if(
+        source,
+        &mut projected,
+        "deliverable",
+        serde_json::Value::is_boolean,
+    );
+    copy_if(source, &mut projected, "evaluation_ref", |value| {
+        value
+            .as_str()
+            .is_some_and(|value| !value.is_empty() && !value.chars().any(char::is_control))
+    });
+    copy_if(source, &mut projected, "evaluation_sha256", |value| {
+        value.as_str().is_some_and(canonical_hash)
+    });
     serde_json::Value::Object(projected)
 }
 
@@ -2290,6 +4693,25 @@ fn artifact_post_result_failure<Adapter: ExecutionAdapter>(
     phase: &'static str,
     error: ExecutionError,
 ) -> ExecutionOutcome {
+    if !valid_projected_success_evidence(StepId::Artifact, &evidence, false)
+        || !valid_artifact_failure_evidence_authority(&report.plan, &evidence)
+    {
+        let projection_error = ExecutionError::with_exit_code(
+            "artifact returned an incomplete or invalid safe evidence projection",
+            error.observed_exit_code(),
+        );
+        return step_validation_failure(
+            report,
+            index,
+            adapter,
+            source_before,
+            StepId::Artifact,
+            "structured-result",
+            projection_error,
+            ExecutionStatus::Failed,
+            None,
+        );
+    }
     let summary = format!("step artifact failed during {phase}");
     if let Some(evidence) = evidence.as_object_mut() {
         evidence.insert(
@@ -2314,8 +4736,45 @@ fn artifact_post_result_failure<Adapter: ExecutionAdapter>(
     }
 }
 
+fn valid_artifact_failure_evidence_authority(plan: &Plan, evidence: &serde_json::Value) -> bool {
+    let Some(evidence) = evidence.as_object() else {
+        return false;
+    };
+    let Some(reference) = evidence
+        .get("evaluation_ref")
+        .and_then(serde_json::Value::as_str)
+    else {
+        return false;
+    };
+    let Some(evaluation_sha) = evidence
+        .get("evaluation_sha256")
+        .and_then(serde_json::Value::as_str)
+    else {
+        return false;
+    };
+    let segments = reference.split('/').collect::<Vec<_>>();
+    segments.len() == 6
+        && segments[0] == ".runtime"
+        && segments[1] == "deploy-plan"
+        && segments[2] == plan.store
+        && segments[3] == plan.run_id
+        && safe_runtime_segment(segments[3])
+        && segments[4] == "evaluations"
+        && segments[5] == format!("{evaluation_sha}.json")
+        && canonical_hash(evaluation_sha)
+}
+
+fn safe_runtime_segment(value: &str) -> bool {
+    !value.is_empty()
+        && !matches!(value, "." | "..")
+        && trim_space(value) == value
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
 fn step_precheck_failure<Adapter: ExecutionAdapter>(
-    mut report: ExecutionReport,
+    report: ExecutionReport,
     index: usize,
     adapter: &mut Adapter,
     source_before: &str,
@@ -2323,9 +4782,59 @@ fn step_precheck_failure<Adapter: ExecutionAdapter>(
     phase: &'static str,
     error: ExecutionError,
 ) -> ExecutionOutcome {
+    step_validation_failure(
+        report,
+        index,
+        adapter,
+        source_before,
+        step,
+        phase,
+        error,
+        ExecutionStatus::Failed,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_post_result_failure<Adapter: ExecutionAdapter>(
+    report: ExecutionReport,
+    index: usize,
+    adapter: &mut Adapter,
+    source_before: &str,
+    step: StepId,
+    phase: &'static str,
+    error: ExecutionError,
+    status: ExecutionStatus,
+    deployment_status: DeploymentStatus,
+) -> ExecutionOutcome {
+    step_validation_failure(
+        report,
+        index,
+        adapter,
+        source_before,
+        step,
+        phase,
+        error,
+        status,
+        Some(deployment_status),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_validation_failure<Adapter: ExecutionAdapter>(
+    mut report: ExecutionReport,
+    index: usize,
+    adapter: &mut Adapter,
+    source_before: &str,
+    step: StepId,
+    phase: &'static str,
+    error: ExecutionError,
+    status: ExecutionStatus,
+    deployment_status: Option<DeploymentStatus>,
+) -> ExecutionOutcome {
     let summary = format!("step {step} failed during {phase}");
     let mut evidence = serde_json::Map::new();
-    if let Some(exit_status) = error.discovered_exit_code {
+    if let Some(exit_status) = error.discovered_exit_code.filter(|status| *status > 0) {
         evidence.insert(
             "exit_status".to_owned(),
             serde_json::Value::Number(exit_status.into()),
@@ -2339,14 +4848,80 @@ fn step_precheck_failure<Adapter: ExecutionAdapter>(
         "process_category".to_owned(),
         serde_json::Value::String("validation".to_owned()),
     );
-    report.status = ExecutionStatus::Failed;
+    report.status = status;
     report.stop_reason = Some(format!("{step} failed during {phase}: {error}"));
-    if report.deployment_status == DeploymentStatus::NotStarted && step != StepId::ThemeCheck {
-        report.deployment_status = DeploymentStatus::Failed;
+    if let Some(deployment_status) = deployment_status {
+        report.deployment_status = deployment_status;
     }
     report.steps[index].status = Some(StepStatus::Failed);
     report.steps[index].summary = summary;
     report.steps[index].evidence = Some(serde_json::Value::Object(evidence));
+    mark_all(&mut report.steps[index + 1..], StepStatus::Skipped);
+    report.source_commit_after = source_after(adapter, source_before);
+    ExecutionOutcome {
+        report,
+        error: Some(error),
+    }
+}
+
+fn step_projection_failure<Adapter: ExecutionAdapter>(
+    report: ExecutionReport,
+    index: usize,
+    adapter: &mut Adapter,
+    source_before: &str,
+    step: StepId,
+    phase: &'static str,
+) -> ExecutionOutcome {
+    step_projection_failure_with_exit_code(report, index, adapter, source_before, step, phase, None)
+}
+
+fn step_projection_failure_with_exit_code<Adapter: ExecutionAdapter>(
+    mut report: ExecutionReport,
+    index: usize,
+    adapter: &mut Adapter,
+    source_before: &str,
+    step: StepId,
+    phase: &'static str,
+    observed_exit_code: Option<i32>,
+) -> ExecutionOutcome {
+    let error = ExecutionError::with_exit_code(
+        format!("{step} returned an incomplete or invalid safe evidence projection"),
+        observed_exit_code,
+    );
+    let evidence = serde_json::json!({
+        "failure_phase": phase,
+        "process_category": "validation",
+    });
+    report.status = if report.steps[index].remote_write
+        || report.pushed_ref.is_some()
+        || step == StepId::Readback
+    {
+        ExecutionStatus::Incomplete
+    } else {
+        ExecutionStatus::Failed
+    };
+    report.stop_reason = Some(format!("{step} failed during {phase}: {error}"));
+    if report.deployment_status == DeploymentStatus::NotStarted && step != StepId::ThemeCheck {
+        report.deployment_status = DeploymentStatus::Failed;
+    }
+    if step == StepId::Readback {
+        report.cannot_claim =
+            select_cannot_claim_base(&report.cannot_claim, &[], &PUSHED_READBACK_INCOMPLETE_BASE);
+    }
+    if step == StepId::ThemeCheck {
+        report.theme_check_status = ThemeCheckStatus::Failed;
+        if report.plan.theme_check_mode == ThemeCheckMode::Post
+            && report.deployment_status == DeploymentStatus::ReadbackVerified
+        {
+            report.cannot_claim = post_theme_check_failure_cannot_claim(
+                &report.cannot_claim,
+                report_deploy_content_changed(&report),
+            );
+        }
+    }
+    report.steps[index].status = Some(StepStatus::Failed);
+    report.steps[index].summary = format!("step {step} failed during {phase}");
+    report.steps[index].evidence = Some(evidence);
     mark_all(&mut report.steps[index + 1..], StepStatus::Skipped);
     report.source_commit_after = source_after(adapter, source_before);
     ExecutionOutcome {
@@ -2452,6 +5027,12 @@ fn execution_has_full_evidence(report: &ExecutionReport) -> bool {
     report.deploy_commit.is_some()
         && report.pushed_ref.is_some()
         && report.readback.as_ref().is_some_and(readback_passed)
+        && match report.plan.theme_check_mode {
+            ThemeCheckMode::None => report.theme_check_status == ThemeCheckStatus::NotRequested,
+            ThemeCheckMode::Pre | ThemeCheckMode::Post => {
+                report.theme_check_status == ThemeCheckStatus::Passed
+            }
+        }
 }
 
 fn mark_all(steps: &mut [Step], status: StepStatus) {
@@ -2475,16 +5056,75 @@ fn update_step_flag(steps: &mut [Step], id: StepId, flag: &str, value: &str) {
 #[cfg(test)]
 mod cannot_claim_contract_tests {
     use super::*;
+    use crate::deploy::theme_check::ThemeCheckError;
 
     #[test]
-    fn theme_check_authority_failure_has_no_pre_ratchet_evidence() {
+    fn theme_check_authority_failure_has_closed_input_freeze_diagnostics() {
         let (result, error) = unavailable_theme_check_authority(
             "Theme Check requires a validated governed lineage result",
         );
 
-        assert!(result.evidence.is_none());
+        assert_eq!(
+            result.evidence,
+            Some(serde_json::json!({
+                "failure_phase": "input-freeze",
+                "process_category": "validation",
+            }))
+        );
+        assert_eq!(
+            result.summary,
+            "step theme-check failed during input-freeze"
+        );
         assert!(result.cannot_claim.is_empty());
         assert!(error.is_some());
+    }
+
+    #[test]
+    fn theme_check_error_categories_map_to_the_closed_report_phases() {
+        let cases = [
+            ("snapshot-hash", "snapshot-materialization"),
+            ("candidate-snapshot", "snapshot-materialization"),
+            ("identity-version", "cli-identity"),
+            ("text-process", "text-process"),
+            ("text-limit", "text-process"),
+            ("process-command", "text-process"),
+            ("json-process", "json-process"),
+            ("text-summary-marker", "text-parse"),
+            ("json-decode", "json-parse"),
+            ("consistency-count", "consistency"),
+            ("ratchet", "ratchet"),
+            ("config-read", "input-freeze"),
+        ];
+
+        for (category, expected) in cases {
+            assert_eq!(theme_check_report_phase(category), expected, "{category}");
+        }
+    }
+
+    #[test]
+    fn theme_check_workflow_error_is_projected_at_the_system_adapter_boundary() {
+        let (result, error) = project_theme_check_workflow_outcome(ThemeCheckWorkflowOutcome {
+            summary: "untrusted workflow summary".to_owned(),
+            evidence: None,
+            cannot_claim: Vec::new(),
+            error: Some(ThemeCheckError::new(
+                "text-summary-marker",
+                "synthetic safe parser failure",
+            )),
+        });
+
+        assert_eq!(
+            result.evidence,
+            Some(serde_json::json!({
+                "failure_phase": "text-parse",
+                "process_category": "validation",
+            }))
+        );
+        assert!(result.cannot_claim.is_empty());
+        assert_eq!(
+            error.expect("projected workflow error").to_string(),
+            "synthetic safe parser failure"
+        );
     }
 
     #[test]
@@ -2518,6 +5158,22 @@ mod cannot_claim_contract_tests {
                 CONNECTED_ORIGIN_SAMPLE_LIMITATION,
                 SOURCE_OBJECT_RESIDUE_LIMITATION
             ]
+        );
+    }
+
+    #[test]
+    fn readback_failure_reducer_retains_typed_lineage_residue_once_in_first_occurrence_order() {
+        let prior = vec![
+            LINEAGE_TEMP_CLEANUP_LIMITATION.to_owned(),
+            LINEAGE_ROLLBACK_LIMITATION.to_owned(),
+            LINEAGE_TEMP_CLEANUP_LIMITATION.to_owned(),
+        ];
+
+        let claims = failed_readback_cannot_claim(None, &prior);
+
+        assert_eq!(
+            &claims[claims.len() - 2..],
+            [LINEAGE_TEMP_CLEANUP_LIMITATION, LINEAGE_ROLLBACK_LIMITATION]
         );
     }
 }

@@ -12,9 +12,15 @@ use shopify_theme_composer::deploy::execution::{
     execute_with_adapter, new_execution_report,
 };
 use shopify_theme_composer::deploy::lineage::{LineageOutcome, LineageReport};
-use shopify_theme_composer::deploy::plan::{Plan, Step, StepId, StepStatus, ThemeCheckMode};
+use shopify_theme_composer::deploy::plan::{
+    HeadIdentityKind, INITIAL_CANNOT_CLAIM, Plan, SourceBranchGate, SourceBranchGateStatus, Step,
+    StepId, StepStatus, ThemeCheckMode,
+};
 use shopify_theme_composer::deploy::push::{
     PushGitCall, PushGitOutput, PushGitRunner, PushResultKind, PushSuccessReport,
+};
+use shopify_theme_composer::deploy::readback::{
+    GOVERNED_BLOB_LOOKUP_CANNOT_CLAIM, TEMP_CLEANUP_CANNOT_CLAIM,
 };
 use shopify_theme_composer::deploy::sync::{
     SyncGitCall, SyncGitOutput, SyncGitRunner, SyncProcessError,
@@ -22,10 +28,38 @@ use shopify_theme_composer::deploy::sync::{
 use shopify_theme_composer::deploy::target::{
     RequestedTarget, Resolution, ResolutionStatus, Target,
 };
-use shopify_theme_composer::deploy::theme_check::THEME_CHECK_SNAPSHOT_CLEANUP_CANNOT_CLAIM;
+use shopify_theme_composer::deploy::theme_check::{
+    THEME_CHECK_CONFIG_FILESYSTEM_CANNOT_CLAIM, THEME_CHECK_EXECUTABLE_IDENTITY_CANNOT_CLAIM,
+    THEME_CHECK_JSON_CAPTURE_CANNOT_CLAIM, THEME_CHECK_SNAPSHOT_CLEANUP_CANNOT_CLAIM,
+};
 
 const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const RUNTIME_ROOT_LIMITATION: &str = "runtime path preflight does not bind subsequent directory creation or mutation to the validated root";
+const CONNECTOR_READBACK_LIMITATION: &str = "Shopify Connector readback has not been completed";
+const PUBLISH_LIMITATION: &str = "Shopify theme publish has not been executed";
+const ROLLOUT_LIMITATION: &str = "all configured store rollouts have not been completed";
+const BINDING_LIMITATION: &str =
+    "Shopify connected branch is operator-declared and not independently read from Shopify";
+const FINALIZATION_LIMITATION: &str =
+    "OpenSpec-native evidence finalization has not been completed";
+const THEME_CHECK_NONE_LIMITATION: &str =
+    "Theme Check was not requested and the deploy merge cannot be claimed as Theme Check passed";
+const NO_CONTENT_LIMITATION: &str = "this deploy changed no theme-tree content and does not prove a Shopify Connector content write";
+const POST_THEME_CHECK_LIMITATION: &str = "post-deploy Theme Check did not pass";
+const ARTIFACT_REACHABILITY_THEME_CHECK_LIMITATION: &str = "artifact reachability through the deploy merge second parent does not prove Theme Check passed";
+const PUSH_VERIFICATION_LIMITATION: &str = "deploy branch push final verification is incomplete";
+const CONNECTED_ORIGIN_LIMITATION: &str =
+    "connected origin identity samples do not bind subsequent Git network children";
+const SOURCE_OBJECT_LIMITATION: &str =
+    "source object database may retain objects from local commit-availability fetch after failure";
+const RUNTIME_READER_PREFLIGHT_LIMITATION: &str = "runtime manifest and artifact validation symlink preflight does not bind subsequent file reads";
+const RUNTIME_READER_FINAL_READ_LIMITATION: &str =
+    "runtime step report final read is not identity-bound to prior artifact validation";
+const LINEAGE_TEMP_CLEANUP_LIMITATION: &str =
+    "lineage temporary-index cleanup outcome is not observable";
+const LINEAGE_ROLLBACK_LIMITATION: &str =
+    "lineage failure does not prove local Git state was rolled back";
 
 struct FakeAdapter {
     events: Vec<String>,
@@ -97,9 +131,10 @@ fn artifact_report() -> DeployArtifactReport {
     report.artifact_published = true;
     report.artifact_root_sha256 = "c".repeat(64);
     report.overlay_governance.deliverable = true;
-    report.overlay_governance.evaluation_ref =
-        ".runtime/deploy-plan/alpha-store/execution-contract/evaluations/evaluation.json"
-            .to_owned();
+    report.overlay_governance.evaluation_ref = format!(
+        ".runtime/deploy-plan/alpha-store/execution-contract/evaluations/{}.json",
+        "d".repeat(64)
+    );
     report.overlay_governance.evaluation_sha256 = "d".repeat(64);
     report
 }
@@ -134,6 +169,86 @@ fn lineage_report() -> LineageReport {
     report
 }
 
+fn readback_success_evidence() -> serde_json::Value {
+    serde_json::json!({
+        "artifact_commit": "c".repeat(40),
+        "artifact_root_sha256": "c".repeat(64),
+        "expected_missing_paths": [],
+        "final_remote_cas_status": "passed",
+        "final_remote_sha": "d".repeat(40),
+        "readback_attempts": 1,
+        "readback_expected_deploy_commit": "d".repeat(40),
+        "readback_expected_source": "governed_deploy_commit",
+        "readback_poll_interval": "5s",
+        "readback_poll_timeout": "2m0s",
+        "theme_id": "42",
+        "theme_name": "Target Theme",
+        "verified_paths": ["layout/theme.liquid"],
+    })
+}
+
+fn readback_success_fact() -> serde_json::Value {
+    serde_json::json!({
+        "status": "passed",
+        "theme_id": "42",
+        "theme_name": "Target Theme",
+        "role": "unpublished",
+        "connected_branch": "deploy/main/store/default",
+        "preview_url": "https://example.myshopify.com?preview_theme_id=42",
+        "editor_url": "https://example.myshopify.com/admin/themes/42/editor",
+        "verified_paths": ["layout/theme.liquid"],
+    })
+}
+
+fn theme_check_absolute_zero_evidence() -> serde_json::Value {
+    serde_json::json!({
+        "policy": "absolute-zero-errors",
+        "candidate_inspected_files": 1,
+        "candidate_root_sha256": "c".repeat(64),
+        "candidate_source": "governed_deploy_commit",
+        "candidate_commit": "d".repeat(40),
+        "config_sha256": "e".repeat(64),
+        "config_source": "source-commit",
+        "config_source_commit": SHA_A,
+        "shopify_cli_identity": {
+            "executable_path": "/synthetic/bin/shopify",
+            "executable_sha256": "f".repeat(64),
+            "version_identity": "matched",
+        },
+        "candidate_text_status": "parsed",
+        "candidate_json_status": "parsed",
+    })
+}
+
+fn theme_check_ratchet_evidence() -> serde_json::Value {
+    let mut evidence = theme_check_absolute_zero_evidence();
+    evidence["policy"] = serde_json::json!("frozen-deploy-changed-file-ratchet-v1");
+    evidence["baseline_commit"] = serde_json::json!(SHA_A);
+    evidence["baseline_inspected_files"] = serde_json::json!(1);
+    evidence["baseline_root_sha256"] = serde_json::json!("b".repeat(64));
+    evidence["candidate_errors"] = serde_json::json!(1);
+    evidence["baseline_errors"] = serde_json::json!(0);
+    evidence["candidate_warnings"] = serde_json::json!(0);
+    evidence["baseline_warnings"] = serde_json::json!(0);
+    evidence["candidate_infos"] = serde_json::json!(0);
+    evidence["baseline_infos"] = serde_json::json!(0);
+    evidence["warning_delta"] = serde_json::json!(0);
+    evidence["changed_files"] = serde_json::json!(["layout/theme.liquid"]);
+    evidence["removed_files"] = serde_json::json!([]);
+    evidence["unchanged_mismatch_files"] = serde_json::json!([]);
+    evidence["blocking_errors"] = serde_json::json!([{
+        "path": "layout/theme.liquid",
+        "severity": "error",
+        "start_row": 1,
+        "start_column": 2,
+        "end_row": 1,
+        "end_column": 3,
+    }]);
+    evidence["baseline_text_status"] = serde_json::json!("parsed");
+    evidence["baseline_json_status"] = serde_json::json!("parsed");
+    evidence
+}
+
 fn plan(steps: Vec<Step>) -> Plan {
     let requested = RequestedTarget {
         store: "alpha-store".to_owned(),
@@ -152,7 +267,24 @@ fn plan(steps: Vec<Step>) -> Plan {
         source_class: "main".to_owned(),
         feature_slug: "default".to_owned(),
         feature_slug_source: "default-feature-slug".to_owned(),
-        source_branch_gate: None,
+        source_branch_gate: Some(SourceBranchGate {
+            expected_branch: "main".to_owned(),
+            current_branch: Some("main".to_owned()),
+            current_branch_matched: true,
+            origin_ref: "origin/main".to_owned(),
+            head: Some(SHA_A.to_owned()),
+            origin_head: Some(SHA_A.to_owned()),
+            head_identity_kind: HeadIdentityKind::CanonicalPair,
+            head_matches_origin: true,
+            worktree_clean: true,
+            ahead_count: 0,
+            behind_count: 0,
+            main_origin_ref: None,
+            main_head: None,
+            main_head_canonical: None,
+            main_ancestor: None,
+            status: SourceBranchGateStatus::Passed,
+        }),
         deploy_branch: "deploy/main/store/default".to_owned(),
         dist_root: "/synthetic/project/dist/alpha-store".to_owned(),
         connected_root: "/synthetic/connected".to_owned(),
@@ -197,6 +329,68 @@ fn plan(steps: Vec<Step>) -> Plan {
     }
 }
 
+fn exact_claim_plan(steps: Vec<Step>) -> Plan {
+    let mut configured = plan(steps);
+    configured.cannot_claim = INITIAL_CANNOT_CLAIM
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    configured
+}
+
+fn claims(values: &[&str]) -> Vec<String> {
+    values.iter().map(|value| (*value).to_owned()).collect()
+}
+
+fn pushed_readback_incomplete_claims() -> Vec<String> {
+    claims(&[
+        CONNECTOR_READBACK_LIMITATION,
+        PUBLISH_LIMITATION,
+        ROLLOUT_LIMITATION,
+        BINDING_LIMITATION,
+        FINALIZATION_LIMITATION,
+        RUNTIME_ROOT_LIMITATION,
+    ])
+}
+
+fn push_verification_incomplete_claims() -> Vec<String> {
+    let mut expected = vec![PUSH_VERIFICATION_LIMITATION.to_owned()];
+    expected.extend(pushed_readback_incomplete_claims());
+    expected
+}
+
+fn passed_claims(content_changed: bool) -> Vec<String> {
+    let mut expected = vec![THEME_CHECK_NONE_LIMITATION.to_owned()];
+    if !content_changed {
+        expected.push(NO_CONTENT_LIMITATION.to_owned());
+    }
+    expected.extend(claims(&[
+        PUBLISH_LIMITATION,
+        ROLLOUT_LIMITATION,
+        BINDING_LIMITATION,
+        FINALIZATION_LIMITATION,
+        RUNTIME_ROOT_LIMITATION,
+    ]));
+    expected
+}
+
+fn post_theme_check_failure_claims(content_changed: bool) -> Vec<String> {
+    let mut expected = Vec::new();
+    if !content_changed {
+        expected.push(NO_CONTENT_LIMITATION.to_owned());
+    }
+    expected.extend(claims(&[
+        POST_THEME_CHECK_LIMITATION,
+        ARTIFACT_REACHABILITY_THEME_CHECK_LIMITATION,
+        PUBLISH_LIMITATION,
+        ROLLOUT_LIMITATION,
+        BINDING_LIMITATION,
+        FINALIZATION_LIMITATION,
+        RUNTIME_ROOT_LIMITATION,
+    ]));
+    expected
+}
+
 fn step(id: StepId, remote_write: bool) -> Step {
     Step {
         id,
@@ -211,7 +405,7 @@ fn step(id: StepId, remote_write: bool) -> Step {
 
 #[test]
 fn theme_check_limitations_are_retained_on_failure_before_the_executor_returns() {
-    let mut configured = plan(vec![step(StepId::ThemeCheck, false)]);
+    let mut configured = exact_claim_plan(vec![step(StepId::ThemeCheck, false)]);
     configured.theme_check_mode = ThemeCheckMode::Post;
     let mut adapter = FakeAdapter {
         events: Vec::new(),
@@ -222,7 +416,14 @@ fn theme_check_limitations_are_retained_on_failure_before_the_executor_returns()
         steps: VecDeque::from([(
             ExecutionStepResult {
                 summary: "Theme Check failed during parser validation".to_owned(),
-                cannot_claim: vec![THEME_CHECK_SNAPSHOT_CLEANUP_CANNOT_CLAIM.to_owned()],
+                evidence: Some(serde_json::json!({
+                    "failure_phase": "text-parse",
+                    "process_category": "validation",
+                })),
+                cannot_claim: vec![
+                    "untrusted open-ended limitation".to_owned(),
+                    THEME_CHECK_SNAPSHOT_CLEANUP_CANNOT_CLAIM.to_owned(),
+                ],
                 ..ExecutionStepResult::default()
             },
             Some(ExecutionError::new("synthetic Theme Check failure")),
@@ -233,15 +434,15 @@ fn theme_check_limitations_are_retained_on_failure_before_the_executor_returns()
 
     assert!(outcome.error.is_some());
     assert_eq!(outcome.report.theme_check_status, ThemeCheckStatus::Failed);
-    assert!(
-        outcome
-            .report
-            .cannot_claim
-            .contains(&THEME_CHECK_SNAPSHOT_CLEANUP_CANNOT_CLAIM.to_owned())
-    );
+    let mut expected = INITIAL_CANNOT_CLAIM
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    expected.push(THEME_CHECK_SNAPSHOT_CLEANUP_CANNOT_CLAIM.to_owned());
+    assert_eq!(outcome.report.cannot_claim, expected);
     assert_eq!(
         outcome.report.steps[0].summary,
-        "Theme Check failed during parser validation"
+        "step theme-check failed during text-parse"
     );
 }
 
@@ -411,6 +612,10 @@ fn push_without_governed_commit_stops_before_prechecks_step_child_and_source_aft
     assert_eq!(outcome.report.source_commit_after, SHA_A);
     assert_eq!(outcome.report.steps[0].status, Some(StepStatus::Failed));
     assert_eq!(
+        outcome.report.deployment_status,
+        DeploymentStatus::NotStarted
+    );
+    assert_eq!(
         outcome.report.steps[0].summary,
         "step push failed during command-binding"
     );
@@ -435,10 +640,20 @@ fn ordinary_step_failure_preserves_result_evidence_summary_exit_and_serial_stop_
             ExecutionStepResult {
                 summary: "step deploy-branch-sync failed during pull".to_owned(),
                 evidence: Some(serde_json::json!({
+                    "local_head_before": SHA_A,
+                    "remote_head_after_pull": SHA_A,
+                    "pull_command": ["synthetic-untrusted-command"],
+                    "non_interactive": true,
+                    "pull_status": "failed",
+                    "remote_head_status": "resolved",
+                    "conflict_paths": [],
+                    "conflict_paths_withheld": false,
                     "failure_phase": "pull",
                     "process_category": "nonzero",
                     "exit_status": 17
                 })),
+                connected_head_before: Some(SHA_A.to_owned()),
+                remote_deploy_ref: Some(SHA_A.to_owned()),
                 ..ExecutionStepResult::default()
             },
             Some(ExecutionError::with_exit_code(
@@ -476,6 +691,23 @@ fn ordinary_step_failure_preserves_result_evidence_summary_exit_and_serial_stop_
     assert_eq!(
         outcome.report.steps[0].evidence,
         Some(serde_json::json!({
+            "local_head_before": SHA_A,
+            "remote_head_after_pull": SHA_A,
+            "pull_command": [
+                "git",
+                "-C",
+                "/synthetic/connected",
+                "pull",
+                "--no-rebase",
+                "--no-edit",
+                "origin",
+                "deploy/main/store/default"
+            ],
+            "non_interactive": true,
+            "pull_status": "failed",
+            "remote_head_status": "resolved",
+            "conflict_paths": [],
+            "conflict_paths_withheld": false,
             "failure_phase": "pull",
             "process_category": "nonzero",
             "exit_status": 17
@@ -811,6 +1043,23 @@ fn successful_sync_rewrites_lineage_parent_and_readback_base_in_plan_and_report(
             (
                 ExecutionStepResult {
                     summary: "Connected deploy branch synchronization completed (merge)".to_owned(),
+                    evidence: Some(serde_json::json!({
+                        "local_head_before": SHA_A,
+                        "remote_head_after_pull": SHA_A,
+                        "pull_command": [
+                            "git", "-C", "/synthetic/connected", "pull", "--no-rebase",
+                            "--no-edit", "origin", "deploy/main/store/default"
+                        ],
+                        "non_interactive": true,
+                        "pull_status": "succeeded",
+                        "remote_head_status": "resolved",
+                        "connected_head_after_pull": SHA_B,
+                        "post_pull_validation": "passed",
+                        "sync_mode": "merge",
+                        "source_fetch_status": "succeeded",
+                        "source_remote_head": SHA_A,
+                        "remote_cas_head": SHA_A,
+                    })),
                     connected_head_before: Some(SHA_A.to_owned()),
                     remote_deploy_ref: Some(SHA_A.to_owned()),
                     deploy_ref: Some(SHA_B.to_owned()),
@@ -849,6 +1098,68 @@ fn successful_sync_rewrites_lineage_parent_and_readback_base_in_plan_and_report(
     assert_eq!(outcome.report.steps[1].command, expected);
     assert_eq!(outcome.report.plan.deploy_ref, SHA_B);
     assert_eq!(outcome.report.plan.remote_deploy_ref, SHA_A);
+}
+
+#[test]
+fn lineage_failure_projects_only_typed_residue_limitations_into_the_final_report() {
+    let artifact = artifact_report();
+    let mut adapter = FakeAdapter {
+        events: Vec::new(),
+        source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_B.to_owned())]),
+        validation: Some(Ok(())),
+        source_revalidations: VecDeque::from([Ok(())]),
+        artifact_validations: VecDeque::from([Ok(()), Ok(())]),
+        steps: VecDeque::from([
+            (
+                ExecutionStepResult {
+                    summary: "untrusted artifact summary".to_owned(),
+                    artifact_report: Some(artifact.clone()),
+                    evidence: Some(artifact_evidence(&artifact)),
+                    ..ExecutionStepResult::default()
+                },
+                None,
+            ),
+            (
+                ExecutionStepResult {
+                    summary: "untrusted lineage failure summary".to_owned(),
+                    evidence: Some(serde_json::json!({
+                        "failure_phase": "command",
+                        "process_category": "validation"
+                    })),
+                    cannot_claim: vec![
+                        LINEAGE_ROLLBACK_LIMITATION.to_owned(),
+                        "untrusted lineage limitation".to_owned(),
+                        LINEAGE_TEMP_CLEANUP_LIMITATION.to_owned(),
+                        LINEAGE_ROLLBACK_LIMITATION.to_owned(),
+                    ],
+                    ..ExecutionStepResult::default()
+                },
+                Some(ExecutionError::new("synthetic lineage stop")),
+            ),
+        ]),
+    };
+
+    let outcome = execute_with_adapter(
+        exact_claim_plan(vec![
+            step(StepId::Artifact, false),
+            step(StepId::ArtifactLineageMerge, false),
+        ]),
+        &mut adapter,
+    );
+
+    let mut expected_claims = INITIAL_CANNOT_CLAIM
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    expected_claims.extend([
+        LINEAGE_ROLLBACK_LIMITATION.to_owned(),
+        LINEAGE_TEMP_CLEANUP_LIMITATION.to_owned(),
+    ]);
+    assert_eq!(outcome.report.cannot_claim, expected_claims);
+    assert_eq!(
+        outcome.report.steps[1].summary,
+        "step artifact-lineage-merge failed during command"
+    );
 }
 
 #[test]
@@ -921,6 +1232,129 @@ fn artifact_missing_structured_result_preserves_only_allowlisted_result_evidence
     let encoded = encode_struct(&outcome.report).expect("encode report");
     assert!(!encoded.contains("synthetic-secret-sentinel"));
     assert!(!encoded.contains("untrusted child summary"));
+}
+
+#[test]
+fn artifact_post_result_failure_rejects_partial_or_wrong_typed_domain_evidence() {
+    for mutation in [
+        "missing-artifact-published",
+        "missing-artifact-root",
+        "missing-deliverable",
+        "missing-evaluation-ref",
+        "missing-evaluation-sha",
+        "wrong-artifact-published",
+        "credential-evaluation-ref",
+    ] {
+        let report = artifact_report();
+        let mut evidence = artifact_evidence(&report);
+        let evidence_object = evidence.as_object_mut().expect("artifact evidence object");
+        match mutation {
+            "missing-artifact-published" => {
+                evidence_object.remove("artifact_published");
+            }
+            "missing-artifact-root" => {
+                evidence_object.remove("artifact_root_sha256");
+            }
+            "missing-deliverable" => {
+                evidence_object.remove("deliverable");
+            }
+            "missing-evaluation-ref" => {
+                evidence_object.remove("evaluation_ref");
+            }
+            "missing-evaluation-sha" => {
+                evidence_object.remove("evaluation_sha256");
+            }
+            "wrong-artifact-published" => {
+                evidence_object.insert(
+                    "artifact_published".to_owned(),
+                    serde_json::json!("wrong-type"),
+                );
+            }
+            "credential-evaluation-ref" => {
+                evidence_object.insert(
+                    "evaluation_ref".to_owned(),
+                    serde_json::json!("synthetic-credential-sentinel"),
+                );
+            }
+            _ => unreachable!("closed artifact evidence matrix"),
+        }
+        let mut adapter = FakeAdapter {
+            events: Vec::new(),
+            source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_B.to_owned())]),
+            validation: Some(Ok(())),
+            source_revalidations: VecDeque::new(),
+            artifact_validations: VecDeque::new(),
+            steps: VecDeque::from([(
+                ExecutionStepResult {
+                    evidence: Some(evidence),
+                    ..ExecutionStepResult::default()
+                },
+                None,
+            )]),
+        };
+
+        let outcome = execute_with_adapter(
+            exact_claim_plan(vec![step(StepId::Artifact, false)]),
+            &mut adapter,
+        );
+
+        assert_eq!(
+            outcome.report.steps[0].evidence,
+            Some(serde_json::json!({
+                "failure_phase": "structured-result",
+                "process_category": "validation",
+            })),
+            "{mutation}"
+        );
+        assert!(
+            !encode_struct(&outcome.report)
+                .expect("encode artifact projection failure")
+                .contains("synthetic-credential-sentinel"),
+            "{mutation}"
+        );
+    }
+
+    let report = artifact_report();
+    let mut evidence = artifact_evidence(&report);
+    evidence
+        .as_object_mut()
+        .expect("artifact evidence object")
+        .remove("evaluation_sha256");
+    let mut adapter = FakeAdapter {
+        events: Vec::new(),
+        source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_B.to_owned())]),
+        validation: Some(Ok(())),
+        source_revalidations: VecDeque::new(),
+        artifact_validations: VecDeque::from([Err(ExecutionError::with_exit_code(
+            "artifact governance changed after child completion",
+            Some(23),
+        ))]),
+        steps: VecDeque::from([(
+            ExecutionStepResult {
+                evidence: Some(evidence),
+                artifact_report: Some(report),
+                ..ExecutionStepResult::default()
+            },
+            None,
+        )]),
+    };
+
+    let outcome = execute_with_adapter(
+        exact_claim_plan(vec![step(StepId::Artifact, false)]),
+        &mut adapter,
+    );
+
+    assert_eq!(
+        outcome.report.steps[0].evidence,
+        Some(serde_json::json!({
+            "exit_status": 23,
+            "failure_phase": "structured-result",
+            "process_category": "validation",
+        }))
+    );
+    let error = outcome.error.expect("artifact projection failure");
+    assert_eq!(error.observed_exit_code(), Some(23));
+    assert_eq!(error.exit_code(), 23);
 }
 
 #[test]
@@ -1093,6 +1527,11 @@ fn lineage_prechecks_stop_in_source_then_artifact_authority_order() {
             "process_category": "validation",
         }))
     );
+    assert_eq!(source_outcome.report.status, ExecutionStatus::Failed);
+    assert_eq!(
+        source_outcome.report.deployment_status,
+        DeploymentStatus::NotStarted
+    );
 
     let mut artifact_missing = FakeAdapter {
         events: Vec::new(),
@@ -1126,6 +1565,42 @@ fn lineage_prechecks_stop_in_source_then_artifact_authority_order() {
             "process_category": "validation",
         }))
     );
+    assert_eq!(artifact_outcome.report.status, ExecutionStatus::Failed);
+    assert_eq!(
+        artifact_outcome.report.deployment_status,
+        DeploymentStatus::NotStarted
+    );
+}
+
+#[test]
+fn validation_failure_omits_nonpositive_exit_status_but_keeps_global_fallback() {
+    let mut adapter = FakeAdapter {
+        events: Vec::new(),
+        source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_B.to_owned())]),
+        validation: Some(Ok(())),
+        source_revalidations: VecDeque::from([Err(ExecutionError::with_exit_code(
+            "source revalidation ended without a positive status",
+            Some(-1),
+        ))]),
+        artifact_validations: VecDeque::new(),
+        steps: VecDeque::new(),
+    };
+
+    let outcome = execute_with_adapter(
+        exact_claim_plan(vec![step(StepId::ArtifactLineageMerge, false)]),
+        &mut adapter,
+    );
+
+    assert_eq!(
+        outcome.report.steps[0].evidence,
+        Some(serde_json::json!({
+            "failure_phase": "source-revalidation",
+            "process_category": "validation",
+        }))
+    );
+    let error = outcome.error.expect("source precheck failure");
+    assert_eq!(error.observed_exit_code(), Some(-1));
+    assert_eq!(error.exit_code(), 1);
 }
 
 #[test]
@@ -1323,7 +1798,117 @@ fn push_runs_source_target_artifact_prechecks_and_accepts_only_typed_success() {
     assert!(!encoded.contains("untrusted push summary"));
 }
 
+#[test]
+fn push_artifact_precheck_failure_keeps_remote_delivery_not_started() {
+    let artifact = artifact_report();
+    let lineage = lineage_report();
+    let mut adapter = FakeAdapter {
+        events: Vec::new(),
+        source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_B.to_owned())]),
+        validation: Some(Ok(())),
+        source_revalidations: VecDeque::from([Ok(()), Ok(())]),
+        artifact_validations: VecDeque::from([
+            Ok(()),
+            Ok(()),
+            Err(ExecutionError::new("artifact authority drifted")),
+        ]),
+        steps: VecDeque::from([
+            (
+                ExecutionStepResult {
+                    artifact_report: Some(artifact.clone()),
+                    evidence: Some(artifact_evidence(&artifact)),
+                    ..ExecutionStepResult::default()
+                },
+                None,
+            ),
+            (
+                ExecutionStepResult {
+                    lineage_report: Some(lineage),
+                    ..ExecutionStepResult::default()
+                },
+                None,
+            ),
+        ]),
+    };
+
+    let outcome = execute_with_adapter(
+        exact_claim_plan(vec![
+            step(StepId::Artifact, false),
+            step(StepId::ArtifactLineageMerge, false),
+            step(StepId::Push, true),
+        ]),
+        &mut adapter,
+    );
+
+    assert_eq!(outcome.report.status, ExecutionStatus::Failed);
+    assert_eq!(
+        outcome.report.deployment_status,
+        DeploymentStatus::NotStarted
+    );
+    assert_eq!(outcome.report.steps[2].status, Some(StepStatus::Failed));
+    assert_eq!(
+        outcome.report.steps[2].summary,
+        "step push failed during artifact-authority"
+    );
+    assert!(
+        !adapter
+            .events
+            .iter()
+            .any(|event| event.starts_with("step:push"))
+    );
+}
+
+#[test]
+fn push_success_without_a_typed_binding_is_incomplete_and_remote_failed() {
+    let artifact = artifact_report();
+    let lineage = lineage_report();
+    let mut adapter = FakeAdapter {
+        events: Vec::new(),
+        source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_B.to_owned())]),
+        validation: Some(Ok(())),
+        source_revalidations: VecDeque::from([Ok(()), Ok(())]),
+        artifact_validations: VecDeque::from([Ok(()), Ok(()), Ok(())]),
+        steps: VecDeque::from([
+            (
+                ExecutionStepResult {
+                    artifact_report: Some(artifact.clone()),
+                    evidence: Some(artifact_evidence(&artifact)),
+                    ..ExecutionStepResult::default()
+                },
+                None,
+            ),
+            (
+                ExecutionStepResult {
+                    lineage_report: Some(lineage),
+                    ..ExecutionStepResult::default()
+                },
+                None,
+            ),
+            (ExecutionStepResult::default(), None),
+        ]),
+    };
+
+    let outcome = execute_with_adapter(
+        exact_claim_plan(vec![
+            step(StepId::Artifact, false),
+            step(StepId::ArtifactLineageMerge, false),
+            step(StepId::Push, true),
+        ]),
+        &mut adapter,
+    );
+
+    assert_eq!(outcome.report.status, ExecutionStatus::Incomplete);
+    assert_eq!(outcome.report.deployment_status, DeploymentStatus::Failed);
+    assert_eq!(outcome.report.steps[2].status, Some(StepStatus::Failed));
+    assert_eq!(
+        outcome.report.steps[2].summary,
+        "step push failed during post-push-remote-binding"
+    );
+    assert!(outcome.report.pushed_ref.is_none());
+}
+
 fn complete_delivery_adapter(
+    content_changed: bool,
     final_step: Option<(ExecutionStepResult, Option<ExecutionError>)>,
 ) -> FakeAdapter {
     let artifact = artifact_report();
@@ -1335,9 +1920,13 @@ fn complete_delivery_adapter(
     let pushed_ref = "origin/deploy/main/store/default".to_owned();
     let push_report = PushSuccessReport {
         deploy_commit,
-        deploy_content_changed: true,
-        deploy_delta_path_count: 1,
-        deploy_delta_paths: vec!["layout/theme.liquid".to_owned()],
+        deploy_content_changed: content_changed,
+        deploy_delta_path_count: usize::from(content_changed),
+        deploy_delta_paths: if content_changed {
+            vec!["layout/theme.liquid".to_owned()]
+        } else {
+            Vec::new()
+        },
         deploy_delta_paths_withheld: false,
         push_result: PushResultKind::Updated,
         remote_sha: "d".repeat(40),
@@ -1369,12 +1958,9 @@ fn complete_delivery_adapter(
         ),
         (
             ExecutionStepResult {
-                summary: "Shopify readback passed".to_owned(),
-                evidence: Some(serde_json::json!({"status": "passed"})),
-                readback: Some(serde_json::json!({
-                    "status": "passed",
-                    "verified_paths": ["layout/theme.liquid"],
-                })),
+                summary: "Shopify theme readback passed and final remote CAS matched".to_owned(),
+                evidence: Some(readback_success_evidence()),
+                readback: Some(readback_success_fact()),
                 ..ExecutionStepResult::default()
             },
             None,
@@ -1395,7 +1981,7 @@ fn complete_delivery_adapter(
 
 #[test]
 fn full_delivery_status_matrix_requires_commit_push_and_passed_readback() {
-    let mut adapter = complete_delivery_adapter(None);
+    let mut adapter = complete_delivery_adapter(true, None);
     let configured = plan(vec![
         step(StepId::Artifact, false),
         step(StepId::ArtifactLineageMerge, false),
@@ -1430,17 +2016,216 @@ fn full_delivery_status_matrix_requires_commit_push_and_passed_readback() {
 }
 
 #[test]
-fn post_theme_check_failure_keeps_readback_fact_but_marks_delivery_incomplete() {
-    let mut adapter = complete_delivery_adapter(Some((
+fn requested_theme_check_must_pass_before_the_execution_can_pass() {
+    for mode in [ThemeCheckMode::Pre, ThemeCheckMode::Post] {
+        let mut adapter = complete_delivery_adapter(true, None);
+        let mut configured = exact_claim_plan(vec![
+            step(StepId::Artifact, false),
+            step(StepId::ArtifactLineageMerge, false),
+            step(StepId::Push, true),
+            step(StepId::Readback, true),
+        ]);
+        configured.theme_check_mode = mode;
+
+        let outcome = execute_with_adapter(configured, &mut adapter);
+
+        assert_eq!(
+            outcome.report.status,
+            ExecutionStatus::Incomplete,
+            "{mode:?}"
+        );
+        assert_eq!(
+            outcome.report.deployment_status,
+            DeploymentStatus::ReadbackVerified,
+            "{mode:?}"
+        );
+        assert_eq!(
+            outcome.report.theme_check_status,
+            ThemeCheckStatus::Pending,
+            "{mode:?}"
+        );
+        assert!(outcome.error.is_some(), "{mode:?}");
+    }
+}
+
+#[test]
+fn cannot_claim_base_reduces_from_initial_to_pushed_then_exact_passed_vectors() {
+    let mut pushed_adapter = complete_delivery_adapter(true, None);
+    let pushed = execute_with_adapter(
+        exact_claim_plan(vec![
+            step(StepId::Artifact, false),
+            step(StepId::ArtifactLineageMerge, false),
+            step(StepId::Push, true),
+        ]),
+        &mut pushed_adapter,
+    );
+    assert_eq!(pushed.report.status, ExecutionStatus::Incomplete);
+    assert_eq!(pushed.report.deployment_status, DeploymentStatus::Pushed);
+    assert_eq!(
+        pushed.report.cannot_claim,
+        pushed_readback_incomplete_claims()
+    );
+
+    for content_changed in [true, false] {
+        let mut adapter = complete_delivery_adapter(content_changed, None);
+        let outcome = execute_with_adapter(
+            exact_claim_plan(vec![
+                step(StepId::Artifact, false),
+                step(StepId::ArtifactLineageMerge, false),
+                step(StepId::Push, true),
+                step(StepId::Readback, true),
+            ]),
+            &mut adapter,
+        );
+
+        assert_eq!(outcome.error, None, "content_changed={content_changed}");
+        assert_eq!(outcome.report.status, ExecutionStatus::Passed);
+        assert_eq!(
+            outcome.report.cannot_claim,
+            passed_claims(content_changed),
+            "content_changed={content_changed}"
+        );
+    }
+}
+
+#[test]
+fn passed_report_projects_only_closed_limitations_in_actual_first_occurrence_order() {
+    let mut adapter = complete_delivery_adapter(
+        true,
+        Some((
+            ExecutionStepResult {
+                summary: "untrusted dynamic Theme Check summary".to_owned(),
+                evidence: Some(theme_check_absolute_zero_evidence()),
+                cannot_claim: vec![
+                    THEME_CHECK_CONFIG_FILESYSTEM_CANNOT_CLAIM.to_owned(),
+                    "untrusted Theme Check limitation".to_owned(),
+                    THEME_CHECK_EXECUTABLE_IDENTITY_CANNOT_CLAIM.to_owned(),
+                    THEME_CHECK_CONFIG_FILESYSTEM_CANNOT_CLAIM.to_owned(),
+                    THEME_CHECK_SNAPSHOT_CLEANUP_CANNOT_CLAIM.to_owned(),
+                    THEME_CHECK_JSON_CAPTURE_CANNOT_CLAIM.to_owned(),
+                ],
+                ..ExecutionStepResult::default()
+            },
+            None,
+        )),
+    );
+    adapter.steps.push_front((
         ExecutionStepResult {
-            summary: "Theme Check failed during ratchet".to_owned(),
+            connected_network_attempted: true,
+            commit_availability_fetch_attempted: true,
             ..ExecutionStepResult::default()
         },
-        Some(ExecutionError::with_exit_code(
-            "synthetic post Theme Check failure",
-            Some(23),
+        None,
+    ));
+    adapter.steps[1].0.runtime_report_reader_attempted = true;
+    adapter.steps[2].0.runtime_report_reader_attempted = true;
+    adapter.steps[4].0.cannot_claim = vec![
+        GOVERNED_BLOB_LOOKUP_CANNOT_CLAIM.to_owned(),
+        "untrusted readback limitation".to_owned(),
+        TEMP_CLEANUP_CANNOT_CLAIM.to_owned(),
+        GOVERNED_BLOB_LOOKUP_CANNOT_CLAIM.to_owned(),
+    ];
+
+    let mut configured = exact_claim_plan(vec![
+        step(StepId::DeployBranchSync, false),
+        step(StepId::Artifact, false),
+        step(StepId::ArtifactLineageMerge, false),
+        step(StepId::Push, true),
+        step(StepId::Readback, true),
+        step(StepId::ThemeCheck, false),
+    ]);
+    configured.theme_check_mode = ThemeCheckMode::Post;
+
+    let outcome = execute_with_adapter(configured, &mut adapter);
+
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.report.status, ExecutionStatus::Passed);
+    assert_eq!(outcome.report.theme_check_status, ThemeCheckStatus::Passed);
+    assert_eq!(
+        outcome.report.cannot_claim,
+        claims(&[
+            PUBLISH_LIMITATION,
+            ROLLOUT_LIMITATION,
+            BINDING_LIMITATION,
+            FINALIZATION_LIMITATION,
+            RUNTIME_ROOT_LIMITATION,
+            CONNECTED_ORIGIN_LIMITATION,
+            SOURCE_OBJECT_LIMITATION,
+            RUNTIME_READER_PREFLIGHT_LIMITATION,
+            RUNTIME_READER_FINAL_READ_LIMITATION,
+            GOVERNED_BLOB_LOOKUP_CANNOT_CLAIM,
+            TEMP_CLEANUP_CANNOT_CLAIM,
+            THEME_CHECK_CONFIG_FILESYSTEM_CANNOT_CLAIM,
+            THEME_CHECK_EXECUTABLE_IDENTITY_CANNOT_CLAIM,
+            THEME_CHECK_SNAPSHOT_CLEANUP_CANNOT_CLAIM,
+            THEME_CHECK_JSON_CAPTURE_CANNOT_CLAIM,
+        ])
+    );
+}
+
+#[test]
+fn post_theme_check_failure_selects_exact_base_then_closed_step_limitations() {
+    for content_changed in [true, false] {
+        let mut adapter = complete_delivery_adapter(
+            content_changed,
+            Some((
+                ExecutionStepResult {
+                    summary: "Theme Check failed during ratchet".to_owned(),
+                    cannot_claim: vec![
+                        "untrusted open-ended limitation".to_owned(),
+                        THEME_CHECK_SNAPSHOT_CLEANUP_CANNOT_CLAIM.to_owned(),
+                        THEME_CHECK_SNAPSHOT_CLEANUP_CANNOT_CLAIM.to_owned(),
+                    ],
+                    ..ExecutionStepResult::default()
+                },
+                Some(ExecutionError::with_exit_code(
+                    "synthetic post Theme Check failure",
+                    Some(23),
+                )),
+            )),
+        );
+        let mut configured = exact_claim_plan(vec![
+            step(StepId::Artifact, false),
+            step(StepId::ArtifactLineageMerge, false),
+            step(StepId::Push, true),
+            step(StepId::Readback, true),
+            step(StepId::ThemeCheck, false),
+        ]);
+        configured.theme_check_mode = ThemeCheckMode::Post;
+
+        let outcome = execute_with_adapter(configured, &mut adapter);
+        let mut expected = post_theme_check_failure_claims(content_changed);
+        expected.push(THEME_CHECK_SNAPSHOT_CLEANUP_CANNOT_CLAIM.to_owned());
+
+        assert_eq!(outcome.report.status, ExecutionStatus::Incomplete);
+        assert_eq!(
+            outcome.report.deployment_status,
+            DeploymentStatus::ReadbackVerified
+        );
+        assert_eq!(outcome.report.cannot_claim, expected);
+        assert!(
+            !encode_struct(&outcome.report)
+                .expect("encode post Theme Check report")
+                .contains("untrusted open-ended limitation")
+        );
+    }
+}
+
+#[test]
+fn post_theme_check_failure_keeps_readback_fact_but_marks_delivery_incomplete() {
+    let mut adapter = complete_delivery_adapter(
+        true,
+        Some((
+            ExecutionStepResult {
+                summary: "Theme Check failed during ratchet".to_owned(),
+                ..ExecutionStepResult::default()
+            },
+            Some(ExecutionError::with_exit_code(
+                "synthetic post Theme Check failure",
+                Some(23),
+            )),
         )),
-    )));
+    );
     let mut configured = plan(vec![
         step(StepId::Artifact, false),
         step(StepId::ArtifactLineageMerge, false),
@@ -1469,6 +2254,48 @@ fn post_theme_check_failure_keeps_readback_fact_but_marks_delivery_incomplete() 
     assert_eq!(
         outcome.report.steps.last().unwrap().status,
         Some(StepStatus::Failed)
+    );
+}
+
+#[test]
+fn pull_polling_failure_drops_attempt_memory_from_the_closed_report_projection() {
+    let mut adapter = complete_delivery_adapter(true, None);
+    adapter.steps[3] = (
+        ExecutionStepResult {
+            summary: "step readback failed during pull-polling".to_owned(),
+            evidence: Some(serde_json::json!({
+                "readback_attempts": 7,
+                "failure_phase": "pull-polling",
+                "process_category": "timeout",
+                "unknown_observation": "untrusted polling memory",
+            })),
+            ..ExecutionStepResult::default()
+        },
+        Some(ExecutionError::new("synthetic readback polling failure")),
+    );
+
+    let outcome = execute_with_adapter(
+        exact_claim_plan(vec![
+            step(StepId::Artifact, false),
+            step(StepId::ArtifactLineageMerge, false),
+            step(StepId::Push, true),
+            step(StepId::Readback, true),
+        ]),
+        &mut adapter,
+    );
+
+    assert_eq!(outcome.report.status, ExecutionStatus::Incomplete);
+    assert_eq!(outcome.report.deployment_status, DeploymentStatus::Pushed);
+    assert_eq!(
+        outcome.report.steps[3].evidence,
+        Some(serde_json::json!({
+            "failure_phase": "pull-polling",
+            "process_category": "timeout",
+        }))
+    );
+    assert_eq!(
+        outcome.report.cannot_claim,
+        pushed_readback_incomplete_claims()
     );
 }
 
@@ -1546,6 +2373,47 @@ fn ambiguous_push_evidence(
         evidence["exit_status"] = serde_json::json!(exit_status);
     }
     evidence
+}
+
+#[test]
+fn successful_push_with_failed_final_binding_selects_push_verification_base() {
+    let expected = serde_json::json!({
+        "deploy_commit": "dddddddddddddddddddddddddddddddddddddddd",
+        "deploy_content_changed": true,
+        "deploy_delta_path_count": 1,
+        "deploy_delta_paths": ["layout/theme.liquid"],
+        "deploy_delta_paths_withheld": false,
+        "post_push_verification_stage": "remote-binding",
+        "post_push_verification_status": "failed",
+        "push_command_attempted": true,
+        "push_command_status": "succeeded",
+        "push_command_succeeded": true,
+        "push_result": "updated",
+        "remote_sha": SHA_A,
+        "failure_phase": "post-push-remote-binding",
+        "process_category": "validation",
+    });
+    let mut returned = expected.clone();
+    returned["remote_binding_status"] = serde_json::json!("untrusted status");
+    returned["unknown_observation"] = serde_json::json!("untrusted push observation");
+    let mut adapter = push_failure_adapter(returned, None, None);
+
+    let outcome = execute_with_adapter(
+        exact_claim_plan(vec![
+            step(StepId::Artifact, false),
+            step(StepId::ArtifactLineageMerge, false),
+            step(StepId::Push, true),
+        ]),
+        &mut adapter,
+    );
+
+    assert_eq!(outcome.report.status, ExecutionStatus::Incomplete);
+    assert_eq!(outcome.report.deployment_status, DeploymentStatus::Failed);
+    assert_eq!(outcome.report.steps[2].evidence, Some(expected));
+    assert_eq!(
+        outcome.report.cannot_claim,
+        push_verification_incomplete_claims()
+    );
 }
 
 #[test]
@@ -1635,7 +2503,7 @@ fn direct_exit_push_matrix_preserves_exit_and_closed_report_shape_after_every_re
         assert_eq!(outcome.report.steps[2].evidence, Some(expected), "{label}");
         assert_eq!(
             outcome.report.cannot_claim,
-            ["remote evidence is incomplete"],
+            push_verification_incomplete_claims(),
             "{label}"
         );
         let encoded = encode_struct(&outcome.report).expect("encode ambiguous report");
@@ -1647,6 +2515,214 @@ fn direct_exit_push_matrix_preserves_exit_and_closed_report_shape_after_every_re
         let error = outcome.error.expect("ambiguous push error");
         assert_eq!(error.observed_exit_code(), Some(observed_exit_code));
         assert_eq!(error.exit_code(), expected_cli_exit, "{label}");
+    }
+}
+
+#[test]
+fn incomplete_ambiguous_push_evidence_cannot_confirm_a_remote_write() {
+    for missing in [
+        "deploy_commit",
+        "deploy_content_changed",
+        "deploy_delta_path_count",
+        "deploy_delta_paths",
+        "deploy_delta_paths_withheld",
+        "post_push_verification_stage",
+        "post_push_verification_status",
+        "push_command_attempted",
+        "push_command_status",
+        "push_command_succeeded",
+        "push_result",
+        "remote_binding_readback_attempted",
+        "remote_binding_status",
+        "remote_sha",
+    ] {
+        let mut returned = ambiguous_push_evidence(
+            "deploy_merge_confirmed",
+            Some("dddddddddddddddddddddddddddddddddddddddd"),
+            Some(23),
+        );
+        returned
+            .as_object_mut()
+            .expect("ambiguous push evidence")
+            .remove(missing);
+        let mut adapter = push_failure_adapter(
+            returned,
+            Some("origin/deploy/main/store/default".to_owned()),
+            Some(23),
+        );
+
+        let outcome = execute_with_adapter(
+            exact_claim_plan(vec![
+                step(StepId::Artifact, false),
+                step(StepId::ArtifactLineageMerge, false),
+                step(StepId::Push, true),
+            ]),
+            &mut adapter,
+        );
+
+        assert_eq!(
+            outcome.report.status,
+            ExecutionStatus::Incomplete,
+            "{missing}"
+        );
+        assert_eq!(
+            outcome.report.deployment_status,
+            DeploymentStatus::Failed,
+            "{missing}"
+        );
+        assert!(outcome.report.pushed_ref.is_none(), "{missing}");
+        assert_eq!(
+            outcome.report.steps[2].evidence,
+            Some(serde_json::json!({
+                "exit_status": 23,
+                "failure_phase": "push-command",
+                "process_category": "nonzero",
+            })),
+            "{missing}"
+        );
+        assert_eq!(
+            outcome.report.cannot_claim,
+            INITIAL_CANNOT_CLAIM
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>(),
+            "{missing}"
+        );
+        let error = outcome.error.expect("ambiguous push failure");
+        assert_eq!(error.observed_exit_code(), Some(23), "{missing}");
+        assert_eq!(error.exit_code(), 23, "{missing}");
+    }
+}
+
+#[test]
+fn push_failure_evidence_must_match_the_governed_deploy_commit() {
+    for (label, mut returned) in [
+        (
+            "ambiguous-alternate-deploy",
+            ambiguous_push_evidence("deploy_merge_not_confirmed", Some(SHA_A), Some(23)),
+        ),
+        (
+            "ambiguous-false-mismatch",
+            ambiguous_push_evidence(
+                "deploy_merge_not_confirmed",
+                Some("dddddddddddddddddddddddddddddddddddddddd"),
+                Some(23),
+            ),
+        ),
+        (
+            "post-binding-alternate-deploy",
+            serde_json::json!({
+                "deploy_commit": "dddddddddddddddddddddddddddddddddddddddd",
+                "deploy_content_changed": true,
+                "deploy_delta_path_count": 1,
+                "deploy_delta_paths": ["layout/theme.liquid"],
+                "deploy_delta_paths_withheld": false,
+                "post_push_verification_stage": "remote-binding",
+                "post_push_verification_status": "failed",
+                "push_command_attempted": true,
+                "push_command_status": "succeeded",
+                "push_command_succeeded": true,
+                "push_result": "updated",
+                "remote_sha": SHA_A,
+                "failure_phase": "post-push-remote-binding",
+                "process_category": "validation",
+                "exit_status": 23,
+            }),
+        ),
+    ] {
+        if matches!(
+            label,
+            "ambiguous-alternate-deploy" | "post-binding-alternate-deploy"
+        ) {
+            returned["deploy_commit"] = serde_json::json!("e".repeat(40));
+        }
+        let mut adapter = push_failure_adapter(returned, None, Some(23));
+
+        let outcome = execute_with_adapter(
+            exact_claim_plan(vec![
+                step(StepId::Artifact, false),
+                step(StepId::ArtifactLineageMerge, false),
+                step(StepId::Push, true),
+            ]),
+            &mut adapter,
+        );
+
+        assert_eq!(
+            outcome.report.status,
+            ExecutionStatus::Incomplete,
+            "{label}"
+        );
+        assert_eq!(
+            outcome.report.deployment_status,
+            DeploymentStatus::Failed,
+            "{label}"
+        );
+        assert_eq!(
+            outcome.report.steps[2].evidence,
+            Some(if label == "ambiguous-false-mismatch" {
+                serde_json::json!({
+                    "exit_status": 23,
+                    "failure_phase": "push-command",
+                    "process_category": "nonzero",
+                })
+            } else {
+                serde_json::json!({
+                    "failure_phase": "post-push-remote-binding",
+                    "process_category": "validation",
+                })
+            }),
+            "{label}"
+        );
+        let error = outcome.error.expect("push authority projection failure");
+        assert_eq!(error.observed_exit_code(), Some(23), "{label}");
+        assert_eq!(error.exit_code(), 23, "{label}");
+    }
+}
+
+#[test]
+fn confirmed_ambiguous_push_requires_the_exact_typed_pushed_ref() {
+    for (label, pushed_ref) in [
+        ("missing", None),
+        ("wrong", Some("origin/deploy/main/store/other".to_owned())),
+    ] {
+        let evidence = ambiguous_push_evidence(
+            "deploy_merge_confirmed",
+            Some("dddddddddddddddddddddddddddddddddddddddd"),
+            Some(23),
+        );
+        let mut adapter = push_failure_adapter(evidence, pushed_ref, Some(23));
+
+        let outcome = execute_with_adapter(
+            exact_claim_plan(vec![
+                step(StepId::Artifact, false),
+                step(StepId::ArtifactLineageMerge, false),
+                step(StepId::Push, true),
+            ]),
+            &mut adapter,
+        );
+
+        assert_eq!(
+            outcome.report.status,
+            ExecutionStatus::Incomplete,
+            "{label}"
+        );
+        assert_eq!(
+            outcome.report.deployment_status,
+            DeploymentStatus::Failed,
+            "{label}"
+        );
+        assert!(outcome.report.pushed_ref.is_none(), "{label}");
+        assert_eq!(
+            outcome.report.steps[2].evidence,
+            Some(serde_json::json!({
+                "failure_phase": "post-push-remote-binding",
+                "process_category": "validation",
+            })),
+            "{label}"
+        );
+        let error = outcome.error.expect("push typed-ref projection failure");
+        assert_eq!(error.observed_exit_code(), Some(23), "{label}");
+        assert_eq!(error.exit_code(), 23, "{label}");
     }
 }
 
@@ -1718,6 +2794,90 @@ fn ordinary_push_error_matrix_keeps_empty_domain_shape_and_global_exit_fallback(
         assert_eq!(error.observed_exit_code(), observed_exit_code, "{label}");
         assert_eq!(error.exit_code(), expected_cli_exit, "{label}");
     }
+}
+
+#[test]
+fn missing_failure_phase_is_replaced_by_a_closed_family_projection() {
+    let missing_phase = serde_json::json!({
+        "process_category": "nonzero",
+        "exit_status": 23,
+    });
+    let mut artifact_adapter = FakeAdapter {
+        events: Vec::new(),
+        source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_B.to_owned())]),
+        validation: Some(Ok(())),
+        source_revalidations: VecDeque::new(),
+        artifact_validations: VecDeque::new(),
+        steps: VecDeque::from([(
+            ExecutionStepResult {
+                evidence: Some(missing_phase.clone()),
+                ..ExecutionStepResult::default()
+            },
+            Some(ExecutionError::with_exit_code(
+                "safe artifact child failure",
+                Some(23),
+            )),
+        )]),
+    };
+    let artifact = execute_with_adapter(
+        exact_claim_plan(vec![step(StepId::Artifact, false)]),
+        &mut artifact_adapter,
+    );
+    assert_eq!(
+        artifact.report.steps[0].evidence,
+        Some(serde_json::json!({
+            "failure_phase": "command",
+            "process_category": "validation",
+        }))
+    );
+    assert_eq!(artifact.error.expect("artifact failure").exit_code(), 23);
+
+    let mut push_adapter = push_failure_adapter(missing_phase.clone(), None, Some(23));
+    let push = execute_with_adapter(
+        exact_claim_plan(vec![
+            step(StepId::Artifact, false),
+            step(StepId::ArtifactLineageMerge, false),
+            step(StepId::Push, true),
+        ]),
+        &mut push_adapter,
+    );
+    assert_eq!(
+        push.report.steps[2].evidence,
+        Some(serde_json::json!({
+            "failure_phase": "command-binding",
+            "process_category": "validation",
+        }))
+    );
+    assert_eq!(push.error.expect("push failure").exit_code(), 23);
+
+    let mut readback_adapter = complete_delivery_adapter(true, None);
+    readback_adapter.steps[3] = (
+        ExecutionStepResult {
+            evidence: Some(missing_phase),
+            ..ExecutionStepResult::default()
+        },
+        Some(ExecutionError::with_exit_code(
+            "safe readback child failure",
+            Some(23),
+        )),
+    );
+    let readback = execute_with_adapter(
+        exact_claim_plan(vec![
+            step(StepId::Artifact, false),
+            step(StepId::ArtifactLineageMerge, false),
+            step(StepId::Push, true),
+            step(StepId::Readback, true),
+        ]),
+        &mut readback_adapter,
+    );
+    assert_eq!(
+        readback.report.steps[3].evidence,
+        Some(serde_json::json!({
+            "failure_phase": "path-authority",
+            "process_category": "validation",
+        }))
+    );
+    assert_eq!(readback.error.expect("readback failure").exit_code(), 23);
 }
 
 struct GitRunner {
@@ -2096,6 +3256,11 @@ fn late_readback_failures_preserve_passed_result_and_select_exact_cannot_claim_v
                         summary: format!("step readback failed during {phase}"),
                         evidence: Some(evidence),
                         readback: Some(readback.clone()),
+                        deploy_commit: Some(SHA_A.to_owned()),
+                        artifact_commit: Some("c".repeat(40)),
+                        lineage_commit: Some(SHA_A.to_owned()),
+                        lineage_outcome: Some(LineageOutcome::Merged),
+                        readback_paths: vec!["layout/theme.liquid".to_owned()],
                         ..ExecutionStepResult::default()
                     },
                     Some(ExecutionError::new("safe late readback failure")),
@@ -2124,4 +3289,1554 @@ fn late_readback_failures_preserve_passed_result_and_select_exact_cannot_claim_v
         assert_eq!(projected["final_remote_cas_status"], cas_status);
         assert_eq!(outcome.report.cannot_claim, expected_cannot_claim);
     }
+}
+
+#[test]
+fn report_writer_projects_sync_failures_by_phase_and_rebuilds_closed_summary() {
+    let pull_command = serde_json::json!([
+        "git",
+        "-C",
+        "/synthetic/connected",
+        "pull",
+        "--no-rebase",
+        "--no-edit",
+        "origin",
+        "deploy/main/store/default"
+    ]);
+    let progressive = serde_json::json!({
+        "local_head_before": SHA_A,
+        "remote_head_after_pull": SHA_A,
+        "pull_command": ["synthetic-command-secret"],
+        "non_interactive": true,
+        "pull_status": "succeeded",
+        "remote_head_status": "resolved",
+        "connected_head_after_pull": SHA_A,
+        "post_pull_validation": "passed",
+        "sync_mode": "up-to-date",
+        "source_fetch_status": "failed",
+        "source_remote_head": SHA_B,
+        "remote_cas_head": SHA_B,
+        "runner_memory": "must not leave the report writer",
+    });
+
+    let cases = [
+        (
+            "local-head",
+            serde_json::json!({
+                "failure_phase": "local-head",
+                "process_category": "nonzero",
+                "exit_status": 17,
+                "local_head_before": SHA_A,
+                "remote_head_after_pull": SHA_A,
+                "source_fetch_status": "succeeded",
+                "runner_memory": "must not leave the report writer",
+            }),
+            serde_json::json!({
+                "failure_phase": "local-head",
+                "process_category": "nonzero",
+                "exit_status": 17,
+            }),
+        ),
+        (
+            "source-fetch",
+            {
+                let mut evidence = progressive.clone();
+                evidence["failure_phase"] = serde_json::json!("source-fetch");
+                evidence["process_category"] = serde_json::json!("nonzero");
+                evidence["exit_status"] = serde_json::json!(17);
+                evidence
+            },
+            serde_json::json!({
+                "local_head_before": SHA_A,
+                "remote_head_after_pull": SHA_A,
+                "pull_command": pull_command,
+                "non_interactive": true,
+                "pull_status": "succeeded",
+                "remote_head_status": "resolved",
+                "connected_head_after_pull": SHA_A,
+                "post_pull_validation": "passed",
+                "sync_mode": "up-to-date",
+                "source_fetch_status": "failed",
+                "failure_phase": "source-fetch",
+                "process_category": "nonzero",
+                "exit_status": 17,
+            }),
+        ),
+    ];
+
+    for (phase, returned, expected) in cases {
+        let mut adapter = FakeAdapter {
+            events: Vec::new(),
+            source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_B.to_owned())]),
+            validation: Some(Ok(())),
+            source_revalidations: VecDeque::new(),
+            artifact_validations: VecDeque::new(),
+            steps: VecDeque::from([(
+                ExecutionStepResult {
+                    summary: "untrusted runner summary".to_owned(),
+                    evidence: Some(returned),
+                    connected_head_before: (phase != "local-head").then(|| SHA_A.to_owned()),
+                    remote_deploy_ref: (phase != "local-head").then(|| SHA_A.to_owned()),
+                    deploy_ref: (phase == "source-fetch").then(|| SHA_A.to_owned()),
+                    ..ExecutionStepResult::default()
+                },
+                Some(ExecutionError::with_exit_code(
+                    "safe sync failure",
+                    Some(17),
+                )),
+            )]),
+        };
+
+        let outcome = execute_with_adapter(
+            exact_claim_plan(vec![step(StepId::DeployBranchSync, false)]),
+            &mut adapter,
+        );
+
+        assert_eq!(outcome.report.steps[0].evidence, Some(expected), "{phase}");
+        assert_eq!(
+            outcome.report.steps[0].summary,
+            format!("step deploy-branch-sync failed during {phase}"),
+            "{phase}"
+        );
+    }
+}
+
+#[test]
+fn report_writer_rebuilds_sync_recovery_command_from_the_frozen_plan() {
+    let returned = serde_json::json!({
+        "local_head_before": SHA_A,
+        "remote_head_after_pull": SHA_A,
+        "pull_command": ["synthetic-pull-secret"],
+        "non_interactive": true,
+        "pull_status": "failed",
+        "remote_head_status": "resolved",
+        "conflict_paths": ["layout/theme.liquid"],
+        "conflict_paths_withheld": false,
+        "recovery_abort_command": ["synthetic-recovery-secret"],
+        "failure_phase": "pull",
+        "process_category": "nonzero",
+        "exit_status": 17,
+    });
+    let mut adapter = FakeAdapter {
+        events: Vec::new(),
+        source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_B.to_owned())]),
+        validation: Some(Ok(())),
+        source_revalidations: VecDeque::new(),
+        artifact_validations: VecDeque::new(),
+        steps: VecDeque::from([(
+            ExecutionStepResult {
+                evidence: Some(returned),
+                connected_head_before: Some(SHA_A.to_owned()),
+                remote_deploy_ref: Some(SHA_A.to_owned()),
+                ..ExecutionStepResult::default()
+            },
+            Some(ExecutionError::with_exit_code(
+                "safe sync failure",
+                Some(17),
+            )),
+        )]),
+    };
+
+    let outcome = execute_with_adapter(
+        exact_claim_plan(vec![step(StepId::DeployBranchSync, false)]),
+        &mut adapter,
+    );
+
+    assert_eq!(
+        outcome.report.steps[0].evidence,
+        Some(serde_json::json!({
+            "local_head_before": SHA_A,
+            "remote_head_after_pull": SHA_A,
+            "pull_command": [
+                "git", "-C", "/synthetic/connected", "pull", "--no-rebase", "--no-edit",
+                "origin", "deploy/main/store/default"
+            ],
+            "non_interactive": true,
+            "pull_status": "failed",
+            "remote_head_status": "resolved",
+            "conflict_paths": ["layout/theme.liquid"],
+            "conflict_paths_withheld": false,
+            "recovery_abort_command": [
+                "git", "-C", "/synthetic/connected", "merge", "--abort"
+            ],
+            "failure_phase": "pull",
+            "process_category": "nonzero",
+            "exit_status": 17,
+        }))
+    );
+    let encoded = encode_struct(&outcome.report).expect("encode rebuilt sync commands");
+    assert!(!encoded.contains("synthetic-pull-secret"));
+    assert!(!encoded.contains("synthetic-recovery-secret"));
+}
+
+#[test]
+fn incomplete_sync_prefixes_are_rejected_as_projection_failures() {
+    for missing in [
+        "local_head_before",
+        "remote_head_after_pull",
+        "pull_command",
+        "non_interactive",
+        "pull_status",
+        "remote_head_status",
+    ] {
+        let mut returned = serde_json::json!({
+            "local_head_before": SHA_A,
+            "remote_head_after_pull": SHA_A,
+            "pull_command": [
+                "git", "-C", "/synthetic/connected", "pull", "--no-rebase", "--no-edit",
+                "origin", "deploy/main/store/default"
+            ],
+            "non_interactive": true,
+            "pull_status": "failed",
+            "remote_head_status": "resolved",
+            "conflict_paths": [],
+            "conflict_paths_withheld": false,
+            "failure_phase": "pull",
+            "process_category": "nonzero",
+            "exit_status": 17,
+        });
+        returned
+            .as_object_mut()
+            .expect("sync failure evidence")
+            .remove(missing);
+        let mut adapter = FakeAdapter {
+            events: Vec::new(),
+            source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_B.to_owned())]),
+            validation: Some(Ok(())),
+            source_revalidations: VecDeque::new(),
+            artifact_validations: VecDeque::new(),
+            steps: VecDeque::from([(
+                ExecutionStepResult {
+                    evidence: Some(returned),
+                    connected_head_before: Some(SHA_A.to_owned()),
+                    remote_deploy_ref: Some(SHA_A.to_owned()),
+                    ..ExecutionStepResult::default()
+                },
+                Some(ExecutionError::with_exit_code(
+                    "safe sync failure",
+                    Some(17),
+                )),
+            )]),
+        };
+
+        let outcome = execute_with_adapter(
+            exact_claim_plan(vec![step(StepId::DeployBranchSync, false)]),
+            &mut adapter,
+        );
+
+        assert_eq!(
+            outcome.report.steps[0].evidence,
+            Some(serde_json::json!({
+                "failure_phase": "result-identity",
+                "process_category": "validation",
+            })),
+            "{missing}"
+        );
+        let error = outcome.error.expect("sync projection failure");
+        assert_eq!(error.observed_exit_code(), Some(17), "{missing}");
+        assert_eq!(error.exit_code(), 17, "{missing}");
+    }
+}
+
+#[test]
+fn sync_success_evidence_must_match_the_returned_l0_d0_m0_authority() {
+    let returned = serde_json::json!({
+        "local_head_before": SHA_A,
+        "remote_head_after_pull": SHA_A,
+        "pull_command": ["synthetic-pull-secret"],
+        "non_interactive": true,
+        "pull_status": "succeeded",
+        "remote_head_status": "resolved",
+        "connected_head_after_pull": SHA_A,
+        "post_pull_validation": "passed",
+        "sync_mode": "merge",
+        "source_fetch_status": "succeeded",
+        "source_remote_head": SHA_A,
+        "remote_cas_head": SHA_A,
+    });
+    let mut adapter = FakeAdapter {
+        events: Vec::new(),
+        source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_B.to_owned())]),
+        validation: Some(Ok(())),
+        source_revalidations: VecDeque::new(),
+        artifact_validations: VecDeque::new(),
+        steps: VecDeque::from([(
+            ExecutionStepResult {
+                evidence: Some(returned),
+                connected_head_before: Some(SHA_A.to_owned()),
+                remote_deploy_ref: Some(SHA_A.to_owned()),
+                deploy_ref: Some(SHA_B.to_owned()),
+                ..ExecutionStepResult::default()
+            },
+            None,
+        )]),
+    };
+
+    let outcome = execute_with_adapter(
+        exact_claim_plan(vec![step(StepId::DeployBranchSync, false)]),
+        &mut adapter,
+    );
+
+    assert_eq!(outcome.report.steps[0].status, Some(StepStatus::Failed));
+    assert_eq!(
+        outcome.report.steps[0].evidence,
+        Some(serde_json::json!({
+            "failure_phase": "result-identity",
+            "process_category": "validation",
+        }))
+    );
+    assert!(
+        !encode_struct(&outcome.report)
+            .expect("encode sync authority failure")
+            .contains("synthetic-pull-secret")
+    );
+}
+
+#[test]
+fn sync_failure_semantics_must_match_frozen_heads_and_sorted_conflicts() {
+    for label in [
+        "commit-availability-wrong-source-remote",
+        "source-remote-false-failure",
+        "final-cas-false-failure",
+        "reverse-conflict-paths",
+    ] {
+        let (evidence, deploy_ref, remote_ref) = match label {
+            "reverse-conflict-paths" => (
+                serde_json::json!({
+                    "local_head_before": SHA_A,
+                    "remote_head_after_pull": SHA_A,
+                    "pull_command": ["synthetic-pull-secret"],
+                    "non_interactive": true,
+                    "pull_status": "failed",
+                    "remote_head_status": "resolved",
+                    "conflict_paths": ["sections/header.liquid", "layout/theme.liquid"],
+                    "conflict_paths_withheld": false,
+                    "recovery_abort_command": ["synthetic-recovery-secret"],
+                    "failure_phase": "pull",
+                    "process_category": "nonzero",
+                    "exit_status": 17,
+                }),
+                None,
+                Some(SHA_A.to_owned()),
+            ),
+            _ => {
+                let phase = match label {
+                    "commit-availability-wrong-source-remote" => "commit-availability",
+                    "source-remote-false-failure" => "source-remote-head",
+                    "final-cas-false-failure" => "final-remote-cas",
+                    _ => unreachable!("closed sync semantic matrix"),
+                };
+                let mut evidence = serde_json::json!({
+                    "local_head_before": SHA_A,
+                    "remote_head_after_pull": SHA_A,
+                    "pull_command": ["synthetic-pull-secret"],
+                    "non_interactive": true,
+                    "pull_status": "succeeded",
+                    "remote_head_status": "resolved",
+                    "connected_head_after_pull": SHA_B,
+                    "post_pull_validation": "passed",
+                    "sync_mode": "merge",
+                    "source_fetch_status": "succeeded",
+                    "source_remote_head": SHA_A,
+                    "failure_phase": phase,
+                    "process_category": "validation",
+                    "exit_status": 17,
+                });
+                if label == "commit-availability-wrong-source-remote" {
+                    evidence["source_remote_head"] = serde_json::json!(SHA_B);
+                }
+                if label == "final-cas-false-failure" {
+                    evidence["remote_cas_head"] = serde_json::json!(SHA_A);
+                }
+                (evidence, Some(SHA_B.to_owned()), Some(SHA_A.to_owned()))
+            }
+        };
+        let mut adapter = FakeAdapter {
+            events: Vec::new(),
+            source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_B.to_owned())]),
+            validation: Some(Ok(())),
+            source_revalidations: VecDeque::new(),
+            artifact_validations: VecDeque::new(),
+            steps: VecDeque::from([(
+                ExecutionStepResult {
+                    evidence: Some(evidence),
+                    connected_head_before: Some(SHA_A.to_owned()),
+                    remote_deploy_ref: remote_ref,
+                    deploy_ref,
+                    ..ExecutionStepResult::default()
+                },
+                Some(ExecutionError::with_exit_code(
+                    "safe sync failure",
+                    Some(17),
+                )),
+            )]),
+        };
+
+        let outcome = execute_with_adapter(
+            exact_claim_plan(vec![step(StepId::DeployBranchSync, false)]),
+            &mut adapter,
+        );
+
+        assert_eq!(
+            outcome.report.steps[0].evidence,
+            Some(serde_json::json!({
+                "failure_phase": "result-identity",
+                "process_category": "validation",
+            })),
+            "{label}"
+        );
+        let error = outcome.error.expect("sync semantic projection failure");
+        assert_eq!(error.observed_exit_code(), Some(17), "{label}");
+        assert_eq!(error.exit_code(), 17, "{label}");
+    }
+}
+
+#[test]
+fn sync_optional_noncanonical_failure_identities_are_omitted_from_the_report() {
+    for phase in ["source-remote-head", "final-remote-cas"] {
+        let mut evidence = serde_json::json!({
+            "local_head_before": SHA_A,
+            "remote_head_after_pull": SHA_A,
+            "pull_command": ["synthetic-pull-secret"],
+            "non_interactive": true,
+            "pull_status": "succeeded",
+            "remote_head_status": "resolved",
+            "connected_head_after_pull": SHA_B,
+            "post_pull_validation": "passed",
+            "sync_mode": "merge",
+            "source_fetch_status": "succeeded",
+            "failure_phase": phase,
+            "process_category": "validation",
+        });
+        let optional_key = if phase == "source-remote-head" {
+            evidence["source_remote_head"] = serde_json::json!("<unavailable-or-noncanonical>");
+            "source_remote_head"
+        } else {
+            evidence["source_remote_head"] = serde_json::json!(SHA_A);
+            evidence["remote_cas_head"] = serde_json::json!("<unavailable-or-noncanonical>");
+            "remote_cas_head"
+        };
+        let mut adapter = FakeAdapter {
+            events: Vec::new(),
+            source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_B.to_owned())]),
+            validation: Some(Ok(())),
+            source_revalidations: VecDeque::new(),
+            artifact_validations: VecDeque::new(),
+            steps: VecDeque::from([(
+                ExecutionStepResult {
+                    evidence: Some(evidence),
+                    connected_head_before: Some(SHA_A.to_owned()),
+                    remote_deploy_ref: Some(SHA_A.to_owned()),
+                    deploy_ref: Some(SHA_B.to_owned()),
+                    ..ExecutionStepResult::default()
+                },
+                Some(ExecutionError::new("safe sync identity failure")),
+            )]),
+        };
+
+        let outcome = execute_with_adapter(
+            exact_claim_plan(vec![step(StepId::DeployBranchSync, false)]),
+            &mut adapter,
+        );
+        let projected = outcome.report.steps[0]
+            .evidence
+            .as_ref()
+            .expect("closed sync failure evidence");
+
+        assert_eq!(projected["failure_phase"], phase, "{phase}");
+        assert_eq!(projected["source_fetch_status"], "succeeded", "{phase}");
+        assert!(projected.get(optional_key).is_none(), "{phase}");
+        assert!(
+            !encode_struct(&outcome.report)
+                .expect("encode closed sync failure")
+                .contains("<unavailable-or-noncanonical>"),
+            "{phase}"
+        );
+    }
+}
+
+#[test]
+fn sync_mode_is_derived_from_the_frozen_l0_d0_m0_relationship() {
+    let evidence = serde_json::json!({
+        "local_head_before": SHA_A,
+        "remote_head_after_pull": SHA_A,
+        "pull_command": ["synthetic-pull-secret"],
+        "non_interactive": true,
+        "pull_status": "succeeded",
+        "remote_head_status": "resolved",
+        "connected_head_after_pull": SHA_A,
+        "post_pull_validation": "passed",
+        "sync_mode": "merge",
+        "source_fetch_status": "succeeded",
+        "source_remote_head": SHA_A,
+        "remote_cas_head": SHA_A,
+    });
+    let mut adapter = FakeAdapter {
+        events: Vec::new(),
+        source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_B.to_owned())]),
+        validation: Some(Ok(())),
+        source_revalidations: VecDeque::new(),
+        artifact_validations: VecDeque::new(),
+        steps: VecDeque::from([(
+            ExecutionStepResult {
+                evidence: Some(evidence),
+                connected_head_before: Some(SHA_A.to_owned()),
+                remote_deploy_ref: Some(SHA_A.to_owned()),
+                deploy_ref: Some(SHA_A.to_owned()),
+                ..ExecutionStepResult::default()
+            },
+            None,
+        )]),
+    };
+
+    let outcome = execute_with_adapter(
+        exact_claim_plan(vec![step(StepId::DeployBranchSync, false)]),
+        &mut adapter,
+    );
+
+    assert_eq!(outcome.report.steps[0].status, Some(StepStatus::Failed));
+    assert_eq!(
+        outcome.report.deployment_status,
+        DeploymentStatus::NotStarted
+    );
+    assert_eq!(
+        outcome.report.steps[0].evidence,
+        Some(serde_json::json!({
+            "failure_phase": "result-identity",
+            "process_category": "validation",
+        }))
+    );
+}
+
+#[test]
+fn report_writer_projects_theme_check_pre_ratchet_and_ratchet_failures() {
+    let mut pre_ratchet = theme_check_ratchet_evidence();
+    pre_ratchet["failure_phase"] = serde_json::json!("text-parse");
+    pre_ratchet["process_category"] = serde_json::json!("validation");
+    pre_ratchet["raw_output"] = serde_json::json!("must remain memory only");
+
+    let mut ratchet = theme_check_ratchet_evidence();
+    ratchet["failure_phase"] = serde_json::json!("ratchet");
+    ratchet["process_category"] = serde_json::json!("validation");
+    ratchet["raw_output"] = serde_json::json!("must remain memory only");
+    ratchet["shopify_cli_identity"]["raw_version"] = serde_json::json!("must remain memory only");
+    ratchet["blocking_errors"][0]["check"] = serde_json::json!("must remain memory only");
+    ratchet["blocking_errors"][0]["message"] = serde_json::json!("must remain memory only");
+
+    let expected_ratchet = {
+        let mut evidence = theme_check_ratchet_evidence();
+        evidence["failure_phase"] = serde_json::json!("ratchet");
+        evidence["process_category"] = serde_json::json!("validation");
+        evidence
+    };
+    let mut pre_ratchet_plan = exact_claim_plan(vec![step(StepId::ThemeCheck, false)]);
+    pre_ratchet_plan.theme_check_mode = ThemeCheckMode::Post;
+    let mut pre_ratchet_adapter = FakeAdapter {
+        events: Vec::new(),
+        source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_B.to_owned())]),
+        validation: Some(Ok(())),
+        source_revalidations: VecDeque::new(),
+        artifact_validations: VecDeque::new(),
+        steps: VecDeque::from([(
+            ExecutionStepResult {
+                summary: "untrusted Theme Check runner summary".to_owned(),
+                evidence: Some(pre_ratchet),
+                ..ExecutionStepResult::default()
+            },
+            Some(ExecutionError::new("safe Theme Check failure")),
+        )]),
+    };
+    let pre_ratchet_outcome = execute_with_adapter(pre_ratchet_plan, &mut pre_ratchet_adapter);
+    assert_eq!(
+        pre_ratchet_outcome.report.steps[0].evidence,
+        Some(serde_json::json!({
+            "failure_phase": "text-parse",
+            "process_category": "validation",
+        }))
+    );
+    assert_eq!(
+        pre_ratchet_outcome.report.steps[0].summary,
+        "step theme-check failed during text-parse"
+    );
+
+    let mut configured = exact_claim_plan(vec![
+        step(StepId::Artifact, false),
+        step(StepId::ArtifactLineageMerge, false),
+        step(StepId::Push, true),
+        step(StepId::Readback, true),
+        step(StepId::ThemeCheck, false),
+    ]);
+    configured.theme_check_mode = ThemeCheckMode::Post;
+    let mut adapter = complete_delivery_adapter(
+        true,
+        Some((
+            ExecutionStepResult {
+                summary: "untrusted Theme Check runner summary".to_owned(),
+                evidence: Some(ratchet),
+                ..ExecutionStepResult::default()
+            },
+            Some(ExecutionError::new("safe Theme Check failure")),
+        )),
+    );
+    let outcome = execute_with_adapter(configured, &mut adapter);
+    assert_eq!(outcome.report.steps[4].evidence, Some(expected_ratchet));
+    assert_eq!(
+        outcome.report.steps[4].summary,
+        "step theme-check failed during ratchet"
+    );
+}
+
+#[test]
+fn report_writer_uses_fixed_theme_check_success_summary_and_closed_evidence() {
+    let mut returned = theme_check_absolute_zero_evidence();
+    returned["raw_output"] = serde_json::json!("must remain memory only");
+    returned["shopify_cli_identity"]["raw_version"] = serde_json::json!("must remain memory only");
+    let expected = theme_check_absolute_zero_evidence();
+    let mut configured = exact_claim_plan(vec![
+        step(StepId::Artifact, false),
+        step(StepId::ArtifactLineageMerge, false),
+        step(StepId::Push, true),
+        step(StepId::Readback, true),
+        step(StepId::ThemeCheck, false),
+    ]);
+    configured.theme_check_mode = ThemeCheckMode::Post;
+    let mut adapter = complete_delivery_adapter(
+        true,
+        Some((
+            ExecutionStepResult {
+                summary: "untrusted dynamic Theme Check summary".to_owned(),
+                evidence: Some(returned),
+                ..ExecutionStepResult::default()
+            },
+            None,
+        )),
+    );
+
+    let outcome = execute_with_adapter(configured, &mut adapter);
+
+    assert_eq!(outcome.report.steps[4].status, Some(StepStatus::Passed));
+    assert_eq!(
+        outcome.report.steps[4].summary,
+        "Post-readback Theme Check passed"
+    );
+    assert_eq!(outcome.report.steps[4].evidence, Some(expected));
+}
+
+#[test]
+fn report_writer_uses_fixed_pre_push_theme_check_success_summary() {
+    let artifact = artifact_report();
+    let lineage = lineage_report();
+    let pre_evidence = theme_check_absolute_zero_evidence();
+    let mut configured = exact_claim_plan(vec![
+        step(StepId::Artifact, false),
+        step(StepId::ArtifactLineageMerge, false),
+        step(StepId::ThemeCheck, false),
+    ]);
+    configured.theme_check_mode = ThemeCheckMode::Pre;
+    let mut adapter = FakeAdapter {
+        events: Vec::new(),
+        source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_B.to_owned())]),
+        validation: Some(Ok(())),
+        source_revalidations: VecDeque::from([Ok(())]),
+        artifact_validations: VecDeque::from([Ok(()), Ok(()), Ok(())]),
+        steps: VecDeque::from([
+            (
+                ExecutionStepResult {
+                    summary: "untrusted artifact summary".to_owned(),
+                    artifact_report: Some(artifact.clone()),
+                    evidence: Some(artifact_evidence(&artifact)),
+                    ..ExecutionStepResult::default()
+                },
+                None,
+            ),
+            (
+                ExecutionStepResult {
+                    lineage_report: Some(lineage),
+                    ..ExecutionStepResult::default()
+                },
+                None,
+            ),
+            (
+                ExecutionStepResult {
+                    summary: "untrusted dynamic Theme Check summary".to_owned(),
+                    evidence: Some(pre_evidence.clone()),
+                    ..ExecutionStepResult::default()
+                },
+                None,
+            ),
+        ]),
+    };
+
+    let outcome = execute_with_adapter(configured, &mut adapter);
+
+    assert_eq!(outcome.report.steps[2].status, Some(StepStatus::Passed));
+    assert_eq!(
+        outcome.report.steps[2].summary,
+        "Pre-push Theme Check passed"
+    );
+    assert_eq!(outcome.report.steps[2].evidence, Some(pre_evidence));
+}
+
+#[test]
+fn report_writer_rejects_pre_theme_check_success_outside_governed_authority() {
+    for label in [
+        "candidate-source",
+        "candidate-commit",
+        "candidate-root",
+        "config-source",
+        "config-source-commit",
+    ] {
+        let artifact = artifact_report();
+        let lineage = lineage_report();
+        let mut evidence = theme_check_absolute_zero_evidence();
+        match label {
+            "candidate-source" => {
+                evidence["candidate_source"] = serde_json::json!("deploy_artifact")
+            }
+            "candidate-commit" => evidence["candidate_commit"] = serde_json::json!(""),
+            "candidate-root" => {
+                evidence["candidate_root_sha256"] = serde_json::json!("b".repeat(64))
+            }
+            "config-source" => {
+                evidence["config_source"] = serde_json::json!("explicit-tooling-path")
+            }
+            "config-source-commit" => evidence["config_source_commit"] = serde_json::json!(SHA_B),
+            _ => unreachable!("closed pre Theme Check authority matrix"),
+        }
+        let mut configured = exact_claim_plan(vec![
+            step(StepId::Artifact, false),
+            step(StepId::ArtifactLineageMerge, false),
+            step(StepId::ThemeCheck, false),
+        ]);
+        configured.theme_check_mode = ThemeCheckMode::Pre;
+        let mut adapter = FakeAdapter {
+            events: Vec::new(),
+            source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_B.to_owned())]),
+            validation: Some(Ok(())),
+            source_revalidations: VecDeque::from([Ok(())]),
+            artifact_validations: VecDeque::from([Ok(()), Ok(()), Ok(())]),
+            steps: VecDeque::from([
+                (
+                    ExecutionStepResult {
+                        artifact_report: Some(artifact.clone()),
+                        evidence: Some(artifact_evidence(&artifact)),
+                        ..ExecutionStepResult::default()
+                    },
+                    None,
+                ),
+                (
+                    ExecutionStepResult {
+                        lineage_report: Some(lineage),
+                        ..ExecutionStepResult::default()
+                    },
+                    None,
+                ),
+                (
+                    ExecutionStepResult {
+                        evidence: Some(evidence),
+                        ..ExecutionStepResult::default()
+                    },
+                    None,
+                ),
+            ]),
+        };
+
+        let outcome = execute_with_adapter(configured, &mut adapter);
+
+        assert_eq!(outcome.report.status, ExecutionStatus::Failed, "{label}");
+        assert_eq!(
+            outcome.report.deployment_status,
+            DeploymentStatus::NotStarted,
+            "{label}"
+        );
+        assert_eq!(
+            outcome.report.theme_check_status,
+            ThemeCheckStatus::Failed,
+            "{label}"
+        );
+        assert_eq!(
+            outcome.report.steps[2].summary, "step theme-check failed during consistency",
+            "{label}"
+        );
+        assert_eq!(
+            outcome.report.steps[2].evidence,
+            Some(serde_json::json!({
+                "failure_phase": "consistency",
+                "process_category": "validation",
+            })),
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn report_writer_rejects_post_theme_check_success_outside_governed_authority() {
+    for label in [
+        "candidate-source",
+        "candidate-commit",
+        "candidate-root",
+        "config-source",
+        "config-source-commit",
+    ] {
+        let mut evidence = theme_check_absolute_zero_evidence();
+        match label {
+            "candidate-source" => {
+                evidence["candidate_source"] = serde_json::json!("deploy_artifact")
+            }
+            "candidate-commit" => evidence["candidate_commit"] = serde_json::json!(SHA_B),
+            "candidate-root" => {
+                evidence["candidate_root_sha256"] = serde_json::json!("b".repeat(64))
+            }
+            "config-source" => {
+                evidence["config_source"] = serde_json::json!("explicit-tooling-path")
+            }
+            "config-source-commit" => evidence["config_source_commit"] = serde_json::json!(SHA_B),
+            _ => unreachable!("closed post Theme Check authority matrix"),
+        }
+        let mut adapter = complete_delivery_adapter(
+            true,
+            Some((
+                ExecutionStepResult {
+                    evidence: Some(evidence),
+                    ..ExecutionStepResult::default()
+                },
+                None,
+            )),
+        );
+        let mut configured = exact_claim_plan(vec![
+            step(StepId::Artifact, false),
+            step(StepId::ArtifactLineageMerge, false),
+            step(StepId::Push, true),
+            step(StepId::Readback, true),
+            step(StepId::ThemeCheck, false),
+        ]);
+        configured.theme_check_mode = ThemeCheckMode::Post;
+
+        let outcome = execute_with_adapter(configured, &mut adapter);
+
+        assert_eq!(
+            outcome.report.status,
+            ExecutionStatus::Incomplete,
+            "{label}"
+        );
+        assert_eq!(
+            outcome.report.deployment_status,
+            DeploymentStatus::ReadbackVerified,
+            "{label}"
+        );
+        assert_eq!(
+            outcome.report.theme_check_status,
+            ThemeCheckStatus::Failed,
+            "{label}"
+        );
+        assert_eq!(
+            outcome.report.steps[4].summary, "step theme-check failed during consistency",
+            "{label}"
+        );
+        assert_eq!(
+            outcome.report.steps[4].evidence,
+            Some(serde_json::json!({
+                "failure_phase": "consistency",
+                "process_category": "validation",
+            })),
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn report_writer_rejects_ratchet_failure_with_a_different_baseline_authority() {
+    let mut evidence = theme_check_ratchet_evidence();
+    evidence["failure_phase"] = serde_json::json!("ratchet");
+    evidence["process_category"] = serde_json::json!("validation");
+    evidence["baseline_commit"] = serde_json::json!(SHA_B);
+    let mut adapter = complete_delivery_adapter(
+        true,
+        Some((
+            ExecutionStepResult {
+                evidence: Some(evidence),
+                ..ExecutionStepResult::default()
+            },
+            Some(ExecutionError::with_exit_code(
+                "safe Theme Check ratchet failure",
+                Some(23),
+            )),
+        )),
+    );
+    let mut configured = exact_claim_plan(vec![
+        step(StepId::Artifact, false),
+        step(StepId::ArtifactLineageMerge, false),
+        step(StepId::Push, true),
+        step(StepId::Readback, true),
+        step(StepId::ThemeCheck, false),
+    ]);
+    configured.theme_check_mode = ThemeCheckMode::Post;
+
+    let outcome = execute_with_adapter(configured, &mut adapter);
+
+    assert_eq!(outcome.report.status, ExecutionStatus::Incomplete);
+    assert_eq!(
+        outcome.report.deployment_status,
+        DeploymentStatus::ReadbackVerified
+    );
+    assert_eq!(outcome.report.theme_check_status, ThemeCheckStatus::Failed);
+    assert_eq!(
+        outcome.report.steps[4].summary,
+        "step theme-check failed during consistency"
+    );
+    assert_eq!(
+        outcome.report.steps[4].evidence,
+        Some(serde_json::json!({
+            "failure_phase": "consistency",
+            "process_category": "validation",
+        }))
+    );
+    let error = outcome
+        .error
+        .expect("closed Theme Check projection failure");
+    assert_eq!(error.observed_exit_code(), Some(23));
+    assert_eq!(error.exit_code(), 23);
+}
+
+#[test]
+fn report_writer_rejects_ratchet_decisions_that_contradict_closed_evidence() {
+    for label in ["success-with-blocker", "success-with-mismatch"] {
+        let mut evidence = theme_check_ratchet_evidence();
+        match label {
+            "success-with-blocker" => {}
+            "success-with-mismatch" => {
+                evidence["blocking_errors"] = serde_json::json!([]);
+                evidence["unchanged_mismatch_files"] = serde_json::json!(["layout/theme.liquid"]);
+            }
+            _ => unreachable!("closed Theme Check decision matrix"),
+        }
+        let mut adapter = complete_delivery_adapter(
+            true,
+            Some((
+                ExecutionStepResult {
+                    evidence: Some(evidence),
+                    ..ExecutionStepResult::default()
+                },
+                None,
+            )),
+        );
+        let mut configured = exact_claim_plan(vec![
+            step(StepId::Artifact, false),
+            step(StepId::ArtifactLineageMerge, false),
+            step(StepId::Push, true),
+            step(StepId::Readback, true),
+            step(StepId::ThemeCheck, false),
+        ]);
+        configured.theme_check_mode = ThemeCheckMode::Post;
+
+        let outcome = execute_with_adapter(configured, &mut adapter);
+
+        assert_eq!(
+            outcome.report.status,
+            ExecutionStatus::Incomplete,
+            "{label}"
+        );
+        assert_eq!(
+            outcome.report.theme_check_status,
+            ThemeCheckStatus::Failed,
+            "{label}"
+        );
+        assert_eq!(
+            outcome.report.steps[4].evidence,
+            Some(serde_json::json!({
+                "failure_phase": "consistency",
+                "process_category": "validation",
+            })),
+            "{label}"
+        );
+    }
+
+    let mut evidence = theme_check_ratchet_evidence();
+    evidence["failure_phase"] = serde_json::json!("ratchet");
+    evidence["process_category"] = serde_json::json!("validation");
+    evidence["blocking_errors"] = serde_json::json!([]);
+    evidence["unchanged_mismatch_files"] = serde_json::json!([]);
+    let mut adapter = complete_delivery_adapter(
+        true,
+        Some((
+            ExecutionStepResult {
+                evidence: Some(evidence),
+                ..ExecutionStepResult::default()
+            },
+            Some(ExecutionError::with_exit_code(
+                "safe contradictory Theme Check failure",
+                Some(23),
+            )),
+        )),
+    );
+    let mut configured = exact_claim_plan(vec![
+        step(StepId::Artifact, false),
+        step(StepId::ArtifactLineageMerge, false),
+        step(StepId::Push, true),
+        step(StepId::Readback, true),
+        step(StepId::ThemeCheck, false),
+    ]);
+    configured.theme_check_mode = ThemeCheckMode::Post;
+
+    let outcome = execute_with_adapter(configured, &mut adapter);
+
+    assert_eq!(
+        outcome.report.steps[4].evidence,
+        Some(serde_json::json!({
+            "failure_phase": "consistency",
+            "process_category": "validation",
+        }))
+    );
+    let error = outcome
+        .error
+        .expect("closed Theme Check projection failure");
+    assert_eq!(error.observed_exit_code(), Some(23));
+    assert_eq!(error.exit_code(), 23);
+}
+
+#[test]
+fn report_writer_rejects_partial_ratchet_failure_domain_evidence() {
+    for missing in [
+        "config_sha256",
+        "candidate_warnings",
+        "shopify_cli_identity",
+    ] {
+        let mut evidence = theme_check_ratchet_evidence();
+        evidence["failure_phase"] = serde_json::json!("ratchet");
+        evidence["process_category"] = serde_json::json!("validation");
+        evidence["exit_status"] = serde_json::json!(23);
+        evidence
+            .as_object_mut()
+            .expect("ratchet evidence object")
+            .remove(missing);
+        let mut adapter = complete_delivery_adapter(
+            true,
+            Some((
+                ExecutionStepResult {
+                    evidence: Some(evidence),
+                    ..ExecutionStepResult::default()
+                },
+                Some(ExecutionError::with_exit_code(
+                    "safe Theme Check ratchet failure",
+                    Some(23),
+                )),
+            )),
+        );
+        let mut configured = exact_claim_plan(vec![
+            step(StepId::Artifact, false),
+            step(StepId::ArtifactLineageMerge, false),
+            step(StepId::Push, true),
+            step(StepId::Readback, true),
+            step(StepId::ThemeCheck, false),
+        ]);
+        configured.theme_check_mode = ThemeCheckMode::Post;
+
+        let outcome = execute_with_adapter(configured, &mut adapter);
+
+        assert_eq!(
+            outcome.report.steps[4].evidence,
+            Some(serde_json::json!({
+                "failure_phase": "consistency",
+                "process_category": "validation",
+            })),
+            "{missing}"
+        );
+        let error = outcome.error.expect("Theme Check projection failure");
+        assert_eq!(error.observed_exit_code(), Some(23), "{missing}");
+        assert_eq!(error.exit_code(), 23, "{missing}");
+    }
+}
+
+#[test]
+fn report_writer_rejects_wrong_typed_required_readback_evidence() {
+    let mut adapter = complete_delivery_adapter(true, None);
+    let mut returned = readback_success_evidence();
+    returned["readback_attempts"] = serde_json::json!("wrong-type");
+    returned["raw_output"] = serde_json::json!("must remain memory only");
+    adapter.steps[3].0.summary = "untrusted readback runner summary".to_owned();
+    adapter.steps[3].0.evidence = Some(returned);
+    let outcome = execute_with_adapter(
+        exact_claim_plan(vec![
+            step(StepId::Artifact, false),
+            step(StepId::ArtifactLineageMerge, false),
+            step(StepId::Push, true),
+            step(StepId::Readback, true),
+        ]),
+        &mut adapter,
+    );
+
+    assert_eq!(outcome.report.status, ExecutionStatus::Incomplete);
+    assert_eq!(outcome.report.deployment_status, DeploymentStatus::Pushed);
+    assert_eq!(outcome.report.steps[3].status, Some(StepStatus::Failed));
+    assert_eq!(
+        outcome.report.steps[3].summary,
+        "step readback failed during result-construction"
+    );
+    assert_eq!(
+        outcome.report.steps[3].evidence,
+        Some(serde_json::json!({
+            "failure_phase": "result-construction",
+            "process_category": "validation",
+        }))
+    );
+}
+
+#[test]
+fn report_writer_rejects_readback_poll_lexemes_without_typed_runtime_authority() {
+    for key in ["readback_poll_interval", "readback_poll_timeout"] {
+        let mut adapter = complete_delivery_adapter(true, None);
+        adapter.steps[3]
+            .0
+            .evidence
+            .as_mut()
+            .expect("readback evidence")[key] = serde_json::json!("synthetic-credential-sentinel");
+
+        let outcome = execute_with_adapter(
+            exact_claim_plan(vec![
+                step(StepId::Artifact, false),
+                step(StepId::ArtifactLineageMerge, false),
+                step(StepId::Push, true),
+                step(StepId::Readback, true),
+            ]),
+            &mut adapter,
+        );
+
+        assert_eq!(outcome.report.status, ExecutionStatus::Incomplete, "{key}");
+        assert_eq!(
+            outcome.report.deployment_status,
+            DeploymentStatus::Pushed,
+            "{key}"
+        );
+        assert_eq!(
+            outcome.report.steps[3].evidence,
+            Some(serde_json::json!({
+                "failure_phase": "result-construction",
+                "process_category": "validation",
+            })),
+            "{key}"
+        );
+        let encoded = encode_struct(&outcome.report).expect("encode closed readback report");
+        assert!(!encoded.contains("synthetic-credential-sentinel"), "{key}");
+    }
+}
+
+#[test]
+fn report_writer_accepts_only_the_go_duration_derived_from_typed_poll_authority() {
+    let mut adapter = complete_delivery_adapter(true, None);
+    adapter.steps[3].0.readback_poll_interval_nanos = Some(17);
+    adapter.steps[3].0.readback_poll_timeout_nanos = Some(29);
+    let evidence = adapter.steps[3]
+        .0
+        .evidence
+        .as_mut()
+        .expect("readback evidence");
+    evidence["readback_poll_interval"] = serde_json::json!("17ns");
+    evidence["readback_poll_timeout"] = serde_json::json!("29ns");
+
+    let outcome = execute_with_adapter(
+        exact_claim_plan(vec![
+            step(StepId::Artifact, false),
+            step(StepId::ArtifactLineageMerge, false),
+            step(StepId::Push, true),
+            step(StepId::Readback, true),
+        ]),
+        &mut adapter,
+    );
+
+    assert_eq!(outcome.report.status, ExecutionStatus::Passed);
+    assert_eq!(
+        outcome.report.steps[3]
+            .evidence
+            .as_ref()
+            .and_then(|evidence| evidence.get("readback_poll_interval")),
+        Some(&serde_json::json!("17ns"))
+    );
+    assert_eq!(
+        outcome.report.steps[3]
+            .evidence
+            .as_ref()
+            .and_then(|evidence| evidence.get("readback_poll_timeout")),
+        Some(&serde_json::json!("29ns"))
+    );
+}
+
+#[test]
+fn report_writer_rejects_readback_that_does_not_match_governed_authority() {
+    for label in [
+        "deploy-commit-pair",
+        "artifact-commit",
+        "artifact-root",
+        "verified-paths",
+    ] {
+        let mut adapter = complete_delivery_adapter(true, None);
+        match label {
+            "deploy-commit-pair" => {
+                let other = "e".repeat(40);
+                adapter.steps[3]
+                    .0
+                    .evidence
+                    .as_mut()
+                    .expect("readback evidence")["readback_expected_deploy_commit"] =
+                    serde_json::json!(other);
+                adapter.steps[3]
+                    .0
+                    .evidence
+                    .as_mut()
+                    .expect("readback evidence")["final_remote_sha"] =
+                    serde_json::json!("e".repeat(40));
+            }
+            "artifact-commit" => {
+                adapter.steps[3]
+                    .0
+                    .evidence
+                    .as_mut()
+                    .expect("readback evidence")["artifact_commit"] =
+                    serde_json::json!("e".repeat(40));
+            }
+            "artifact-root" => {
+                adapter.steps[3]
+                    .0
+                    .evidence
+                    .as_mut()
+                    .expect("readback evidence")["artifact_root_sha256"] =
+                    serde_json::json!("e".repeat(64));
+            }
+            "verified-paths" => {
+                adapter.steps[3]
+                    .0
+                    .evidence
+                    .as_mut()
+                    .expect("readback evidence")["verified_paths"] =
+                    serde_json::json!(["templates/product.json"]);
+                adapter.steps[3].0.readback.as_mut().expect("readback fact")["verified_paths"] =
+                    serde_json::json!(["templates/product.json"]);
+            }
+            _ => unreachable!("closed mutation matrix"),
+        }
+
+        let outcome = execute_with_adapter(
+            exact_claim_plan(vec![
+                step(StepId::Artifact, false),
+                step(StepId::ArtifactLineageMerge, false),
+                step(StepId::Push, true),
+                step(StepId::Readback, true),
+            ]),
+            &mut adapter,
+        );
+
+        assert_eq!(
+            outcome.report.status,
+            ExecutionStatus::Incomplete,
+            "{label}"
+        );
+        assert_eq!(
+            outcome.report.deployment_status,
+            DeploymentStatus::Pushed,
+            "{label}"
+        );
+        assert_eq!(
+            outcome.report.steps[3].status,
+            Some(StepStatus::Failed),
+            "{label}"
+        );
+        assert_eq!(
+            outcome.report.steps[3].summary, "step readback failed during result-construction",
+            "{label}"
+        );
+        assert_eq!(
+            outcome.report.steps[3].evidence,
+            Some(serde_json::json!({
+                "failure_phase": "result-construction",
+                "process_category": "validation",
+            })),
+            "{label}"
+        );
+        assert_eq!(outcome.report.readback, None, "{label}");
+        assert_eq!(
+            outcome.report.cannot_claim,
+            pushed_readback_incomplete_claims(),
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn report_writer_rejects_late_failure_readback_that_lost_governed_authority() {
+    for label in [
+        "artifact-reachability-paths",
+        "final-cas-expected-commit",
+        "final-cas-matched-sha",
+        "late-readback-absent",
+        "late-required-key-absent",
+        "late-wrong-expected-source",
+        "late-null-missing-paths",
+    ] {
+        let mut adapter = complete_delivery_adapter(true, None);
+        let mut evidence = readback_success_evidence();
+        match label {
+            "artifact-reachability-paths" => {
+                evidence["failure_phase"] = serde_json::json!("artifact-reachability");
+                evidence["process_category"] = serde_json::json!("validation");
+                evidence["verified_paths"] = serde_json::json!(["templates/product.json"]);
+                adapter.steps[3].0.readback.as_mut().expect("readback fact")["verified_paths"] =
+                    serde_json::json!(["templates/product.json"]);
+            }
+            "final-cas-expected-commit" => {
+                evidence["failure_phase"] = serde_json::json!("final-remote-cas");
+                evidence["process_category"] = serde_json::json!("validation");
+                evidence["final_remote_cas_status"] = serde_json::json!("failed");
+                evidence["final_remote_sha"] = serde_json::json!(SHA_B);
+                evidence["readback_expected_deploy_commit"] = serde_json::json!("e".repeat(40));
+            }
+            "final-cas-matched-sha" => {
+                evidence["failure_phase"] = serde_json::json!("final-remote-cas");
+                evidence["process_category"] = serde_json::json!("validation");
+                evidence["final_remote_cas_status"] = serde_json::json!("failed");
+            }
+            "late-readback-absent" => {
+                evidence["failure_phase"] = serde_json::json!("artifact-reachability");
+                evidence["process_category"] = serde_json::json!("validation");
+                adapter.steps[3].0.readback = None;
+            }
+            "late-required-key-absent" => {
+                evidence["failure_phase"] = serde_json::json!("artifact-reachability");
+                evidence["process_category"] = serde_json::json!("validation");
+                evidence
+                    .as_object_mut()
+                    .expect("readback evidence object")
+                    .remove("readback_attempts");
+            }
+            "late-wrong-expected-source" => {
+                evidence["failure_phase"] = serde_json::json!("artifact-reachability");
+                evidence["process_category"] = serde_json::json!("validation");
+                evidence["readback_expected_source"] = serde_json::json!("deploy_artifact");
+            }
+            "late-null-missing-paths" => {
+                evidence["failure_phase"] = serde_json::json!("artifact-reachability");
+                evidence["process_category"] = serde_json::json!("validation");
+                evidence["expected_missing_paths"] = serde_json::Value::Null;
+            }
+            _ => unreachable!("closed late failure mutation matrix"),
+        }
+        adapter.steps[3].0.evidence = Some(evidence);
+        let observed_exit_code = (label == "late-readback-absent").then_some(23);
+        adapter.steps[3].1 = Some(ExecutionError::with_exit_code(
+            "safe late readback failure",
+            observed_exit_code,
+        ));
+
+        let outcome = execute_with_adapter(
+            exact_claim_plan(vec![
+                step(StepId::Artifact, false),
+                step(StepId::ArtifactLineageMerge, false),
+                step(StepId::Push, true),
+                step(StepId::Readback, true),
+            ]),
+            &mut adapter,
+        );
+
+        assert_eq!(
+            outcome.report.status,
+            ExecutionStatus::Incomplete,
+            "{label}"
+        );
+        assert_eq!(
+            outcome.report.deployment_status,
+            DeploymentStatus::Pushed,
+            "{label}"
+        );
+        assert_eq!(outcome.report.readback, None, "{label}");
+        assert_eq!(
+            outcome.report.steps[3].summary, "step readback failed during result-construction",
+            "{label}"
+        );
+        assert_eq!(
+            outcome.report.steps[3].evidence,
+            Some(serde_json::json!({
+                "failure_phase": "result-construction",
+                "process_category": "validation",
+            })),
+            "{label}"
+        );
+        assert_eq!(
+            outcome.report.cannot_claim,
+            pushed_readback_incomplete_claims(),
+            "{label}"
+        );
+        let error = outcome.error.expect("projection failure");
+        assert_eq!(error.observed_exit_code(), observed_exit_code, "{label}");
+        assert_eq!(
+            error.exit_code(),
+            observed_exit_code.unwrap_or(1),
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn late_readback_failure_keeps_passed_fact_when_optional_diagnostics_are_absent() {
+    for (phase, cas_status, final_remote_sha) in [
+        ("final-remote-cas", "failed", SHA_B),
+        (
+            "artifact-reachability",
+            "passed",
+            "dddddddddddddddddddddddddddddddddddddddd",
+        ),
+    ] {
+        let mut adapter = complete_delivery_adapter(true, None);
+        let mut evidence = readback_success_evidence();
+        evidence["failure_phase"] = serde_json::json!(phase);
+        evidence["final_remote_cas_status"] = serde_json::json!(cas_status);
+        evidence["final_remote_sha"] = serde_json::json!(final_remote_sha);
+        adapter.steps[3].0.evidence = Some(evidence.clone());
+        adapter.steps[3].1 = Some(ExecutionError::new("safe late readback failure"));
+        evidence
+            .as_object_mut()
+            .expect("late readback evidence object")
+            .remove("artifact_commit");
+
+        let outcome = execute_with_adapter(
+            exact_claim_plan(vec![
+                step(StepId::Artifact, false),
+                step(StepId::ArtifactLineageMerge, false),
+                step(StepId::Push, true),
+                step(StepId::Readback, true),
+            ]),
+            &mut adapter,
+        );
+
+        assert_eq!(
+            outcome.report.status,
+            ExecutionStatus::Incomplete,
+            "{phase}"
+        );
+        assert_eq!(
+            outcome.report.deployment_status,
+            DeploymentStatus::ReadbackVerified,
+            "{phase}"
+        );
+        assert_eq!(
+            outcome.report.readback,
+            Some(readback_success_fact()),
+            "{phase}"
+        );
+        assert_eq!(outcome.report.steps[3].evidence, Some(evidence), "{phase}");
+    }
+}
+
+#[test]
+fn early_readback_failures_cannot_promote_an_untrusted_passed_fact() {
+    for phase in ["expected-freeze", "pull-polling", "result-construction"] {
+        let mut adapter = complete_delivery_adapter(true, None);
+        adapter.steps[3].0.evidence = Some(serde_json::json!({
+            "failure_phase": phase,
+            "process_category": "validation",
+        }));
+        adapter.steps[3].1 = Some(ExecutionError::new("safe early readback failure"));
+
+        let outcome = execute_with_adapter(
+            exact_claim_plan(vec![
+                step(StepId::Artifact, false),
+                step(StepId::ArtifactLineageMerge, false),
+                step(StepId::Push, true),
+                step(StepId::Readback, true),
+            ]),
+            &mut adapter,
+        );
+
+        assert_eq!(
+            outcome.report.status,
+            ExecutionStatus::Incomplete,
+            "{phase}"
+        );
+        assert_eq!(
+            outcome.report.deployment_status,
+            DeploymentStatus::Pushed,
+            "{phase}"
+        );
+        assert_eq!(outcome.report.readback, None, "{phase}");
+        assert_eq!(
+            outcome.report.steps[3].evidence,
+            Some(serde_json::json!({
+                "failure_phase": phase,
+                "process_category": "validation",
+            })),
+            "{phase}"
+        );
+    }
+}
+
+#[test]
+fn report_writer_rebuilds_closed_readback_fact_and_success_evidence() {
+    let mut adapter = complete_delivery_adapter(true, None);
+    let mut evidence = readback_success_evidence();
+    evidence["raw_output"] = serde_json::json!("must remain memory only");
+    let mut readback = readback_success_fact();
+    readback["raw_output"] = serde_json::json!("must remain memory only");
+    adapter.steps[3].0.summary = "untrusted readback runner summary".to_owned();
+    adapter.steps[3].0.evidence = Some(evidence);
+    adapter.steps[3].0.readback = Some(readback);
+
+    let outcome = execute_with_adapter(
+        exact_claim_plan(vec![
+            step(StepId::Artifact, false),
+            step(StepId::ArtifactLineageMerge, false),
+            step(StepId::Push, true),
+            step(StepId::Readback, true),
+        ]),
+        &mut adapter,
+    );
+
+    assert_eq!(outcome.report.status, ExecutionStatus::Passed);
+    assert_eq!(outcome.report.steps[3].status, Some(StepStatus::Passed));
+    assert_eq!(
+        outcome.report.steps[3].summary,
+        "Shopify theme readback passed and final remote CAS matched"
+    );
+    assert_eq!(
+        outcome.report.steps[3].evidence,
+        Some(readback_success_evidence())
+    );
+    assert_eq!(outcome.report.readback, Some(readback_success_fact()));
+    let encoded = encode_struct(&outcome.report).expect("encode closed readback report");
+    assert!(!encoded.contains("must remain memory only"));
+}
+
+#[test]
+fn conditional_limitations_are_accepted_only_from_the_step_that_can_observe_them() {
+    let mut adapter = FakeAdapter {
+        events: Vec::new(),
+        source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_B.to_owned())]),
+        validation: Some(Ok(())),
+        source_revalidations: VecDeque::new(),
+        artifact_validations: VecDeque::new(),
+        steps: VecDeque::from([(
+            ExecutionStepResult {
+                summary: "step deploy-branch-sync failed during local-head".to_owned(),
+                evidence: Some(serde_json::json!({
+                    "failure_phase": "local-head",
+                    "process_category": "validation",
+                })),
+                cannot_claim: vec![
+                    THEME_CHECK_SNAPSHOT_CLEANUP_CANNOT_CLAIM.to_owned(),
+                    GOVERNED_BLOB_LOOKUP_CANNOT_CLAIM.to_owned(),
+                ],
+                ..ExecutionStepResult::default()
+            },
+            Some(ExecutionError::new("safe sync failure")),
+        )]),
+    };
+
+    let outcome = execute_with_adapter(
+        exact_claim_plan(vec![step(StepId::DeployBranchSync, false)]),
+        &mut adapter,
+    );
+
+    assert_eq!(
+        outcome.report.cannot_claim,
+        INITIAL_CANNOT_CLAIM
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    );
 }

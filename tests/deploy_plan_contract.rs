@@ -408,6 +408,14 @@ fn live_and_frozen_ref_gates_preserve_source_behavior() {
     assert!(plan.live_write);
     assert!(plan.remote_write);
     assert!(plan.requires_confirm);
+    assert!(!plan.publish_invoked);
+    assert_eq!(plan.cannot_claim, INITIAL_CANNOT_CLAIM.map(str::to_owned));
+    assert!(
+        plan.steps
+            .iter()
+            .flat_map(|step| &step.command)
+            .all(|argument| argument != "publish")
+    );
 
     let mut unfrozen = base_options(ThemeCheckMode::None);
     unfrozen.remote_write = true;

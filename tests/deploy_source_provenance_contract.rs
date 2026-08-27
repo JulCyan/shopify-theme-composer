@@ -170,15 +170,23 @@ fn branch_failure_is_successful_detached_state_after_three_children() {
 
 #[test]
 fn provenance_fallback_and_runtime_path_suffix_use_closed_ordered_vectors() {
-    let clean = SourceProvenance::from_inspection(Ok(SourceState {
-        commit: COMMIT.to_owned(),
-        worktree_dirty: false,
-        detached: false,
-    }));
-    assert_eq!(
-        clean.cannot_claim,
-        ["Shopify remote state was not read back by this local run"]
-    );
+    const REMOTE: &str = "Shopify remote state was not read back by this local run";
+    const DIRTY: &str = "source worktree was dirty when the runtime run began";
+    const DETACHED: &str = "source HEAD was detached when the runtime run began";
+
+    for (dirty, detached, expected) in [
+        (false, false, vec![REMOTE]),
+        (true, false, vec![REMOTE, DIRTY]),
+        (false, true, vec![REMOTE, DETACHED]),
+        (true, true, vec![REMOTE, DIRTY, DETACHED]),
+    ] {
+        let provenance = SourceProvenance::from_inspection(Ok(SourceState {
+            commit: COMMIT.to_owned(),
+            worktree_dirty: dirty,
+            detached,
+        }));
+        assert_eq!(provenance.cannot_claim, expected, "{dirty}/{detached}");
+    }
 
     let unavailable =
         SourceProvenance::from_inspection(Err("synthetic inspection failure".to_owned()));
@@ -188,10 +196,10 @@ fn provenance_fallback_and_runtime_path_suffix_use_closed_ordered_vectors() {
     assert_eq!(
         unavailable.cannot_claim,
         [
-            "Shopify remote state was not read back by this local run",
+            REMOTE,
             "source commit unavailable because the project root is not a Git worktree",
-            "source worktree was dirty when the runtime run began",
-            "source HEAD was detached when the runtime run began",
+            DIRTY,
+            DETACHED,
         ]
     );
 

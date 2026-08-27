@@ -5,6 +5,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use shopify_theme_composer::deploy::plan::INITIAL_CANNOT_CLAIM;
+
 const BINARY: &str = env!("CARGO_BIN_EXE_shopify-theme-composer");
 const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
@@ -194,7 +196,19 @@ fn actual_dry_json_writes_plan_runtime_and_merged_stdout_with_zero_remote_famili
     assert!(!report.contains("\"capability\""));
     assert!(!report.contains("\"manifest_path\""));
     let report_value: serde_json::Value = serde_json::from_str(&report).expect("report JSON");
-    assert_eq!(report_value["cannot_claim"].as_array().unwrap().len(), 7);
+    assert_eq!(
+        report_value["cannot_claim"],
+        serde_json::json!(INITIAL_CANNOT_CLAIM)
+    );
+    assert_eq!(report_value["publish_invoked"], false);
+    assert!(
+        report_value["steps"]
+            .as_array()
+            .expect("dry steps")
+            .iter()
+            .flat_map(|step| step["command"].as_array().expect("step command"))
+            .all(|argument| argument.as_str() != Some("publish"))
+    );
 
     let manifest =
         fs::read_to_string(runtime.join("run-manifest.json")).expect("read runtime manifest");
