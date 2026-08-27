@@ -264,6 +264,11 @@ PUSH_FAILURE_SUMMARIES = [
     "step push failed during push-command",
     STEP_SUMMARIES[4],
 ]
+POST_PUSH_BINDING_FAILURE_SUMMARIES = [
+    *EXECUTION_SUMMARIES[:3],
+    "step push failed during post-push-remote-binding",
+    STEP_SUMMARIES[4],
+]
 
 
 class DeployCliDifferentialTests(unittest.TestCase):
@@ -2845,6 +2850,135 @@ class DeployCliDifferentialTests(unittest.TestCase):
                     rust_sandbox.close()
                     reference_sandbox.close()
 
+    def test_post_push_remote_lookup_failure_report_artifact_and_order_match(
+        self,
+    ) -> None:
+        run_id = "deploy-cli-post-push-binding-unavailable-differential"
+        for sandbox in (self.rust, self.reference):
+            sandbox.environment["COMPOSER_DEPLOY_REMOTE_SCENARIO"] = (
+                "post-push-unavailable"
+            )
+
+        rust = self.rust.run_deploy(
+            run_id,
+            binary=composer_binary(),
+            json_output=True,
+        )
+        reference = self.reference.run_deploy(
+            run_id,
+            binary=self.oracle,
+            json_output=True,
+        )
+
+        self.assertEqual((rust.returncode, reference.returncode), (29, 29))
+        self.assertNotIn(SYNTHETIC_CREDENTIAL_SENTINEL, rust.stderr)
+        assert_safe_equal(
+            self,
+            normalize_post_push_binding_failure_report(
+                json.loads(rust.stdout),
+                sandbox=self.rust,
+                binary=composer_binary(),
+                rust_side=True,
+                source_initial_claims=self.source_initial_claims,
+                source_push_claims=self.source_push_incomplete_claims,
+                merged_stdout=True,
+            ),
+            normalize_post_push_binding_failure_report(
+                json.loads(reference.stdout),
+                sandbox=self.reference,
+                binary=self.oracle,
+                rust_side=False,
+                source_initial_claims=self.source_initial_claims,
+                source_push_claims=self.source_push_incomplete_claims,
+                merged_stdout=True,
+            ),
+            "post-push remote lookup failure merged stdout",
+        )
+
+        rust_runtime = self.rust.runtime_root(run_id)
+        reference_runtime = self.reference.runtime_root(run_id)
+        rust_report = (rust_runtime / "reports" / "deploy.json").read_bytes()
+        reference_report = (
+            reference_runtime / "reports" / "deploy.json"
+        ).read_bytes()
+        assert_safe_equal(
+            self,
+            normalize_post_push_binding_failure_report(
+                json.loads(rust_report),
+                sandbox=self.rust,
+                binary=composer_binary(),
+                rust_side=True,
+                source_initial_claims=self.source_initial_claims,
+                source_push_claims=self.source_push_incomplete_claims,
+                merged_stdout=False,
+            ),
+            normalize_post_push_binding_failure_report(
+                json.loads(reference_report),
+                sandbox=self.reference,
+                binary=self.oracle,
+                rust_side=False,
+                source_initial_claims=self.source_initial_claims,
+                source_push_claims=self.source_push_incomplete_claims,
+                merged_stdout=False,
+            ),
+            "post-push remote lookup failure persisted report",
+        )
+        assert_safe_equal(
+            self,
+            normalize_execution_failure_manifest(
+                json.loads((rust_runtime / "run-manifest.json").read_bytes()),
+                sandbox=self.rust,
+                report_bytes=rust_report,
+                rust_side=True,
+                source_claims=self.source_push_incomplete_claims,
+                neutral_claims=NEUTRAL_PUSH_INCOMPLETE_CLAIMS,
+                expected_rust_error=PUSH_FAILURE_MANIFEST_ERROR,
+            ),
+            normalize_execution_failure_manifest(
+                json.loads(
+                    (reference_runtime / "run-manifest.json").read_bytes()
+                ),
+                sandbox=self.reference,
+                report_bytes=reference_report,
+                rust_side=False,
+                source_claims=self.source_push_incomplete_claims,
+                neutral_claims=NEUTRAL_PUSH_INCOMPLETE_CLAIMS,
+                expected_rust_error=PUSH_FAILURE_MANIFEST_ERROR,
+            ),
+            "post-push remote lookup failure runtime manifest",
+        )
+
+        rust_events = normalize_full_events(
+            self.rust.events(), self.rust, composer_binary(), rust_side=True
+        )
+        reference_events = normalize_full_events(
+            self.reference.events(), self.reference, self.oracle, rust_side=False
+        )
+        assert_safe_equal(
+            self,
+            rust_events,
+            reference_events,
+            "post-push remote lookup failure child order",
+        )
+        self.assertEqual(len(rust_events), 120)
+        self.assertFalse(
+            any(
+                event["tool"] == "shopify"
+                and event["argv"][:2] == ["theme", "pull"]
+                for event in rust_events
+            )
+        )
+        rust_inventory = artifact_inventory(self.rust.root / "dist" / "alpha-store")
+        reference_inventory = artifact_inventory(
+            self.reference.root / "dist" / "alpha-store"
+        )
+        self.assertEqual(rust_inventory, reference_inventory)
+        self.assertEqual(
+            artifact_root_sha256(rust_inventory),
+            artifact_root_sha256(reference_inventory),
+        )
+        self.assertEqual(runtime_files(rust_runtime), runtime_files(reference_runtime))
+
     def test_fixed_store_claim_slot_rejects_broad_reorder_delete_mutants(self) -> None:
         source_claims = list(self.source_initial_claims)
         normalized = normalize_claim_vector(
@@ -3782,6 +3916,38 @@ def normalize_push_failure_report(
     return normalize_paths(normalized, sandbox, binary)
 
 
+def normalize_post_push_binding_failure_report(
+    value: dict[str, object],
+    *,
+    sandbox: DeploySandbox,
+    binary: Path,
+    rust_side: bool,
+    source_initial_claims: list[str],
+    source_push_claims: list[str],
+    merged_stdout: bool,
+) -> dict[str, object]:
+    normalized = normalize_execution_failure_base(
+        value,
+        rust_side=rust_side,
+        source_initial_claims=source_initial_claims,
+        source_claims=source_push_claims,
+        neutral_claims=NEUTRAL_PUSH_INCOMPLETE_CLAIMS,
+        expected_statuses=["passed", "passed", "passed", "failed", "skipped"],
+        expected_summaries=POST_PUSH_BINDING_FAILURE_SUMMARIES,
+        expected_stop_reason=PUSH_FAILURE_STOP_REASON,
+        merged_stdout=merged_stdout,
+    )
+    steps = normalized.get("steps")
+    if not isinstance(steps, list):
+        raise AssertionError("post-push binding failure steps shape drifted")
+    normalize_success_prefix_evidence(steps, rust_side=rust_side)
+    evidence = steps[3].get("evidence")
+    if not isinstance(evidence, dict):
+        raise AssertionError("post-push binding failure evidence shape drifted")
+    normalize_post_push_binding_failure_evidence(evidence, rust_side=rust_side)
+    return normalize_paths(normalized, sandbox, binary)
+
+
 def normalize_execution_failure_base(
     value: dict[str, object],
     *,
@@ -3998,6 +4164,34 @@ def normalize_push_failure_evidence(
                 raise AssertionError("source push failure diagnostic shape drifted")
         if not remote_unavailable and "remote_binding_error" in evidence:
             raise AssertionError("source mismatch unexpectedly included readback error")
+        evidence.update(safe_fields)
+
+
+def normalize_post_push_binding_failure_evidence(
+    evidence: dict[str, object],
+    *,
+    rust_side: bool,
+) -> None:
+    safe_fields: dict[str, object] = {
+        "deploy_delta_path_count": 1,
+        "deploy_delta_paths_withheld": False,
+        "exit_status": 29,
+        "failure_phase": "post-push-remote-binding",
+        "post_push_verification_stage": "remote-binding",
+        "process_category": "nonzero",
+    }
+    if "remote_sha" in evidence:
+        raise AssertionError("unavailable post-push lookup exposed remote SHA")
+    if rust_side:
+        if "output" in evidence or "post_push_verification_error" in evidence:
+            raise AssertionError("Rust post-push lookup failure exposed child diagnostics")
+        if any(evidence.get(key) != expected for key, expected in safe_fields.items()):
+            raise AssertionError("Rust post-push lookup safe projection drifted")
+    else:
+        for field in ("output", "post_push_verification_error"):
+            raw = evidence.pop(field, None)
+            if not isinstance(raw, str) or not raw:
+                raise AssertionError("source post-push lookup diagnostic shape drifted")
         evidence.update(safe_fields)
 
 

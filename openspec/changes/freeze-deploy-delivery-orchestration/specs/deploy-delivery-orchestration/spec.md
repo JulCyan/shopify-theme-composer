@@ -800,6 +800,11 @@ Status projection使用下列closed matrix，不能由实现用一个泛化succe
 - **WHEN** execution生成push failure report与runtime manifest
 - **THEN** top-level保留child exit，`pushed_ref`存在且deployment=`pushed`，但push step=`failed`、readback=`skipped`、overall=`incomplete`；Cannot Claim使用push-verification-incomplete ordered base并只追加实际发生的conditional limitations。实现不得删除已确认pushed事实，也不得继续Shopify pull、升级readback_verified/passed或声称Publish/Live
 
+#### Scenario: push child成功但post-ref查询失败不产生pushed事实
+- **GIVEN** exact non-force push child exit0，紧随其后的post-push exact remote-ref lookup以positive exit失败
+- **WHEN** execution投影step evidence、report与runtime manifest
+- **THEN** top-level保留lookup child exit；push evidence保留closed success prefix并标记post-push-remote-binding failure，但不得出现`remote_sha`、raw child output或error text。Push step=`failed`、readback=`skipped`、deployment=`failed`、overall=`incomplete`，使用push-verification-incomplete vector且zero Shopify pull/Publish；实现不得因push child exit0而发明`pushed_ref`或继续交付
+
 #### Scenario: local failure remains failed
 - **GIVEN** target尚未解析或artifact governance在任何remote command前失败
 - **WHEN** execute停止

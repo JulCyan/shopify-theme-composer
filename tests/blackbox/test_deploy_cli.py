@@ -1340,5 +1340,84 @@ class DeployBlackBoxTests(unittest.TestCase):
                 finally:
                     sandbox.close()
 
+    def test_successful_push_with_unavailable_post_ref_keeps_exit_and_stops_readback(
+        self,
+    ) -> None:
+        self.sandbox.environment["COMPOSER_DEPLOY_REMOTE_SCENARIO"] = (
+            "post-push-unavailable"
+        )
+        completed = self.sandbox.run_deploy(
+            "python-post-push-binding-unavailable",
+            json_output=True,
+        )
+
+        self.assertEqual(completed.returncode, 29)
+        report = self.sandbox.report("python-post-push-binding-unavailable")
+        self.assertEqual(report["status"], "incomplete")
+        self.assertEqual(report["deployment_status"], "failed")
+        self.assertNotIn("pushed_ref", report)
+        self.assertEqual(
+            [step["status"] for step in report["steps"]],
+            ["passed", "passed", "passed", "failed", "skipped"],
+        )
+        push = report["steps"][3]
+        self.assertEqual(
+            push["summary"], "step push failed during post-push-remote-binding"
+        )
+        self.assertEqual(
+            push["evidence"],
+            {
+                "deploy_commit": CONNECTED_HEAD,
+                "deploy_content_changed": True,
+                "deploy_delta_path_count": 1,
+                "deploy_delta_paths": ["layout/theme.liquid"],
+                "deploy_delta_paths_withheld": False,
+                "exit_status": 29,
+                "failure_phase": "post-push-remote-binding",
+                "post_push_verification_stage": "remote-binding",
+                "post_push_verification_status": "failed",
+                "process_category": "nonzero",
+                "push_command_attempted": True,
+                "push_command_status": "succeeded",
+                "push_command_succeeded": True,
+                "push_result": "up_to_date",
+            },
+        )
+        self.assertEqual(
+            report["cannot_claim"], PUSH_VERIFICATION_INCOMPLETE_CLAIMS
+        )
+
+        events = self.sandbox.events()
+        self.assertEqual(len(events), 120)
+        self.assertEqual(sum(event["tool"] == "git" for event in events), 118)
+        self.assertEqual(sum(event["tool"] == "shopify" for event in events), 2)
+        self.assertEqual(
+            sum(event["tool"] == "git" and "push" in event["argv"] for event in events),
+            1,
+        )
+        self.assertFalse(
+            any(
+                event["tool"] == "shopify"
+                and event["argv"][:2] == ["theme", "pull"]
+                for event in events
+            )
+        )
+        manifest = json.loads(
+            (
+                self.sandbox.runtime_root("python-post-push-binding-unavailable")
+                / "run-manifest.json"
+            ).read_bytes()
+        )
+        self.assertEqual(manifest["status"], "failed")
+        self.assertEqual(
+            manifest["cannot_claim"], PUSH_VERIFICATION_INCOMPLETE_CLAIMS
+        )
+        self.sandbox.assert_sentinel_absent(
+            self,
+            "python-post-push-binding-unavailable",
+            completed,
+            SYNTHETIC_CREDENTIAL_SENTINEL,
+        )
+
 if __name__ == "__main__":
     unittest.main()
