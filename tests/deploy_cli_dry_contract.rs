@@ -54,6 +54,9 @@ case "$call" in
   9) printf '%s\n' '0 0' ;;
   *) printf '%s\n' 'unexpected fake Git call' >&2; exit 97 ;;
 esac
+if [ "${FAKE_CORRUPT_RUNTIME_CALL:-}" = "$call" ]; then
+  printf '{}\n' > "$FAKE_PROJECT_ROOT/.runtime/deploy/alpha-store/$FAKE_RUN_ID/run-manifest.json"
+fi
 "#,
         );
         fs::write(tools.join("git-count"), b"0\n").expect("initialize Git count");
@@ -96,7 +99,10 @@ exit 98
         if json {
             command.arg("--json");
         }
-        command.env("PATH", path);
+        command
+            .env("PATH", path)
+            .env("FAKE_PROJECT_ROOT", &self.root)
+            .env("FAKE_RUN_ID", run_id);
         command
     }
 
@@ -117,6 +123,32 @@ exit 98
             .map(|value| value.lines().count())
             .unwrap_or(0)
     }
+}
+
+#[test]
+fn pre_runtime_failure_creates_no_runtime_or_report_and_emits_no_json() {
+    let sandbox = Sandbox::new();
+    let missing_root = sandbox.root.join("missing-project");
+    let output = Command::new(BINARY)
+        .args([
+            "deploy",
+            "--root",
+            missing_root.to_str().expect("UTF-8 missing root"),
+            "--store",
+            "alpha-store",
+            "--source-class",
+            "dev",
+            "--run-id",
+            "pre-runtime-failure",
+            "--json",
+        ])
+        .output()
+        .expect("run pre-runtime failure");
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(!missing_root.join(".runtime").exists());
+    assert!(!sandbox.runtime_root("pre-runtime-failure").exists());
 }
 
 #[test]
@@ -206,6 +238,31 @@ fn actual_dry_human_lists_structured_steps_and_runtime_without_legacy_finalizer(
 }
 
 #[test]
+fn dry_production_entrypoint_encodes_merged_json_after_real_finalizer_precheck_failure() {
+    let sandbox = Sandbox::new();
+    let output = sandbox
+        .command("dry-finalizer-failure", true)
+        .env("FAKE_CORRUPT_RUNTIME_CALL", "9")
+        .output()
+        .expect("run dry finalizer failure");
+
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8(output.stdout).expect("UTF-8 dry merged stdout");
+    let stderr = String::from_utf8(output.stderr).expect("UTF-8 dry finalizer stderr");
+    let merged: serde_json::Value = serde_json::from_str(&stdout).expect("dry merged JSON");
+    assert_eq!(merged["capability"], "deploy");
+    assert_eq!(merged["run_id"], "dry-finalizer-failure");
+    assert_eq!(merged["remote_write"], false);
+    assert!(stderr.contains("runtime manifest parity mismatch"));
+    let runtime = sandbox.runtime_root("dry-finalizer-failure");
+    assert!(!runtime.join("reports/deploy.json").exists());
+    assert_eq!(
+        fs::read(runtime.join("run-manifest.json")).expect("read corrupt dry manifest"),
+        b"{}\n"
+    );
+}
+
+#[test]
 fn source_gate_child_exit_is_preserved_and_raw_diagnostics_never_leave_the_process() {
     let sandbox = Sandbox::new();
     let output = sandbox
@@ -229,6 +286,19 @@ fn source_gate_child_exit_is_preserved_and_raw_diagnostics_never_leave_the_proce
     assert!(report.starts_with("{\n  \"cannot_claim\""));
     assert!(!report.contains("unclassified-diagnostic-sentinel"));
     let report: serde_json::Value = serde_json::from_str(&report).expect("report JSON");
+    assert_eq!(
+        report.as_object().unwrap().keys().collect::<Vec<_>>(),
+        [
+            "cannot_claim",
+            "deploy_branch",
+            "error",
+            "phase",
+            "source_branch_gate",
+            "source_class",
+            "status",
+            "store",
+        ]
+    );
     assert_eq!(report["status"], "failed");
     assert_eq!(report["phase"], "source-branch-gate");
     assert_eq!(
@@ -245,6 +315,12 @@ fn source_gate_child_exit_is_preserved_and_raw_diagnostics_never_leave_the_proce
         !manifest
             .to_string()
             .contains("unclassified-diagnostic-sentinel")
+    );
+    assert!(
+        !sandbox
+            .root
+            .join(".runtime/deploy/alpha-store/latest")
+            .exists()
     );
 }
 

@@ -33,7 +33,7 @@ pub struct RuntimeError {
 }
 
 impl RuntimeError {
-    fn new(context: impl Into<String>) -> Self {
+    pub(crate) fn new(context: impl Into<String>) -> Self {
         Self {
             context: context.into(),
         }
@@ -118,6 +118,19 @@ impl RuntimeInstant {
 /// Clock seam used for deterministic runtime identity and completion tests.
 pub trait RuntimeClock: Send {
     fn now(&mut self) -> Result<RuntimeInstant, String>;
+}
+
+pub(crate) trait RuntimeManifestWriter: Send {
+    fn write(&self, target: &Path, bytes: &[u8]) -> Result<(), RuntimeError>;
+}
+
+#[derive(Debug)]
+struct SystemRuntimeManifestWriter;
+
+impl RuntimeManifestWriter for SystemRuntimeManifestWriter {
+    fn write(&self, target: &Path, bytes: &[u8]) -> Result<(), RuntimeError> {
+        atomic_write(target, bytes)
+    }
 }
 
 #[derive(Debug)]
@@ -563,6 +576,7 @@ pub struct Run {
     manifest_path: PathBuf,
     manifest: Manifest,
     clock: Box<dyn RuntimeClock>,
+    manifest_writer: Box<dyn RuntimeManifestWriter>,
 }
 
 impl fmt::Debug for Run {
@@ -585,7 +599,24 @@ impl Run {
 
     pub fn create_with_clock(
         options: RunOptions,
+        clock: Box<dyn RuntimeClock>,
+    ) -> Result<Self, RuntimeError> {
+        Self::create_with_dependencies(options, clock, Box::new(SystemRuntimeManifestWriter))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn create_with_clock_and_manifest_writer(
+        options: RunOptions,
+        clock: Box<dyn RuntimeClock>,
+        manifest_writer: Box<dyn RuntimeManifestWriter>,
+    ) -> Result<Self, RuntimeError> {
+        Self::create_with_dependencies(options, clock, manifest_writer)
+    }
+
+    fn create_with_dependencies(
+        options: RunOptions,
         mut clock: Box<dyn RuntimeClock>,
+        manifest_writer: Box<dyn RuntimeManifestWriter>,
     ) -> Result<Self, RuntimeError> {
         let root = absolute_clean_path(&options.root)?;
         let capability = trim_space(&options.capability).to_owned();
@@ -664,6 +695,7 @@ impl Run {
             manifest_path,
             manifest,
             clock,
+            manifest_writer,
         };
         if let Err(error) = run.write_manifest() {
             let _ = fs::remove_dir_all(&run.path);
@@ -729,6 +761,7 @@ impl Run {
             manifest_path,
             manifest,
             clock,
+            manifest_writer: Box::new(SystemRuntimeManifestWriter),
         })
     }
 
@@ -971,7 +1004,7 @@ impl Run {
 
     fn write_manifest(&self) -> Result<(), RuntimeError> {
         let bytes = manifest_bytes(&self.manifest)?;
-        atomic_write(&self.manifest_path, &bytes)
+        self.manifest_writer.write(&self.manifest_path, &bytes)
     }
 }
 

@@ -86,6 +86,9 @@ case "$*" in
   *" rev-parse --show-object-format=storage") printf '%s\n' 'sha1' ;;
   *) printf '%s\n' 'unexpected fake Git invocation' >&2; exit 97 ;;
 esac
+if [ "${FAKE_CORRUPT_RUNTIME_CALL:-}" = "$call" ]; then
+  printf '{}\n' > "$COMPOSER_PROJECT_ROOT/.runtime/deploy-plan/alpha-store/$COMPOSER_RUN_ID/run-manifest.json"
+fi
 "#,
         );
         fs::write(tools.join("git-log"), b"").expect("initialize Git log");
@@ -133,6 +136,7 @@ exit 98
         command.env("COMPOSER_PROJECT_ROOT", &self.root);
         command.env("COMPOSER_GIT_DIR", &self.git_dir);
         command.env("COMPOSER_COMMON_DIR", &self.common_dir);
+        command.env("COMPOSER_RUN_ID", run_id);
         command
     }
 
@@ -292,6 +296,31 @@ fn actual_deploy_plan_materializes_governed_artifact_and_two_runtime_evidence_fi
         report["artifact_root_sha256"]
             .as_str()
             .expect("report artifact root")
+    );
+}
+
+#[test]
+fn deploy_plan_production_entrypoint_encodes_merged_json_after_real_finalizer_precheck_failure() {
+    let sandbox = Sandbox::new();
+    let output = sandbox
+        .command("artifact-finalizer-failure", true)
+        .env("FAKE_CORRUPT_RUNTIME_CALL", "10")
+        .output()
+        .expect("run deploy-plan finalizer failure");
+
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8(output.stdout).expect("UTF-8 deploy-plan merged stdout");
+    let stderr = String::from_utf8(output.stderr).expect("UTF-8 deploy-plan finalizer stderr");
+    let merged: serde_json::Value = serde_json::from_str(&stdout).expect("deploy-plan merged JSON");
+    assert_eq!(merged["capability"], "deploy-plan");
+    assert_eq!(merged["run_id"], "artifact-finalizer-failure");
+    assert_eq!(merged["artifact_published"], true);
+    assert!(stderr.contains("runtime manifest parity mismatch"));
+    let runtime = sandbox.runtime_root("artifact-finalizer-failure");
+    assert!(!runtime.join("reports/deploy-plan.json").exists());
+    assert_eq!(
+        fs::read(runtime.join("run-manifest.json")).expect("read corrupt deploy-plan manifest"),
+        b"{}\n"
     );
 }
 

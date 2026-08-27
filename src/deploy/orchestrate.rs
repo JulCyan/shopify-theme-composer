@@ -10,13 +10,17 @@ use crate::project::resolve_project_store;
 
 use super::connected::SystemConnectedGitRunner;
 use super::encoding::{RuntimeTrace, encode_struct, encode_with_runtime};
-use super::execution::{SystemExecutionAdapter, execute_with_adapter};
+use super::execution::{
+    ExecutionReport, ExecutionStatus, SystemExecutionAdapter, execute_with_adapter,
+};
 use super::options::{
     SourceClass, derive_scoped_feature_slug_with_git, parse_deploy_arguments, resolve_source_scope,
     validate_pre_registry,
 };
 use super::plan::{Plan, PlanOptions, ThemeCheckMode, build_plan, format_command};
-use super::preflight::{ExecutionPreflightOptions, prepare_execution_with_runners};
+use super::preflight::{
+    ExecutionPreflightOptions, ExecutionPreflightPhase, prepare_execution_with_runners,
+};
 use super::runtime::{
     ArtifactOptions, ArtifactRole, ContentType, EvidenceEligibility, Run, RunStatus, Sensitivity,
 };
@@ -44,7 +48,7 @@ impl DeployError {
     pub fn with_exit_code(context: impl Into<String>, exit_code: Option<i32>) -> Self {
         Self {
             context: context.into(),
-            discovered_exit_code: exit_code.filter(|code| *code > 0),
+            discovered_exit_code: exit_code,
         }
     }
 
@@ -64,8 +68,8 @@ impl DeployError {
 
     pub const fn exit_code(&self) -> i32 {
         match self.discovered_exit_code {
-            Some(code) => code,
-            None => 1,
+            Some(code) if code > 0 => code,
+            Some(_) | None => 1,
         }
     }
 }
@@ -81,19 +85,92 @@ impl std::error::Error for DeployError {}
 #[derive(Debug)]
 pub struct DeployOutput {
     pub plan: Plan,
+    pub execution_report: Option<ExecutionReport>,
     pub trace: RuntimeTrace,
     pub machine_json: String,
     pub json_requested: bool,
-    pub finalization_error: Option<DeployError>,
+    pub result_error: Option<DeployError>,
 }
 
 struct EarlyFailure<'a> {
-    phase: &'a str,
+    phase: EarlyFailurePhase,
     store: &'a str,
     source_class: &'a str,
     deploy_branch: &'a str,
     source_inspection: Option<&'a SourceBranchGateInspection>,
     target_resolution: Option<&'a Resolution>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EarlyFailurePhase {
+    SourceBranchGate,
+    TargetRequestValidation,
+    TargetIdentityValidation,
+    TargetConnectedBranchValidation,
+    TargetResolution,
+    LiveSourceGate,
+    LiveTargetIdentityGate,
+    LiveConfirmationGate,
+    LiveThemeCheckGate,
+    ConnectedRepositoryIdentity,
+    DeployLineageParentResolution,
+    PlanValidation,
+}
+
+impl EarlyFailurePhase {
+    #[cfg(test)]
+    const ALL: [Self; 12] = [
+        Self::SourceBranchGate,
+        Self::TargetRequestValidation,
+        Self::TargetIdentityValidation,
+        Self::TargetConnectedBranchValidation,
+        Self::TargetResolution,
+        Self::LiveSourceGate,
+        Self::LiveTargetIdentityGate,
+        Self::LiveConfirmationGate,
+        Self::LiveThemeCheckGate,
+        Self::ConnectedRepositoryIdentity,
+        Self::DeployLineageParentResolution,
+        Self::PlanValidation,
+    ];
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::SourceBranchGate => "source-branch-gate",
+            Self::TargetRequestValidation => "target-request-validation",
+            Self::TargetIdentityValidation => "target-identity-validation",
+            Self::TargetConnectedBranchValidation => "target-connected-branch-validation",
+            Self::TargetResolution => "target-resolution",
+            Self::LiveSourceGate => "live-source-gate",
+            Self::LiveTargetIdentityGate => "live-target-identity-gate",
+            Self::LiveConfirmationGate => "live-confirmation-gate",
+            Self::LiveThemeCheckGate => "live-theme-check-gate",
+            Self::ConnectedRepositoryIdentity => "connected-repository-identity",
+            Self::DeployLineageParentResolution => "deploy-lineage-parent-resolution",
+            Self::PlanValidation => "plan-validation",
+        }
+    }
+
+    const fn from_preflight(value: ExecutionPreflightPhase) -> Self {
+        match value {
+            ExecutionPreflightPhase::TargetIdentityValidation => Self::TargetIdentityValidation,
+            ExecutionPreflightPhase::TargetConnectedBranchValidation => {
+                Self::TargetConnectedBranchValidation
+            }
+            ExecutionPreflightPhase::TargetResolution => Self::TargetResolution,
+            ExecutionPreflightPhase::LiveSourceGate => Self::LiveSourceGate,
+            ExecutionPreflightPhase::LiveTargetIdentityGate => Self::LiveTargetIdentityGate,
+            ExecutionPreflightPhase::LiveConfirmationGate => Self::LiveConfirmationGate,
+            ExecutionPreflightPhase::LiveThemeCheckGate => Self::LiveThemeCheckGate,
+            ExecutionPreflightPhase::ConnectedRepositoryIdentity => {
+                Self::ConnectedRepositoryIdentity
+            }
+            ExecutionPreflightPhase::DeployLineageParentResolution => {
+                Self::DeployLineageParentResolution
+            }
+            ExecutionPreflightPhase::PlanValidation => Self::PlanValidation,
+        }
+    }
 }
 
 pub fn run_deploy_arguments(arguments: Vec<OsString>) -> Result<DeployOutput, DeployError> {
@@ -140,7 +217,7 @@ pub fn run_deploy_arguments(arguments: Vec<OsString>) -> Result<DeployOutput, De
         return Err(finish_early_failure(
             &mut runtime,
             EarlyFailure {
-                phase: "source-branch-gate",
+                phase: EarlyFailurePhase::SourceBranchGate,
                 store: &selected.store.id,
                 source_class: scope.source_class.as_str(),
                 deploy_branch: &scope.deploy_branch,
@@ -172,7 +249,7 @@ pub fn run_deploy_arguments(arguments: Vec<OsString>) -> Result<DeployOutput, De
         finish_early_failure(
             &mut runtime,
             EarlyFailure {
-                phase: "target-request-validation",
+                phase: EarlyFailurePhase::TargetRequestValidation,
                 store: &selected.store.id,
                 source_class: scope.source_class.as_str(),
                 deploy_branch: &scope.deploy_branch,
@@ -213,7 +290,7 @@ pub fn run_deploy_arguments(arguments: Vec<OsString>) -> Result<DeployOutput, De
                 return Err(finish_early_failure(
                     &mut runtime,
                     EarlyFailure {
-                        phase: error.phase(),
+                        phase: EarlyFailurePhase::from_preflight(error.phase_kind()),
                         store: &selected.store.id,
                         source_class: scope.source_class.as_str(),
                         deploy_branch: &scope.deploy_branch,
@@ -255,7 +332,7 @@ pub fn run_deploy_arguments(arguments: Vec<OsString>) -> Result<DeployOutput, De
                     return Err(finish_early_failure(
                         &mut runtime,
                         EarlyFailure {
-                            phase: "plan-validation",
+                            phase: EarlyFailurePhase::PlanValidation,
                             store: &selected.store.id,
                             source_class: scope.source_class.as_str(),
                             deploy_branch: &scope.deploy_branch,
@@ -308,7 +385,7 @@ pub fn run_deploy_arguments(arguments: Vec<OsString>) -> Result<DeployOutput, De
             return Err(finish_early_failure(
                 &mut runtime,
                 EarlyFailure {
-                    phase: "plan-validation",
+                    phase: EarlyFailurePhase::PlanValidation,
                     store: &selected.store.id,
                     source_class: scope.source_class.as_str(),
                     deploy_branch: &scope.deploy_branch,
@@ -322,14 +399,16 @@ pub fn run_deploy_arguments(arguments: Vec<OsString>) -> Result<DeployOutput, De
     };
 
     if remote_write {
-        return Err(finish_execution_attempt(
+        return finish_execution_attempt(
             &mut runtime,
             &selected.store.id,
             plan,
-        ));
+            options.json,
+            runtime_claims,
+        );
     }
 
-    let (trace, finalization_error) = finish_runtime(
+    let (trace, machine_json, result_error) = finalize_machine_output(
         &mut runtime,
         CAPABILITY,
         &selected.store.id,
@@ -338,13 +417,13 @@ pub fn run_deploy_arguments(arguments: Vec<OsString>) -> Result<DeployOutput, De
         None,
         runtime_claims,
     );
-    let machine_json = encode_with_runtime(&plan, &trace).map_err(display_error)?;
     Ok(DeployOutput {
         plan,
+        execution_report: None,
         trace,
         machine_json,
         json_requested: options.json,
-        finalization_error,
+        result_error,
     })
 }
 
@@ -364,29 +443,65 @@ pub fn render_dry_human(output: &DeployOutput) -> String {
     rendered
 }
 
-fn finish_execution_attempt(runtime: &mut Run, store: &str, plan: Plan) -> DeployError {
+pub fn render_execution_human(output: &DeployOutput) -> String {
+    let Some(report) = output.execution_report.as_ref() else {
+        return render_dry_human(output);
+    };
+    let status = match report.status {
+        ExecutionStatus::Passed => "passed",
+        ExecutionStatus::Failed => "failed",
+        ExecutionStatus::Incomplete => "incomplete",
+    };
+    let mut rendered = format!(
+        "deploy execution for {}: status={} deploy_branch={}\n",
+        report.plan.store, status, report.plan.deploy_branch
+    );
+    if let Some(commit) = report.deploy_commit.as_deref() {
+        rendered.push_str(&format!("deploy commit: {commit}\n"));
+    }
+    if let Some(pushed_ref) = report.pushed_ref.as_deref() {
+        rendered.push_str(&format!("pushed ref: {pushed_ref}\n"));
+    }
+    rendered.push_str(&format!("runtime run: {}\n", output.trace.run_root));
+    rendered
+}
+
+fn finish_execution_attempt(
+    runtime: &mut Run,
+    store: &str,
+    plan: Plan,
+    json_requested: bool,
+    runtime_claims: Vec<String>,
+) -> Result<DeployOutput, DeployError> {
     let mut adapter = SystemExecutionAdapter::new(plan.project_root.clone());
     let outcome = execute_with_adapter(plan, &mut adapter);
     let operation_error = outcome
         .error
         .as_ref()
-        .map(|error| DeployError::with_exit_code(error.to_string(), Some(error.exit_code())))
-        .unwrap_or_else(|| {
-            DeployError::new(
-                "deploy-execution-state-invalid: execution returned no error without complete delivery handling",
-            )
-        });
-    let cannot_claim = outcome.report.cannot_claim.clone();
-    let (_, finalization_error) = finish_runtime(
+        .map(|error| DeployError::with_exit_code(error.to_string(), error.observed_exit_code()));
+    let cannot_claim = if outcome.report.cannot_claim.is_empty() {
+        runtime_claims
+    } else {
+        outcome.report.cannot_claim.clone()
+    };
+    let (trace, machine_json, result_error) = finalize_machine_output(
         runtime,
         CAPABILITY,
         store,
         REPORT_NAME,
         &outcome.report,
-        Some(&operation_error),
+        operation_error.as_ref(),
         cannot_claim,
     );
-    finalization_error.unwrap_or(operation_error)
+    let plan = outcome.report.plan.clone();
+    Ok(DeployOutput {
+        plan,
+        execution_report: Some(outcome.report),
+        trace,
+        machine_json,
+        json_requested,
+        result_error,
+    })
 }
 
 fn finish_early_failure(
@@ -410,7 +525,7 @@ fn finish_early_failure(
     );
     report.insert(
         "phase".to_owned(),
-        serde_json::Value::String(failure.phase.to_owned()),
+        serde_json::Value::String(failure.phase.as_str().to_owned()),
     );
     if let Some(source_inspection) = failure.source_inspection {
         report.insert(
@@ -448,6 +563,63 @@ fn finish_early_failure(
     finalization_error.unwrap_or_else(|| operation_error.clone())
 }
 
+trait FinalizerRuntime {
+    fn run_id(&self) -> &str;
+    fn relative_path(&self) -> &str;
+    fn validate_manifest_parity(&mut self) -> Result<(), DeployError>;
+    fn validate_artifacts(&mut self) -> Result<(), DeployError>;
+    fn write_report(&mut self, path: &str, body: &[u8]) -> Result<(), DeployError>;
+    fn finish(
+        &mut self,
+        status: RunStatus,
+        cannot_claim: Vec<String>,
+        error: Option<String>,
+    ) -> Result<(), DeployError>;
+}
+
+impl FinalizerRuntime for Run {
+    fn run_id(&self) -> &str {
+        Run::run_id(self)
+    }
+
+    fn relative_path(&self) -> &str {
+        Run::relative_path(self)
+    }
+
+    fn validate_manifest_parity(&mut self) -> Result<(), DeployError> {
+        Run::validate_manifest_parity(self).map_err(display_error)
+    }
+
+    fn validate_artifacts(&mut self) -> Result<(), DeployError> {
+        Run::validate_artifacts(self).map_err(display_error)
+    }
+
+    fn write_report(&mut self, path: &str, body: &[u8]) -> Result<(), DeployError> {
+        Run::write_artifact(
+            self,
+            path,
+            ArtifactOptions {
+                role: ArtifactRole::Report,
+                evidence_eligibility: EvidenceEligibility::FeatureEvidence,
+                sensitivity: Sensitivity::Passed,
+                content_type: ContentType::ApplicationJson,
+            },
+            body,
+        )
+        .map(|_| ())
+        .map_err(display_error)
+    }
+
+    fn finish(
+        &mut self,
+        status: RunStatus,
+        cannot_claim: Vec<String>,
+        error: Option<String>,
+    ) -> Result<(), DeployError> {
+        Run::finish(self, status, cannot_claim, error).map_err(display_error)
+    }
+}
+
 pub(crate) fn finish_runtime(
     runtime: &mut Run,
     capability: &str,
@@ -457,6 +629,30 @@ pub(crate) fn finish_runtime(
     operation_error: Option<&DeployError>,
     cannot_claim: Vec<String>,
 ) -> (RuntimeTrace, Option<DeployError>) {
+    finish_runtime_with(
+        runtime,
+        capability,
+        store,
+        report_name,
+        operation_error,
+        cannot_claim,
+        || encode_struct(report).map_err(display_error),
+    )
+}
+
+fn finish_runtime_with<R, Encode>(
+    runtime: &mut R,
+    capability: &str,
+    store: &str,
+    report_name: &str,
+    operation_error: Option<&DeployError>,
+    cannot_claim: Vec<String>,
+    encode: Encode,
+) -> (RuntimeTrace, Option<DeployError>)
+where
+    R: FinalizerRuntime,
+    Encode: FnOnce() -> Result<String, DeployError>,
+{
     let trace = RuntimeTrace {
         capability: capability.to_owned(),
         store: store.to_owned(),
@@ -474,7 +670,7 @@ pub(crate) fn finish_runtime(
     ] {
         if let Err(error) = validation {
             pre_failed = true;
-            result = Some(join_optional(result, error));
+            result = Some(join_optional_error(result, error));
         }
     }
     if pre_failed {
@@ -482,27 +678,12 @@ pub(crate) fn finish_runtime(
     }
 
     let report_path = format!("reports/{report_name}");
-    let write_result = encode_struct(report)
-        .map_err(display_error)
-        .and_then(|body| {
-            runtime
-                .write_artifact(
-                    &report_path,
-                    ArtifactOptions {
-                        role: ArtifactRole::Report,
-                        evidence_eligibility: EvidenceEligibility::FeatureEvidence,
-                        sensitivity: Sensitivity::Passed,
-                        content_type: ContentType::ApplicationJson,
-                    },
-                    body.as_bytes(),
-                )
-                .map(|_| ())
-                .map_err(display_error)
-        });
+    let write_result =
+        encode().and_then(|body| runtime.write_report(&report_path, body.as_bytes()));
     let mut write_or_post_failed = false;
     if let Err(error) = write_result {
         write_or_post_failed = true;
-        result = Some(join_optional(result, error));
+        result = Some(join_optional_error(result, error));
     }
     for validation in [
         runtime.validate_manifest_parity(),
@@ -510,7 +691,7 @@ pub(crate) fn finish_runtime(
     ] {
         if let Err(error) = validation {
             write_or_post_failed = true;
-            result = Some(join_optional(result, error));
+            result = Some(join_optional_error(result, error));
         }
     }
     if write_or_post_failed {
@@ -524,14 +705,14 @@ pub(crate) fn finish_runtime(
     };
     let error = operation_error.map(ToString::to_string);
     if let Err(finish_error) = runtime.finish(status, cannot_claim, error) {
-        result = Some(join_optional(result, finish_error));
+        result = Some(join_optional_error(result, finish_error));
     }
     for validation in [
         runtime.validate_manifest_parity(),
         runtime.validate_artifacts(),
     ] {
         if let Err(error) = validation {
-            result = Some(join_optional(result, error));
+            result = Some(join_optional_error(result, error));
         }
     }
     (trace, result)
@@ -539,6 +720,61 @@ pub(crate) fn finish_runtime(
 
 pub(crate) fn display_error(error: impl fmt::Display) -> DeployError {
     DeployError::new(error.to_string())
+}
+
+pub(crate) fn finalize_machine_output(
+    runtime: &mut Run,
+    capability: &str,
+    store: &str,
+    report_name: &str,
+    report: &impl Serialize,
+    operation_error: Option<&DeployError>,
+    cannot_claim: Vec<String>,
+) -> (RuntimeTrace, String, Option<DeployError>) {
+    finalize_machine_output_with(
+        || {
+            finish_runtime(
+                runtime,
+                capability,
+                store,
+                report_name,
+                report,
+                operation_error,
+                cannot_claim,
+            )
+        },
+        |trace| encode_with_runtime(report, trace).map_err(display_error),
+    )
+}
+
+fn finalize_machine_output_with<Finalize, Encode>(
+    finalize: Finalize,
+    encode: Encode,
+) -> (RuntimeTrace, String, Option<DeployError>)
+where
+    Finalize: FnOnce() -> (RuntimeTrace, Option<DeployError>),
+    Encode: FnOnce(&RuntimeTrace) -> Result<String, DeployError>,
+{
+    let (trace, result_error) = finalize();
+    let (machine_json, result_error) =
+        encode_after_finalization_with(result_error, || encode(&trace));
+    (trace, machine_json, result_error)
+}
+
+fn encode_after_finalization_with<Encode>(
+    result_error: Option<DeployError>,
+    encode: Encode,
+) -> (String, Option<DeployError>)
+where
+    Encode: FnOnce() -> Result<String, DeployError>,
+{
+    match encode() {
+        Ok(machine_json) => (machine_json, result_error),
+        Err(error) => (
+            String::new(),
+            Some(join_optional_error(result_error, error)),
+        ),
+    }
 }
 
 pub(crate) fn join_optional(existing: Option<DeployError>, next: impl fmt::Display) -> DeployError {
@@ -558,21 +794,624 @@ pub(crate) fn join_optional_error(existing: Option<DeployError>, next: DeployErr
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs;
+    use std::path::Path;
+    use std::path::PathBuf;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
+    use crate::deploy::runtime::{
+        RunOptions, RuntimeClock, RuntimeError, RuntimeInstant, RuntimeManifestWriter,
+    };
 
     #[test]
-    fn typed_join_uses_first_discoverable_positive_exit_code() {
+    fn early_failure_phase_domain_is_closed_and_exact() {
+        assert_eq!(
+            EarlyFailurePhase::ALL.map(EarlyFailurePhase::as_str),
+            [
+                "source-branch-gate",
+                "target-request-validation",
+                "target-identity-validation",
+                "target-connected-branch-validation",
+                "target-resolution",
+                "live-source-gate",
+                "live-target-identity-gate",
+                "live-confirmation-gate",
+                "live-theme-check-gate",
+                "connected-repository-identity",
+                "deploy-lineage-parent-resolution",
+                "plan-validation",
+            ]
+        );
+    }
+
+    #[test]
+    fn error_tree_uses_the_first_exit_code_implementer_in_depth_first_join_order() {
         let generic = DeployError::new("generic creator failure");
         let coded_23 = DeployError::with_exit_code("first child failure", Some(23));
         let coded_17 = DeployError::with_exit_code("second child failure", Some(17));
 
         let joined = join_optional_error(Some(generic), coded_23);
         assert_eq!(joined.exit_code(), 23);
-        let joined = join_optional_error(Some(joined), coded_17);
+        let joined = join_optional_error(Some(joined), coded_17.clone());
         assert_eq!(joined.exit_code(), 23);
         assert_eq!(
             join_optional(Some(joined), "finalizer failure").exit_code(),
             23
         );
+
+        let nonpositive = DeployError::with_exit_code("nonpositive child", Some(0));
+        let later_positive = DeployError::with_exit_code("later child", Some(23));
+        let joined = join_optional_error(Some(nonpositive), later_positive);
+        assert_eq!(joined.exit_code(), 1);
+
+        let negative = DeployError::with_exit_code("negative child", Some(-1));
+        let joined = join_optional_error(Some(negative), coded_17);
+        assert_eq!(joined.exit_code(), 1);
+
+        let wrapped_without_source = DeployError::new("typed target boundary");
+        assert_eq!(wrapped_without_source.exit_code(), 1);
+    }
+
+    #[derive(Default)]
+    struct FakeFinalizerRuntime {
+        calls: Rc<RefCell<Vec<String>>>,
+        failures: BTreeSet<String>,
+        coded_failures: BTreeMap<String, i32>,
+        manifest_calls: usize,
+        artifact_calls: usize,
+        finish_status: Option<RunStatus>,
+        finish_error: Option<String>,
+    }
+
+    impl FakeFinalizerRuntime {
+        fn new(calls: Rc<RefCell<Vec<String>>>, failures: &[&str]) -> Self {
+            Self {
+                calls,
+                failures: failures.iter().map(|value| (*value).to_owned()).collect(),
+                ..Self::default()
+            }
+        }
+
+        fn record(&self, call: String) -> Result<(), DeployError> {
+            self.calls.borrow_mut().push(call.clone());
+            if let Some(code) = self.coded_failures.get(&call) {
+                Err(DeployError::with_exit_code(
+                    format!("{call} coded failure"),
+                    Some(*code),
+                ))
+            } else if self.failures.contains(&call) {
+                Err(DeployError::new(format!("{call} injected failure")))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl FinalizerRuntime for FakeFinalizerRuntime {
+        fn run_id(&self) -> &str {
+            "finalizer-run"
+        }
+
+        fn relative_path(&self) -> &str {
+            ".runtime/deploy/alpha-store/finalizer-run"
+        }
+
+        fn validate_manifest_parity(&mut self) -> Result<(), DeployError> {
+            self.manifest_calls += 1;
+            self.record(format!("manifest-{}", self.manifest_calls))
+        }
+
+        fn validate_artifacts(&mut self) -> Result<(), DeployError> {
+            self.artifact_calls += 1;
+            self.record(format!("artifacts-{}", self.artifact_calls))
+        }
+
+        fn write_report(&mut self, path: &str, body: &[u8]) -> Result<(), DeployError> {
+            assert_eq!(path, "reports/deploy.json");
+            assert_eq!(body, b"{}\n");
+            self.record("write".to_owned())
+        }
+
+        fn finish(
+            &mut self,
+            status: RunStatus,
+            _cannot_claim: Vec<String>,
+            error: Option<String>,
+        ) -> Result<(), DeployError> {
+            self.finish_status = Some(status);
+            self.finish_error = error;
+            self.record("finish".to_owned())
+        }
+    }
+
+    fn exercise_finalizer(
+        failures: &[&str],
+        operation_error: Option<&DeployError>,
+    ) -> (Vec<String>, FakeFinalizerRuntime, Option<DeployError>) {
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let mut runtime = FakeFinalizerRuntime::new(Rc::clone(&calls), failures);
+        let encode_calls = Rc::clone(&calls);
+        let marshal_fails = failures.contains(&"marshal");
+        let (_, result) = finish_runtime_with(
+            &mut runtime,
+            "deploy",
+            "alpha-store",
+            "deploy.json",
+            operation_error,
+            vec!["fixture limitation".to_owned()],
+            move || {
+                encode_calls.borrow_mut().push("marshal".to_owned());
+                if marshal_fails {
+                    Err(DeployError::new("marshal injected failure"))
+                } else {
+                    Ok("{}\n".to_owned())
+                }
+            },
+        );
+        let calls = calls.borrow().clone();
+        (calls, runtime, result)
+    }
+
+    #[test]
+    fn finalizer_runs_the_exact_success_sequence_and_operation_error_does_not_short_circuit() {
+        let operation_error = DeployError::with_exit_code("operation failed", Some(23));
+        let (calls, runtime, result) = exercise_finalizer(&[], Some(&operation_error));
+
+        assert_eq!(
+            calls,
+            [
+                "manifest-1",
+                "artifacts-1",
+                "marshal",
+                "write",
+                "manifest-2",
+                "artifacts-2",
+                "finish",
+                "manifest-3",
+                "artifacts-3",
+            ]
+        );
+        assert_eq!(runtime.finish_status, Some(RunStatus::Failed));
+        assert_eq!(runtime.finish_error.as_deref(), Some("operation failed"));
+        assert_eq!(result.expect("operation result").exit_code(), 23);
+    }
+
+    #[test]
+    fn finalizer_short_circuits_only_at_the_frozen_integrity_gates() {
+        let cases = [
+            ("manifest-1", vec!["manifest-1", "artifacts-1"]),
+            ("artifacts-1", vec!["manifest-1", "artifacts-1"]),
+            (
+                "marshal",
+                vec![
+                    "manifest-1",
+                    "artifacts-1",
+                    "marshal",
+                    "manifest-2",
+                    "artifacts-2",
+                ],
+            ),
+            (
+                "write",
+                vec![
+                    "manifest-1",
+                    "artifacts-1",
+                    "marshal",
+                    "write",
+                    "manifest-2",
+                    "artifacts-2",
+                ],
+            ),
+            (
+                "manifest-2",
+                vec![
+                    "manifest-1",
+                    "artifacts-1",
+                    "marshal",
+                    "write",
+                    "manifest-2",
+                    "artifacts-2",
+                ],
+            ),
+            (
+                "artifacts-2",
+                vec![
+                    "manifest-1",
+                    "artifacts-1",
+                    "marshal",
+                    "write",
+                    "manifest-2",
+                    "artifacts-2",
+                ],
+            ),
+        ];
+
+        for (failure, expected) in cases {
+            let (calls, runtime, result) = exercise_finalizer(&[failure], None);
+            assert_eq!(calls, expected, "failure point {failure}");
+            assert_eq!(runtime.finish_status, None, "failure point {failure}");
+            assert!(result.is_some(), "failure point {failure}");
+        }
+    }
+
+    #[test]
+    fn finish_and_final_validation_errors_never_skip_both_final_validations() {
+        for failure in ["finish", "manifest-3", "artifacts-3"] {
+            let (calls, runtime, result) = exercise_finalizer(&[failure], None);
+            assert_eq!(
+                calls,
+                [
+                    "manifest-1",
+                    "artifacts-1",
+                    "marshal",
+                    "write",
+                    "manifest-2",
+                    "artifacts-2",
+                    "finish",
+                    "manifest-3",
+                    "artifacts-3",
+                ],
+                "failure point {failure}"
+            );
+            assert_eq!(runtime.finish_status, Some(RunStatus::Succeeded));
+            assert!(result.is_some(), "failure point {failure}");
+        }
+    }
+
+    #[test]
+    fn machine_encoding_is_attempted_after_finalizer_failure_without_preempting_its_exit_tree() {
+        let attempted = Rc::new(RefCell::new(false));
+        let marker = Rc::clone(&attempted);
+        let finalizer_error = DeployError::with_exit_code("operation then finalizer", Some(23));
+        let (machine_json, result_error) =
+            encode_after_finalization_with(Some(finalizer_error), move || {
+                *marker.borrow_mut() = true;
+                Err(DeployError::with_exit_code("encoding failed", Some(17)))
+            });
+
+        assert!(*attempted.borrow());
+        assert!(machine_json.is_empty());
+        assert_eq!(result_error.expect("joined result").exit_code(), 23);
+    }
+
+    #[test]
+    fn finalizer_join_preserves_a_later_code_only_when_no_earlier_implementer_exists() {
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let mut runtime = FakeFinalizerRuntime::new(Rc::clone(&calls), &[]);
+        runtime.coded_failures.insert("finish".to_owned(), 17);
+        let generic_operation = DeployError::new("generic operation failure");
+        let (_, result) = finish_runtime_with(
+            &mut runtime,
+            "deploy",
+            "alpha-store",
+            "deploy.json",
+            Some(&generic_operation),
+            Vec::new(),
+            || Ok("{}\n".to_owned()),
+        );
+        assert_eq!(result.expect("joined finalizer error").exit_code(), 17);
+
+        let mut runtime = FakeFinalizerRuntime::new(Rc::new(RefCell::new(Vec::new())), &[]);
+        runtime.coded_failures.insert("finish".to_owned(), 17);
+        let nonpositive_operation = DeployError::with_exit_code("cancelled operation", Some(0));
+        let (_, result) = finish_runtime_with(
+            &mut runtime,
+            "deploy",
+            "alpha-store",
+            "deploy.json",
+            Some(&nonpositive_operation),
+            Vec::new(),
+            || Ok("{}\n".to_owned()),
+        );
+        assert_eq!(
+            result.expect("first nonpositive implementer").exit_code(),
+            1
+        );
+    }
+
+    fn runtime_options(root: PathBuf, run_id: &str) -> RunOptions {
+        RunOptions {
+            root,
+            capability: "deploy".to_owned(),
+            store_id: "alpha-store".to_owned(),
+            run_id: run_id.to_owned(),
+            source_commit: "a".repeat(40),
+            source_worktree_dirty: false,
+            source_detached: false,
+            remote_write: false,
+        }
+    }
+
+    fn runtime_project() -> (tempfile::TempDir, PathBuf) {
+        let temporary = tempfile::tempdir().expect("create runtime finalizer fixture");
+        let root = temporary.path().join("project");
+        fs::create_dir(&root).expect("create runtime project root");
+        fs::copy(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/minimal-project/stores-config.yaml"),
+            root.join("stores-config.yaml"),
+        )
+        .expect("copy neutral store registry");
+        (temporary, root)
+    }
+
+    #[test]
+    fn real_finalizer_precheck_and_write_failure_residue_remain_nonterminal() {
+        let (_temporary, root) = runtime_project();
+        let mut precheck = Run::create(runtime_options(root.clone(), "precheck-residue"))
+            .expect("create precheck runtime");
+        fs::write(precheck.manifest_path(), b"{}\n").expect("corrupt disk manifest");
+        let (_, error) = finish_runtime(
+            &mut precheck,
+            "deploy",
+            "alpha-store",
+            "deploy.json",
+            &serde_json::json!({"status": "failed"}),
+            None,
+            Vec::new(),
+        );
+        assert!(error.is_some());
+        assert_eq!(precheck.status(), "planned");
+        assert!(!precheck.path().join("reports/deploy.json").exists());
+
+        let mut collision = Run::create(runtime_options(root, "write-residue"))
+            .expect("create write-collision runtime");
+        fs::create_dir(collision.path().join("reports")).expect("create report directory");
+        fs::write(collision.path().join("reports/deploy.json"), b"occupant\n")
+            .expect("write report collision");
+        let (_, error) = finish_runtime(
+            &mut collision,
+            "deploy",
+            "alpha-store",
+            "deploy.json",
+            &serde_json::json!({"status": "failed"}),
+            None,
+            Vec::new(),
+        );
+        assert!(error.is_some());
+        assert_eq!(collision.status(), "planned");
+        assert!(collision.artifacts().is_empty());
+        assert_eq!(
+            fs::read(collision.path().join("reports/deploy.json")).expect("read occupant"),
+            b"occupant\n"
+        );
+    }
+
+    struct FailAtFinishClock {
+        calls: usize,
+    }
+
+    impl RuntimeClock for FailAtFinishClock {
+        fn now(&mut self) -> Result<RuntimeInstant, String> {
+            self.calls += 1;
+            if self.calls == 1 {
+                RuntimeInstant::from_unix(1_700_000_000, 0)
+            } else {
+                Err("synthetic finish clock failure".to_owned())
+            }
+        }
+    }
+
+    #[test]
+    fn real_finish_failure_keeps_registered_report_and_nonterminal_manifest() {
+        let (_temporary, root) = runtime_project();
+        let mut runtime = Run::create_with_clock(
+            runtime_options(root, "finish-residue"),
+            Box::new(FailAtFinishClock { calls: 0 }),
+        )
+        .expect("create finish-failure runtime");
+        let (_, error) = finish_runtime(
+            &mut runtime,
+            "deploy",
+            "alpha-store",
+            "deploy.json",
+            &serde_json::json!({"status": "passed"}),
+            None,
+            vec!["fixture limitation".to_owned()],
+        );
+
+        assert!(
+            error
+                .as_ref()
+                .is_some_and(|error| error.to_string().contains("finish clock failure"))
+        );
+        assert_eq!(runtime.status(), "executing");
+        assert_eq!(runtime.artifacts().len(), 1);
+        assert_eq!(runtime.artifacts()[0].path(), "reports/deploy.json");
+        assert!(runtime.path().join("reports/deploy.json").is_file());
+        let disk: serde_json::Value = serde_json::from_slice(
+            &fs::read(runtime.manifest_path()).expect("read nonterminal manifest"),
+        )
+        .expect("decode nonterminal manifest");
+        assert_eq!(disk["status"], "executing");
+        assert_eq!(disk["artifacts"].as_array().unwrap().len(), 1);
+    }
+
+    struct FixedClock;
+
+    impl RuntimeClock for FixedClock {
+        fn now(&mut self) -> Result<RuntimeInstant, String> {
+            RuntimeInstant::from_unix(1_700_000_000, 0)
+        }
+    }
+
+    struct FailNthManifestWriter {
+        calls: Arc<AtomicUsize>,
+        fail_at: usize,
+    }
+
+    impl RuntimeManifestWriter for FailNthManifestWriter {
+        fn write(&self, target: &Path, bytes: &[u8]) -> Result<(), RuntimeError> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if call == self.fail_at {
+                return Err(RuntimeError::new("synthetic finish manifest write failure"));
+            }
+            fs::write(target, bytes)
+                .map_err(|error| RuntimeError::new(format!("fixture manifest write: {error}")))
+        }
+    }
+
+    #[test]
+    fn real_finish_manifest_write_failure_keeps_terminal_memory_and_old_executing_disk() {
+        let (_temporary, root) = runtime_project();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut runtime = Run::create_with_clock_and_manifest_writer(
+            runtime_options(root, "finish-write-residue"),
+            Box::new(FixedClock),
+            Box::new(FailNthManifestWriter {
+                calls: Arc::clone(&calls),
+                fail_at: 3,
+            }),
+        )
+        .expect("create manifest-write fixture runtime");
+
+        let (_, error) = finish_runtime(
+            &mut runtime,
+            "deploy",
+            "alpha-store",
+            "deploy.json",
+            &serde_json::json!({"status": "passed"}),
+            None,
+            vec!["fixture limitation".to_owned()],
+        );
+
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert!(
+            error
+                .as_ref()
+                .is_some_and(|error| error.to_string().contains("manifest write failure"))
+        );
+        assert_eq!(runtime.status(), "succeeded");
+        assert_eq!(runtime.artifacts().len(), 1);
+        assert!(runtime.path().join("reports/deploy.json").is_file());
+        let disk: serde_json::Value = serde_json::from_slice(
+            &fs::read(runtime.manifest_path()).expect("read old disk manifest"),
+        )
+        .expect("decode old disk manifest");
+        assert_eq!(disk["status"], "executing");
+        assert!(disk["completed_at"].is_null());
+        assert_eq!(disk["artifacts"].as_array().unwrap().len(), 1);
+    }
+
+    #[derive(Clone, Copy)]
+    enum ArtifactMutationGate {
+        Post,
+        Final,
+    }
+
+    struct RealRuntimeArtifactMutation {
+        run: Run,
+        artifact_validation_calls: usize,
+        gate: ArtifactMutationGate,
+    }
+
+    impl RealRuntimeArtifactMutation {
+        fn should_mutate(&self) -> bool {
+            matches!(
+                (self.gate, self.artifact_validation_calls),
+                (ArtifactMutationGate::Post, 2) | (ArtifactMutationGate::Final, 3)
+            )
+        }
+    }
+
+    impl FinalizerRuntime for RealRuntimeArtifactMutation {
+        fn run_id(&self) -> &str {
+            self.run.run_id()
+        }
+
+        fn relative_path(&self) -> &str {
+            self.run.relative_path()
+        }
+
+        fn validate_manifest_parity(&mut self) -> Result<(), DeployError> {
+            self.run.validate_manifest_parity().map_err(display_error)
+        }
+
+        fn validate_artifacts(&mut self) -> Result<(), DeployError> {
+            self.artifact_validation_calls += 1;
+            if self.should_mutate() {
+                fs::write(self.run.path().join("reports/deploy.json"), b"mutated\n")
+                    .expect("mutate registered report");
+            }
+            self.run.validate_artifacts().map_err(display_error)
+        }
+
+        fn write_report(&mut self, path: &str, body: &[u8]) -> Result<(), DeployError> {
+            self.run
+                .write_artifact(
+                    path,
+                    ArtifactOptions {
+                        role: ArtifactRole::Report,
+                        evidence_eligibility: EvidenceEligibility::FeatureEvidence,
+                        sensitivity: Sensitivity::Passed,
+                        content_type: ContentType::ApplicationJson,
+                    },
+                    body,
+                )
+                .map(|_| ())
+                .map_err(display_error)
+        }
+
+        fn finish(
+            &mut self,
+            status: RunStatus,
+            cannot_claim: Vec<String>,
+            error: Option<String>,
+        ) -> Result<(), DeployError> {
+            self.run
+                .finish(status, cannot_claim, error)
+                .map_err(display_error)
+        }
+    }
+
+    #[test]
+    fn real_post_and_final_integrity_failures_leave_the_frozen_filesystem_residue() {
+        for (gate, run_id, expected_status) in [
+            (ArtifactMutationGate::Post, "post-residue", "executing"),
+            (ArtifactMutationGate::Final, "final-residue", "succeeded"),
+        ] {
+            let (_temporary, root) = runtime_project();
+            let run = Run::create(runtime_options(root, run_id)).expect("create residue runtime");
+            let mut runtime = RealRuntimeArtifactMutation {
+                run,
+                artifact_validation_calls: 0,
+                gate,
+            };
+
+            let (_, error) = finish_runtime_with(
+                &mut runtime,
+                "deploy",
+                "alpha-store",
+                "deploy.json",
+                None,
+                vec!["fixture limitation".to_owned()],
+                || Ok("{}\n".to_owned()),
+            );
+
+            assert!(
+                error
+                    .as_ref()
+                    .is_some_and(|error| error.to_string().contains("artifact identity mismatch")),
+                "gate {run_id}"
+            );
+            assert_eq!(runtime.run.status(), expected_status, "gate {run_id}");
+            assert_eq!(runtime.run.artifacts().len(), 1, "gate {run_id}");
+            let disk: serde_json::Value = serde_json::from_slice(
+                &fs::read(runtime.run.manifest_path()).expect("read residue manifest"),
+            )
+            .expect("decode residue manifest");
+            assert_eq!(disk["status"], expected_status, "gate {run_id}");
+            assert_eq!(disk["artifacts"].as_array().unwrap().len(), 1);
+            assert_eq!(
+                fs::read(runtime.run.path().join("reports/deploy.json"))
+                    .expect("read mutated report"),
+                b"mutated\n"
+            );
+        }
     }
 }

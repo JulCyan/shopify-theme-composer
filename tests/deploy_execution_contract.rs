@@ -1323,6 +1323,155 @@ fn push_runs_source_target_artifact_prechecks_and_accepts_only_typed_success() {
     assert!(!encoded.contains("untrusted push summary"));
 }
 
+fn complete_delivery_adapter(
+    final_step: Option<(ExecutionStepResult, Option<ExecutionError>)>,
+) -> FakeAdapter {
+    let artifact = artifact_report();
+    let lineage = lineage_report();
+    let deploy_commit = lineage
+        .deploy_commit
+        .clone()
+        .expect("synthetic lineage deploy commit");
+    let pushed_ref = "origin/deploy/main/store/default".to_owned();
+    let push_report = PushSuccessReport {
+        deploy_commit,
+        deploy_content_changed: true,
+        deploy_delta_path_count: 1,
+        deploy_delta_paths: vec!["layout/theme.liquid".to_owned()],
+        deploy_delta_paths_withheld: false,
+        push_result: PushResultKind::Updated,
+        remote_sha: "d".repeat(40),
+        pushed_ref: pushed_ref.clone(),
+    };
+    let mut steps = VecDeque::from([
+        (
+            ExecutionStepResult {
+                artifact_report: Some(artifact.clone()),
+                evidence: Some(artifact_evidence(&artifact)),
+                ..ExecutionStepResult::default()
+            },
+            None,
+        ),
+        (
+            ExecutionStepResult {
+                lineage_report: Some(lineage),
+                ..ExecutionStepResult::default()
+            },
+            None,
+        ),
+        (
+            ExecutionStepResult {
+                push_report: Some(push_report),
+                pushed_ref: Some(pushed_ref),
+                ..ExecutionStepResult::default()
+            },
+            None,
+        ),
+        (
+            ExecutionStepResult {
+                summary: "Shopify readback passed".to_owned(),
+                evidence: Some(serde_json::json!({"status": "passed"})),
+                readback: Some(serde_json::json!({
+                    "status": "passed",
+                    "verified_paths": ["layout/theme.liquid"],
+                })),
+                ..ExecutionStepResult::default()
+            },
+            None,
+        ),
+    ]);
+    if let Some(final_step) = final_step {
+        steps.push_back(final_step);
+    }
+    FakeAdapter {
+        events: Vec::new(),
+        source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_B.to_owned())]),
+        validation: Some(Ok(())),
+        source_revalidations: VecDeque::from([Ok(()), Ok(())]),
+        artifact_validations: VecDeque::from([Ok(()), Ok(()), Ok(()), Ok(())]),
+        steps,
+    }
+}
+
+#[test]
+fn full_delivery_status_matrix_requires_commit_push_and_passed_readback() {
+    let mut adapter = complete_delivery_adapter(None);
+    let configured = plan(vec![
+        step(StepId::Artifact, false),
+        step(StepId::ArtifactLineageMerge, false),
+        step(StepId::Push, true),
+        step(StepId::Readback, true),
+    ]);
+
+    let outcome = execute_with_adapter(configured, &mut adapter);
+
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.report.status, ExecutionStatus::Passed);
+    assert_eq!(
+        outcome.report.deployment_status,
+        DeploymentStatus::ReadbackVerified
+    );
+    assert_eq!(
+        outcome.report.theme_check_status,
+        ThemeCheckStatus::NotRequested
+    );
+    assert_eq!(
+        outcome.report.readback.as_ref().unwrap()["status"],
+        "passed"
+    );
+    assert!(!outcome.report.plan.publish_invoked);
+    assert!(
+        outcome
+            .report
+            .steps
+            .iter()
+            .all(|step| step.status == Some(StepStatus::Passed))
+    );
+}
+
+#[test]
+fn post_theme_check_failure_keeps_readback_fact_but_marks_delivery_incomplete() {
+    let mut adapter = complete_delivery_adapter(Some((
+        ExecutionStepResult {
+            summary: "Theme Check failed during ratchet".to_owned(),
+            ..ExecutionStepResult::default()
+        },
+        Some(ExecutionError::with_exit_code(
+            "synthetic post Theme Check failure",
+            Some(23),
+        )),
+    )));
+    let mut configured = plan(vec![
+        step(StepId::Artifact, false),
+        step(StepId::ArtifactLineageMerge, false),
+        step(StepId::Push, true),
+        step(StepId::Readback, true),
+        step(StepId::ThemeCheck, false),
+    ]);
+    configured.theme_check_mode = ThemeCheckMode::Post;
+
+    let outcome = execute_with_adapter(configured, &mut adapter);
+
+    assert_eq!(
+        outcome.error.as_ref().map(ExecutionError::exit_code),
+        Some(23)
+    );
+    assert_eq!(outcome.report.status, ExecutionStatus::Incomplete);
+    assert_eq!(
+        outcome.report.deployment_status,
+        DeploymentStatus::ReadbackVerified
+    );
+    assert_eq!(outcome.report.theme_check_status, ThemeCheckStatus::Failed);
+    assert_eq!(
+        outcome.report.readback.as_ref().unwrap()["status"],
+        "passed"
+    );
+    assert_eq!(
+        outcome.report.steps.last().unwrap().status,
+        Some(StepStatus::Failed)
+    );
+}
+
 #[test]
 fn ambiguous_push_with_confirmed_remote_is_incomplete_but_preserves_pushed_fact() {
     let artifact = artifact_report();

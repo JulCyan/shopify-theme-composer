@@ -27,12 +27,12 @@ use crate::evidence::{
     EvaluationEvidence, Finding, PatchEvidence, ThemeIdentity, evaluation_to_compact_json,
 };
 
-use super::encoding::{RuntimeTrace, encode_with_runtime};
+use super::encoding::RuntimeTrace;
 use super::options::{
     DeployOptionError, ParsedFlagToken, bool_value, parse_flag_token, scalar_value, string_value,
 };
 use super::orchestrate::{
-    DeployError, display_error, finish_runtime, join_optional, join_optional_error,
+    DeployError, display_error, finalize_machine_output, join_optional, join_optional_error,
 };
 use super::runtime::{
     ArtifactOptions, ArtifactRole, ContentType, EvidenceEligibility, Run, Sensitivity,
@@ -589,7 +589,7 @@ where
     if let Some(stability_error) = validate_source_stable(&arguments.root, &runtime) {
         operation_error = Some(join_optional_error(operation_error, stability_error));
     }
-    let (trace, result_error) = finish_runtime(
+    let (trace, machine_json, result_error) = finalize_machine_output(
         &mut runtime,
         CAPABILITY,
         &arguments.store,
@@ -598,7 +598,6 @@ where
         operation_error.as_ref(),
         cannot_claim,
     );
-    let machine_json = encode_with_runtime(&report, &trace).map_err(display_error)?;
     Ok(DeployArtifactOutput {
         report,
         trace,

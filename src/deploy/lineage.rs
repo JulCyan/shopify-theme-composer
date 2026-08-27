@@ -15,11 +15,11 @@ use sha2::{Digest, Sha256};
 use crate::composition::tree::{TreeKind, freeze_tree};
 
 use super::artifact::{DeployArtifactReport, read_evidence, validate_report};
-use super::encoding::{RuntimeTrace, encode_with_runtime};
+use super::encoding::RuntimeTrace;
 use super::options::{
     DeployOptionError, ParsedFlagToken, bool_value, parse_flag_token, scalar_value, string_value,
 };
-use super::orchestrate::{DeployError, display_error, finish_runtime, join_optional_error};
+use super::orchestrate::{DeployError, display_error, finalize_machine_output};
 use super::runtime::{Run, replace_lone_surrogate_escapes};
 use super::source::{BeginRunOptions, begin_runtime, with_runtime_path_limitation};
 use super::unicode15::{equal_fold_ascii_key, is_space, trim_space};
@@ -740,7 +740,7 @@ pub fn run_deploy_lineage_arguments(
     let cannot_claim = with_runtime_path_limitation(begun.provenance.cannot_claim);
     let mut boundary = ProductionDirectLineageBoundary::default();
     let operation = execute_direct_lineage(&arguments, &mut boundary);
-    let (trace, mut result_error) = finish_runtime(
+    let (trace, machine_json, result_error) = finalize_machine_output(
         &mut runtime,
         CAPABILITY,
         &arguments.store,
@@ -749,13 +749,6 @@ pub fn run_deploy_lineage_arguments(
         operation.error.as_ref(),
         cannot_claim,
     );
-    let machine_json = match encode_with_runtime(&operation.report, &trace) {
-        Ok(machine_json) => machine_json,
-        Err(error) => {
-            result_error = Some(join_optional_error(result_error, display_error(error)));
-            String::new()
-        }
-    };
     Ok(DeployLineageOutput {
         report: operation.report,
         trace,

@@ -13,7 +13,7 @@ use crate::composition::plan::{
 };
 use crate::deploy::artifact::{render_deploy_plan_human, run_deploy_plan_arguments};
 use crate::deploy::lineage::{render_deploy_lineage_human, run_deploy_lineage_arguments};
-use crate::deploy::orchestrate::{render_dry_human, run_deploy_arguments};
+use crate::deploy::orchestrate::{render_dry_human, render_execution_human, run_deploy_arguments};
 #[cfg(not(unix))]
 use crate::dev::DevError;
 #[cfg(unix)]
@@ -209,7 +209,11 @@ fn run_deploy(arguments: Vec<OsString>, stdout: &mut impl Write, stderr: &mut im
                 output.machine_json.as_str()
             } else {
                 // Keep the owned human rendering alive through the write below.
-                let human = render_dry_human(&output);
+                let human = if output.execution_report.is_some() {
+                    render_execution_human(&output)
+                } else {
+                    render_dry_human(&output)
+                };
                 if let Err(error) = stdout
                     .write_all(human.as_bytes())
                     .and_then(|()| stdout.flush())
@@ -217,7 +221,7 @@ fn run_deploy(arguments: Vec<OsString>, stdout: &mut impl Write, stderr: &mut im
                     let _ = writeln!(stderr, "error: deploy-output-failed: {error}");
                     return 1;
                 }
-                if let Some(error) = output.finalization_error {
+                if let Some(error) = output.result_error {
                     let _ = writeln!(stderr, "error: {error}");
                     return error.exit_code();
                 }
@@ -230,7 +234,7 @@ fn run_deploy(arguments: Vec<OsString>, stdout: &mut impl Write, stderr: &mut im
                 let _ = writeln!(stderr, "error: deploy-output-failed: {error}");
                 return 1;
             }
-            if let Some(error) = output.finalization_error {
+            if let Some(error) = output.result_error {
                 let _ = writeln!(stderr, "error: {error}");
                 return error.exit_code();
             }

@@ -50,14 +50,45 @@ impl fmt::Debug for ExecutionPreparation {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExecutionPreflightError {
-    phase: &'static str,
+    phase: ExecutionPreflightPhase,
     context: String,
     discovered_exit_code: Option<i32>,
     target_resolution: Option<Resolution>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ExecutionPreflightPhase {
+    TargetIdentityValidation,
+    TargetConnectedBranchValidation,
+    TargetResolution,
+    LiveSourceGate,
+    LiveTargetIdentityGate,
+    LiveConfirmationGate,
+    LiveThemeCheckGate,
+    ConnectedRepositoryIdentity,
+    DeployLineageParentResolution,
+    PlanValidation,
+}
+
+impl ExecutionPreflightPhase {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::TargetIdentityValidation => "target-identity-validation",
+            Self::TargetConnectedBranchValidation => "target-connected-branch-validation",
+            Self::TargetResolution => "target-resolution",
+            Self::LiveSourceGate => "live-source-gate",
+            Self::LiveTargetIdentityGate => "live-target-identity-gate",
+            Self::LiveConfirmationGate => "live-confirmation-gate",
+            Self::LiveThemeCheckGate => "live-theme-check-gate",
+            Self::ConnectedRepositoryIdentity => "connected-repository-identity",
+            Self::DeployLineageParentResolution => "deploy-lineage-parent-resolution",
+            Self::PlanValidation => "plan-validation",
+        }
+    }
+}
+
 impl ExecutionPreflightError {
-    fn new(phase: &'static str, context: impl Into<String>) -> Self {
+    fn new(phase: ExecutionPreflightPhase, context: impl Into<String>) -> Self {
         Self {
             phase,
             context: context.into(),
@@ -66,7 +97,10 @@ impl ExecutionPreflightError {
         }
     }
 
-    fn from_connected(phase: &'static str, error: super::connected::ConnectedError) -> Self {
+    fn from_connected(
+        phase: ExecutionPreflightPhase,
+        error: super::connected::ConnectedError,
+    ) -> Self {
         Self {
             phase,
             context: error.to_string(),
@@ -76,6 +110,10 @@ impl ExecutionPreflightError {
     }
 
     pub const fn phase(&self) -> &'static str {
+        self.phase.as_str()
+    }
+
+    pub(crate) const fn phase_kind(&self) -> ExecutionPreflightPhase {
         self.phase
     }
 
@@ -109,13 +147,13 @@ where
         && trim_space(options.target_theme_name).is_empty()
     {
         return Err(ExecutionPreflightError::new(
-            "target-identity-validation",
+            ExecutionPreflightPhase::TargetIdentityValidation,
             "real deploy requires --target-theme-id or --target-theme-name",
         ));
     }
     if trim_space(options.target_connected_branch).is_empty() {
         return Err(ExecutionPreflightError::new(
-            "target-connected-branch-validation",
+            ExecutionPreflightPhase::TargetConnectedBranchValidation,
             "real deploy requires --target-connected-branch",
         ));
     }
@@ -129,7 +167,7 @@ where
     let Some(target) = target.filter(|_| target_resolution.status == ResolutionStatus::Resolved)
     else {
         let mut error = ExecutionPreflightError::new(
-            "target-resolution",
+            ExecutionPreflightPhase::TargetResolution,
             format!(
                 "target resolution failed: {}; inspect the declared Shopify target and retry",
                 target_resolution.summary
@@ -143,26 +181,26 @@ where
     let theme_check_mode = if live {
         if options.source_class == "dev" {
             return Err(ExecutionPreflightError::new(
-                "live-source-gate",
+                ExecutionPreflightPhase::LiveSourceGate,
                 "dev source cannot target Live",
             ));
         }
         if trim_space(options.target_theme_id) != target.theme_id {
             return Err(ExecutionPreflightError::new(
-                "live-target-identity-gate",
+                ExecutionPreflightPhase::LiveTargetIdentityGate,
                 "Live target requires the exact resolved --target-theme-id; inspect the target and retry",
             ));
         }
         if trim_space(options.confirm_live) != target.theme_id {
             return Err(ExecutionPreflightError::new(
-                "live-confirmation-gate",
+                ExecutionPreflightPhase::LiveConfirmationGate,
                 "Live target requires --confirm-live to equal the exact resolved theme ID",
             ));
         }
         if options.theme_check_mode_explicit {
             if trim_space(options.theme_check_mode) != "pre" {
                 return Err(ExecutionPreflightError::new(
-                    "live-theme-check-gate",
+                    ExecutionPreflightPhase::LiveThemeCheckGate,
                     "Live target requires --theme-check-mode pre",
                 ));
             }
@@ -173,7 +211,7 @@ where
     } else {
         if !trim_space(options.confirm_live).is_empty() {
             return Err(ExecutionPreflightError::new(
-                "live-confirmation-gate",
+                ExecutionPreflightPhase::LiveConfirmationGate,
                 "--confirm-live is only valid for a Live target",
             ));
         }
@@ -186,7 +224,10 @@ where
         connected_runner,
     )
     .map_err(|error| {
-        ExecutionPreflightError::from_connected("connected-repository-identity", error)
+        ExecutionPreflightError::from_connected(
+            ExecutionPreflightPhase::ConnectedRepositoryIdentity,
+            error,
+        )
     })?;
     let head = inspect_connected_head_with_runner(
         options.project_root,
@@ -195,14 +236,18 @@ where
         connected_runner,
     )
     .map_err(|error| {
-        ExecutionPreflightError::from_connected("deploy-lineage-parent-resolution", error)
+        ExecutionPreflightError::from_connected(
+            ExecutionPreflightPhase::DeployLineageParentResolution,
+            error,
+        )
     })?;
 
     let theme_check_mode = if live {
         theme_check_mode
     } else {
-        ThemeCheckMode::parse(options.theme_check_mode)
-            .map_err(|error| ExecutionPreflightError::new("plan-validation", error.to_string()))?
+        ThemeCheckMode::parse(options.theme_check_mode).map_err(|error| {
+            ExecutionPreflightError::new(ExecutionPreflightPhase::PlanValidation, error.to_string())
+        })?
     };
     Ok(ExecutionPreparation {
         target_resolution,

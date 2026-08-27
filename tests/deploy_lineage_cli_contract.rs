@@ -221,6 +221,50 @@ fn early_evidence_failure_still_finalizes_failed_lineage_json_with_raw_empty_rea
 }
 
 #[test]
+fn lineage_production_entrypoint_encodes_merged_json_after_real_finalizer_precheck_failure() {
+    let sandbox = Sandbox::new();
+    let tools = sandbox._temp.path().join("lineage-finalizer-tools");
+    fs::create_dir(&tools).expect("create lineage finalizer fake tools");
+    let fake = tools.join("git");
+    fs::write(
+        &fake,
+        "#!/bin/sh\n/usr/bin/git \"$@\"\nstatus=$?\nif [ -f \"${FAULT_MANIFEST:-}\" ]; then printf '{}\\n' > \"$FAULT_MANIFEST\"; fi\nexit $status\n",
+    )
+    .expect("write lineage finalizer Git wrapper");
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755))
+        .expect("make lineage finalizer Git executable");
+    let mut path = tools.as_os_str().to_owned();
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    let manifest_path = sandbox.runtime_root().join("run-manifest.json");
+    let output = sandbox
+        .command(true)
+        .env("PATH", path)
+        .env("FAULT_MANIFEST", &manifest_path)
+        .output()
+        .expect("run lineage finalizer failure");
+
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8(output.stdout).expect("UTF-8 lineage merged stdout");
+    let stderr = String::from_utf8(output.stderr).expect("UTF-8 lineage finalizer stderr");
+    let merged: serde_json::Value = serde_json::from_str(&stdout).expect("lineage merged JSON");
+    assert_eq!(merged["capability"], "deploy-lineage");
+    assert_eq!(merged["run_id"], RUN_ID);
+    assert!(merged["outcome"].is_string());
+    assert!(stderr.contains("runtime manifest parity mismatch"));
+    assert!(
+        !sandbox
+            .runtime_root()
+            .join("reports/deploy-lineage.json")
+            .exists()
+    );
+    assert_eq!(
+        fs::read(manifest_path).expect("read corrupt lineage manifest"),
+        b"{}\n"
+    );
+}
+
+#[test]
 fn whitespace_run_id_creates_auto_runtime_then_fails_raw_second_load_without_lineage_mutation() {
     let sandbox = Sandbox::new();
     let output = sandbox

@@ -119,15 +119,19 @@ impl ExecutionError {
     pub fn with_exit_code(context: impl Into<String>, exit_code: Option<i32>) -> Self {
         Self {
             context: context.into(),
-            discovered_exit_code: exit_code.filter(|code| *code > 0),
+            discovered_exit_code: exit_code,
         }
     }
 
     pub const fn exit_code(&self) -> i32 {
         match self.discovered_exit_code {
-            Some(code) => code,
-            None => 1,
+            Some(code) if code > 0 => code,
+            Some(_) | None => 1,
         }
+    }
+
+    pub const fn observed_exit_code(&self) -> Option<i32> {
+        self.discovered_exit_code
     }
 }
 
