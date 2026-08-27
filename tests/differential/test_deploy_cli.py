@@ -347,6 +347,12 @@ THEME_CHECK_CONSISTENCY_STOP_REASON = (
 )
 THEME_CHECK_IDENTITY_ERROR = "Shopify CLI identity changed during Theme Check"
 THEME_CHECK_IDENTITY_STOP_REASON = "theme-check failed: " + THEME_CHECK_IDENTITY_ERROR
+THEME_CHECK_IDENTITY_PROCESS_ERROR = (
+    "Shopify CLI version child failed; inspect Shopify CLI locally and retry"
+)
+THEME_CHECK_IDENTITY_PROCESS_STOP_REASON = (
+    "theme-check failed: " + THEME_CHECK_IDENTITY_PROCESS_ERROR
+)
 THEME_CHECK_CONFIG_DRIFT_ERROR = "Theme Check config changed during validation"
 THEME_CHECK_CONFIG_DRIFT_STOP_REASON = (
     "theme-check failed: " + THEME_CHECK_CONFIG_DRIFT_ERROR
@@ -1730,6 +1736,27 @@ class DeployCliDifferentialTests(unittest.TestCase):
             expected_version_children=2,
         )
 
+    def test_post_theme_check_initial_identity_child_failure_preserves_readback_in_both(
+        self,
+    ) -> None:
+        for sandbox in (self.rust, self.reference):
+            sandbox.environment["COMPOSER_DEPLOY_SHOPIFY_FAIL_CALLS"] = "4"
+        self._assert_post_theme_check_validation_failure_in_both(
+            scenario="",
+            run_id="deploy-cli-post-theme-check-initial-identity-child-failure-differential",
+            failure_phase="cli-identity",
+            process_category="nonzero",
+            expected_exit_status=23,
+            expected_returncode=23,
+            expected_children=133,
+            expected_theme_check_children=0,
+            neutral_claims=NEUTRAL_POST_THEME_CHECK_FAILURE_CLAIMS,
+            expected_summaries=POST_THEME_CHECK_CLI_IDENTITY_FAILURE_SUMMARIES,
+            expected_error=THEME_CHECK_IDENTITY_PROCESS_ERROR,
+            expected_stop_reason=THEME_CHECK_IDENTITY_PROCESS_STOP_REASON,
+            raw_payload=b"synthetic-credential-sentinel",
+        )
+
     def test_post_theme_check_config_drift_preserves_readback_in_both(self) -> None:
         self._assert_post_theme_check_validation_failure_in_both(
             scenario="config-drift",
@@ -1760,6 +1787,8 @@ class DeployCliDifferentialTests(unittest.TestCase):
         expected_stop_reason: str,
         raw_payload: bytes,
         process_category: str | None = "validation",
+        expected_exit_status: int | None = None,
+        expected_returncode: int = 1,
         expected_version_children: int = 1,
         expected_git_children: int = 129,
     ) -> None:
@@ -1781,10 +1810,15 @@ class DeployCliDifferentialTests(unittest.TestCase):
             json_output=True,
             extra_arguments=["--theme-check-mode", "post"],
         )
-        self.assertEqual((rust.returncode, reference.returncode), (1, 1))
+        self.assertEqual(
+            (rust.returncode, reference.returncode),
+            (expected_returncode, expected_returncode),
+        )
         safe_evidence = {"failure_phase": failure_phase}
         if process_category is not None:
             safe_evidence["process_category"] = process_category
+        if expected_exit_status is not None:
+            safe_evidence["exit_status"] = expected_exit_status
         assert_safe_equal(
             self,
             normalize_post_theme_check_failure_report(
@@ -2741,6 +2775,27 @@ class DeployCliDifferentialTests(unittest.TestCase):
             expected_version_children=2,
         )
 
+    def test_pre_theme_check_initial_identity_child_failure_stops_remote_write_in_both(
+        self,
+    ) -> None:
+        for sandbox in (self.rust, self.reference):
+            sandbox.environment["COMPOSER_DEPLOY_SHOPIFY_FAIL_CALLS"] = "2"
+        self._assert_pre_theme_check_validation_failure_in_both(
+            scenario="",
+            run_id="deploy-cli-pre-theme-check-initial-identity-child-failure-differential",
+            failure_phase="cli-identity",
+            process_category="nonzero",
+            expected_exit_status=23,
+            expected_returncode=23,
+            expected_children=111,
+            expected_theme_check_children=0,
+            neutral_claims=NEUTRAL_PRE_THEME_CHECK_FAILURE_CLAIMS,
+            expected_summaries=PRE_THEME_CHECK_CLI_IDENTITY_FAILURE_SUMMARIES,
+            expected_error=THEME_CHECK_IDENTITY_PROCESS_ERROR,
+            expected_stop_reason=THEME_CHECK_IDENTITY_PROCESS_STOP_REASON,
+            raw_payload=b"synthetic-credential-sentinel",
+        )
+
     def test_pre_theme_check_config_drift_stops_remote_write_in_both(self) -> None:
         self._assert_pre_theme_check_validation_failure_in_both(
             scenario="config-drift",
@@ -2771,6 +2826,8 @@ class DeployCliDifferentialTests(unittest.TestCase):
         expected_stop_reason: str,
         raw_payload: bytes,
         process_category: str | None = "validation",
+        expected_exit_status: int | None = None,
+        expected_returncode: int = 1,
         expected_version_children: int = 1,
         expected_git_children: int = 109,
     ) -> None:
@@ -2792,10 +2849,15 @@ class DeployCliDifferentialTests(unittest.TestCase):
             json_output=True,
             extra_arguments=["--theme-check-mode", "pre"],
         )
-        self.assertEqual((rust.returncode, reference.returncode), (1, 1))
+        self.assertEqual(
+            (rust.returncode, reference.returncode),
+            (expected_returncode, expected_returncode),
+        )
         safe_evidence = {"failure_phase": failure_phase}
         if process_category is not None:
             safe_evidence["process_category"] = process_category
+        if expected_exit_status is not None:
+            safe_evidence["exit_status"] = expected_exit_status
         assert_safe_equal(
             self,
             normalize_pre_theme_check_failure_report(

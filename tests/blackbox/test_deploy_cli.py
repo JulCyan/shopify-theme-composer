@@ -991,6 +991,25 @@ class DeployBlackBoxTests(unittest.TestCase):
             expected_version_children=2,
         )
 
+    def test_post_theme_check_initial_identity_child_failure_preserves_readback(self) -> None:
+        self.sandbox.environment["COMPOSER_DEPLOY_SHOPIFY_FAIL_CALLS"] = "4"
+        self._assert_post_theme_check_validation_failure(
+            scenario="",
+            run_id="python-post-theme-check-initial-identity-child-failure",
+            failure_phase="cli-identity",
+            process_category="nonzero",
+            expected_exit_status=23,
+            expected_returncode=23,
+            expected_children=133,
+            expected_shopify_children=4,
+            expected_outputs=[],
+            expected_claims=POST_THEME_CHECK_FAILURE_CLAIMS,
+            raw_payload=b"synthetic-credential-sentinel",
+            expected_error=(
+                "Shopify CLI version child failed; inspect Shopify CLI locally and retry"
+            ),
+        )
+
     def test_post_theme_check_config_drift_preserves_verified_readback(self) -> None:
         self._assert_post_theme_check_validation_failure(
             scenario="config-drift",
@@ -1019,6 +1038,8 @@ class DeployBlackBoxTests(unittest.TestCase):
         raw_payload: bytes,
         expected_error: str,
         process_category: str | None = "validation",
+        expected_exit_status: int | None = None,
+        expected_returncode: int = 1,
         expected_version_children: int = 1,
         expected_git_children: int = 129,
     ) -> None:
@@ -1033,7 +1054,7 @@ class DeployBlackBoxTests(unittest.TestCase):
             extra_arguments=["--theme-check-mode", "post"],
         )
 
-        self.assertEqual(completed.returncode, 1)
+        self.assertEqual(completed.returncode, expected_returncode)
         report = self.sandbox.report(run_id)
         self.assertEqual(report["status"], "incomplete")
         self.assertEqual(report["deployment_status"], "readback_verified")
@@ -1049,6 +1070,8 @@ class DeployBlackBoxTests(unittest.TestCase):
         expected_evidence = {"failure_phase": failure_phase}
         if process_category is not None:
             expected_evidence["process_category"] = process_category
+        if expected_exit_status is not None:
+            expected_evidence["exit_status"] = expected_exit_status
         self.assertEqual(theme_check["evidence"], expected_evidence)
         self.assertEqual(report["cannot_claim"], expected_claims)
         self.assertNotIn(raw_payload, completed.stdout.encode())
@@ -1503,6 +1526,25 @@ class DeployBlackBoxTests(unittest.TestCase):
             expected_version_children=2,
         )
 
+    def test_pre_theme_check_initial_identity_child_failure_stops_remote_write(self) -> None:
+        self.sandbox.environment["COMPOSER_DEPLOY_SHOPIFY_FAIL_CALLS"] = "2"
+        self._assert_pre_theme_check_validation_failure(
+            scenario="",
+            run_id="python-pre-theme-check-initial-identity-child-failure",
+            failure_phase="cli-identity",
+            process_category="nonzero",
+            expected_exit_status=23,
+            expected_returncode=23,
+            expected_children=111,
+            expected_shopify_children=2,
+            expected_outputs=[],
+            expected_claims=PRE_THEME_CHECK_FAILURE_CLAIMS,
+            raw_payload=b"synthetic-credential-sentinel",
+            expected_error=(
+                "Shopify CLI version child failed; inspect Shopify CLI locally and retry"
+            ),
+        )
+
     def test_pre_theme_check_config_drift_stops_before_remote_write(self) -> None:
         self._assert_pre_theme_check_validation_failure(
             scenario="config-drift",
@@ -1531,6 +1573,8 @@ class DeployBlackBoxTests(unittest.TestCase):
         raw_payload: bytes,
         expected_error: str,
         process_category: str | None = "validation",
+        expected_exit_status: int | None = None,
+        expected_returncode: int = 1,
         expected_version_children: int = 1,
         expected_git_children: int = 109,
     ) -> None:
@@ -1545,7 +1589,7 @@ class DeployBlackBoxTests(unittest.TestCase):
             extra_arguments=["--theme-check-mode", "pre"],
         )
 
-        self.assertEqual(completed.returncode, 1)
+        self.assertEqual(completed.returncode, expected_returncode)
         report = self.sandbox.report(run_id)
         self.assertEqual(report["status"], "failed")
         self.assertEqual(report["deployment_status"], "not_started")
@@ -1561,6 +1605,8 @@ class DeployBlackBoxTests(unittest.TestCase):
         expected_evidence = {"failure_phase": failure_phase}
         if process_category is not None:
             expected_evidence["process_category"] = process_category
+        if expected_exit_status is not None:
+            expected_evidence["exit_status"] = expected_exit_status
         self.assertEqual(theme_check["evidence"], expected_evidence)
         self.assertEqual(report["cannot_claim"], expected_claims)
         self.assertNotIn(raw_payload, completed.stdout.encode())
