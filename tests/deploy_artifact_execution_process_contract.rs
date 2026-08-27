@@ -67,6 +67,22 @@ impl ExecutionProcessRunner for RecordingProcessRunner {
     }
 }
 
+#[derive(Default)]
+struct RecordedArtifactThenSystemRunner {
+    calls: Vec<ExecutionProcessCall>,
+}
+
+impl ExecutionProcessRunner for RecordedArtifactThenSystemRunner {
+    fn run(&mut self, call: ExecutionProcessCall) -> ExecutionProcessOutput {
+        self.calls.push(call.clone());
+        if self.calls.len() == 1 {
+            ExecutionProcessOutput::success(b"ignored artifact child output\n".to_vec())
+        } else {
+            SystemExecutionProcessRunner.run(call)
+        }
+    }
+}
+
 #[test]
 fn system_process_runner_uses_structured_args_project_cwd_null_stdin_and_combined_capture() {
     let temporary = tempfile::tempdir().expect("create process fixture");
@@ -377,6 +393,75 @@ fn lineage_success_consumes_runtime_and_revalidates_governed_commits() {
     assert_eq!(evidence["readback_paths_withheld"], false);
     let encoded = serde_json::to_string(&result.evidence).expect("encode lineage evidence");
     assert!(!encoded.contains("ignored lineage child output"));
+}
+
+#[test]
+fn lineage_source_binding_rejects_only_after_child_creates_local_residue() {
+    let run_id = "late-lineage-source-binding";
+    let (_temporary, root, mut plan) = produced_artifact_fixture(run_id);
+    let source_a = plan
+        .source_branch_gate
+        .as_ref()
+        .and_then(|gate| gate.head.clone())
+        .expect("frozen source A");
+    let source_tree = git_stdout(&root, &["rev-parse", "HEAD^{tree}"]);
+    let source_b = git_stdout(
+        &root,
+        &[
+            "commit-tree",
+            &source_tree,
+            "-p",
+            &source_a,
+            "-m",
+            "synthetic alternate source",
+        ],
+    );
+    assert_ne!(source_b, source_a);
+    rewrite_manifest(&root, run_id, |manifest| {
+        manifest["source_commit"] = serde_json::json!(source_b);
+    });
+
+    let connected = root.parent().expect("fixture parent").join("connected");
+    copy_tree(&root.join("dist/alpha-store"), &connected);
+    fs::write(
+        connected.join("layout/theme.liquid"),
+        b"synthetic older connected theme\n",
+    )
+    .expect("write older connected theme");
+    let parent = initialize_connected_git(&connected, &plan.deploy_branch, &source_a);
+    plan.connected_root = connected.to_string_lossy().into_owned();
+    plan.deploy_ref = parent.clone();
+    plan.remote_deploy_ref = parent.clone();
+    plan.connected_head_before = parent.clone();
+    let lineage = lineage_step(&plan);
+    let mut adapter = SystemExecutionAdapter::with_runners(
+        root.clone(),
+        NoGitRunner,
+        RecordedArtifactThenSystemRunner::default(),
+    );
+    let (artifact, artifact_error) = adapter.run_step(&plan.steps[0], &plan);
+    assert_eq!(artifact_error, None);
+    assert!(artifact.artifact_report.is_some());
+    assert_eq!(git_stdout(&connected, &["rev-parse", "HEAD"]), parent);
+
+    let (result, error) = adapter.run_step(&lineage, &plan);
+
+    assert_lineage_internal_failure((result, error), "report-binding", "validation", &source_b);
+    assert_eq!(adapter.process_runner().calls.len(), 2);
+    assert_eq!(
+        adapter.process_runner().calls[1]
+            .command
+            .iter()
+            .map(|argument| argument.to_string_lossy())
+            .collect::<Vec<_>>(),
+        lineage.command
+    );
+    assert_ne!(git_stdout(&connected, &["rev-parse", "HEAD"]), parent);
+    let report: serde_json::Value = serde_json::from_slice(
+        &fs::read(lineage_report_path(&root, run_id)).expect("read residual lineage report"),
+    )
+    .expect("decode residual lineage report");
+    assert_eq!(report["source_commit"], source_b);
 }
 
 #[test]
