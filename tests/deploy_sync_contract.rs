@@ -59,6 +59,21 @@ fn evidence_keys(value: &serde_json::Value) -> Vec<&str> {
 }
 
 #[test]
+fn local_head_failure_does_not_claim_that_a_connected_network_child_started() {
+    let mut git = runner(vec![failed(23, TAINT.as_bytes())]);
+
+    let (result, error) = synchronize_connected_branch_with_runner(
+        Path::new("/synthetic/connected"),
+        BRANCH,
+        &mut git,
+    );
+
+    assert!(error.is_some());
+    assert!(!result.network_child_attempted);
+    assert_eq!(git.calls.len(), 1);
+}
+
+#[test]
 fn successful_sync_freezes_l0_d0_m0_and_uses_exact_noninteractive_pull_contract() {
     let root = PathBuf::from("/synthetic/connected");
     let mut git = runner(vec![
@@ -78,6 +93,7 @@ fn successful_sync_freezes_l0_d0_m0_and_uses_exact_noninteractive_pull_contract(
     assert_eq!(result.connected_head_before, L0);
     assert_eq!(result.remote_deploy_ref, D0);
     assert_eq!(result.deploy_ref, M0);
+    assert!(result.network_child_attempted);
     assert_eq!(
         result.summary,
         "Connected deploy branch synchronization completed (merge)"

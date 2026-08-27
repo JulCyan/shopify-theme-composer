@@ -42,6 +42,8 @@ use super::unicode15::trim_space;
 
 const REPORT_STAGE: &str = "Shopify Theme Composer deploy execution";
 const UNAVAILABLE_COMMIT: &str = "<unavailable-or-noncanonical>";
+const CONNECTED_ORIGIN_SAMPLE_LIMITATION: &str =
+    "connected origin identity samples do not bind subsequent Git network children";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -145,6 +147,7 @@ pub struct ExecutionStepResult {
     pub readback_paths: Vec<String>,
     pub pushed_ref: Option<String>,
     pub readback: Option<serde_json::Value>,
+    pub connected_network_attempted: bool,
 }
 
 pub trait ExecutionAdapter {
@@ -681,6 +684,7 @@ where
                     connected_head_before: nonempty(result.connected_head_before),
                     remote_deploy_ref: nonempty(result.remote_deploy_ref),
                     deploy_ref: nonempty(result.deploy_ref),
+                    connected_network_attempted: result.network_child_attempted,
                     ..ExecutionStepResult::default()
                 },
                 error.map(|error| {
@@ -1536,6 +1540,16 @@ pub fn execute_with_adapter<Adapter: ExecutionAdapter>(
             }
         }
         let (mut result, error) = adapter.run_step(&step, &plan);
+        if result.connected_network_attempted
+            && !report
+                .cannot_claim
+                .iter()
+                .any(|claim| claim == CONNECTED_ORIGIN_SAMPLE_LIMITATION)
+        {
+            report
+                .cannot_claim
+                .push(CONNECTED_ORIGIN_SAMPLE_LIMITATION.to_owned());
+        }
         if let Some(error) = error {
             if step.id == StepId::Push {
                 result.evidence = Some(project_push_failure_evidence(result.evidence.as_ref()));
@@ -1548,7 +1562,8 @@ pub fn execute_with_adapter<Adapter: ExecutionAdapter>(
                     }
                     report.readback = Some(readback);
                 }
-                report.cannot_claim = failed_readback_cannot_claim(result.evidence.as_ref());
+                report.cannot_claim =
+                    failed_readback_cannot_claim(result.evidence.as_ref(), &report.cannot_claim);
             }
             if step.id == StepId::Push
                 && confirmed_ambiguous_push(
@@ -2077,7 +2092,10 @@ fn project_readback_failure_evidence(evidence: Option<&serde_json::Value>) -> se
     serde_json::Value::Object(projected)
 }
 
-fn failed_readback_cannot_claim(evidence: Option<&serde_json::Value>) -> Vec<String> {
+fn failed_readback_cannot_claim(
+    evidence: Option<&serde_json::Value>,
+    prior: &[String],
+) -> Vec<String> {
     const PUBLISH: &str = "Shopify theme publish has not been executed";
     const ROLLOUT: &str = "all configured store rollouts have not been completed";
     const BINDING: &str =
@@ -2093,10 +2111,17 @@ fn failed_readback_cannot_claim(evidence: Option<&serde_json::Value>) -> Vec<Str
     } else {
         "Shopify Connector readback has not been completed"
     };
-    [first, PUBLISH, ROLLOUT, BINDING, FINALIZATION, RUNTIME_ROOT]
+    let mut claims = [first, PUBLISH, ROLLOUT, BINDING, FINALIZATION, RUNTIME_ROOT]
         .into_iter()
         .map(str::to_owned)
-        .collect()
+        .collect::<Vec<_>>();
+    if prior
+        .iter()
+        .any(|claim| claim == CONNECTED_ORIGIN_SAMPLE_LIMITATION)
+    {
+        claims.push(CONNECTED_ORIGIN_SAMPLE_LIMITATION.to_owned());
+    }
+    claims
 }
 
 fn project_artifact_evidence(evidence: Option<&serde_json::Value>) -> serde_json::Value {
@@ -2288,5 +2313,32 @@ fn update_step_flag(steps: &mut [Step], id: StepId, flag: &str, value: &str) {
             current.clear();
             current.push_str(value);
         }
+    }
+}
+
+#[cfg(test)]
+mod cannot_claim_contract_tests {
+    use super::*;
+
+    #[test]
+    fn readback_failure_reducer_retains_the_connected_network_sample_limitation_once() {
+        let prior = vec![
+            CONNECTED_ORIGIN_SAMPLE_LIMITATION.to_owned(),
+            CONNECTED_ORIGIN_SAMPLE_LIMITATION.to_owned(),
+        ];
+
+        let claims = failed_readback_cannot_claim(None, &prior);
+
+        assert_eq!(
+            claims
+                .iter()
+                .filter(|claim| claim.as_str() == CONNECTED_ORIGIN_SAMPLE_LIMITATION)
+                .count(),
+            1
+        );
+        assert_eq!(
+            claims.last().map(String::as_str),
+            Some(CONNECTED_ORIGIN_SAMPLE_LIMITATION)
+        );
     }
 }

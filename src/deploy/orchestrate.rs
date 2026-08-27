@@ -270,7 +270,7 @@ pub fn run_deploy_arguments(arguments: Vec<OsString>) -> Result<DeployOutput, De
             (
                 theme_check_mode,
                 options.connected_root.clone(),
-                String::new(),
+                Vec::new(),
                 Vec::new(),
                 String::new(),
                 None,

@@ -7,8 +7,9 @@ use shopify_theme_composer::deploy::connected::{
 };
 use shopify_theme_composer::deploy::encoding::encode_struct;
 use shopify_theme_composer::deploy::execution::{
-    DeploymentStatus, ExecutionAdapter, ExecutionError, ExecutionStatus, ExecutionStepResult,
-    SystemExecutionAdapter, ThemeCheckStatus, execute_with_adapter, new_execution_report,
+    DeploymentStatus, ExecutionAdapter, ExecutionError, ExecutionProcessContext, ExecutionStatus,
+    ExecutionStepResult, SystemExecutionAdapter, SystemExecutionProcessRunner, ThemeCheckStatus,
+    execute_with_adapter, new_execution_report,
 };
 use shopify_theme_composer::deploy::lineage::{LineageOutcome, LineageReport};
 use shopify_theme_composer::deploy::plan::{Plan, Step, StepId, StepStatus, ThemeCheckMode};
@@ -152,8 +153,8 @@ fn plan(steps: Vec<Step>) -> Plan {
         deploy_branch: "deploy/main/store/default".to_owned(),
         dist_root: "/synthetic/project/dist/alpha-store".to_owned(),
         connected_root: "/synthetic/connected".to_owned(),
-        connected_origin: "ssh://synthetic@example.invalid/theme.git".to_owned(),
-        connected_push_urls: vec!["ssh://synthetic@example.invalid/theme.git".to_owned()],
+        connected_origin: b"ssh://synthetic@example.invalid/theme.git".to_vec(),
+        connected_push_urls: vec![b"ssh://synthetic@example.invalid/theme.git".to_vec()],
         theme_check_mode: ThemeCheckMode::None,
         theme_check_config_path: "/synthetic/project/config/theme-check.deploy.yml".to_owned(),
         requested_target: requested.clone(),
@@ -381,6 +382,50 @@ fn ordinary_step_failure_preserves_result_evidence_summary_exit_and_serial_stop_
         }))
     );
     assert_eq!(outcome.report.source_commit_after, SHA_B);
+}
+
+#[test]
+fn attempted_connected_network_child_appends_the_origin_sample_limitation_once() {
+    const LIMITATION: &str =
+        "connected origin identity samples do not bind subsequent Git network children";
+    for initially_present in [false, true] {
+        let mut configured = plan(vec![step(StepId::DeployBranchSync, false)]);
+        if initially_present {
+            configured.cannot_claim.push(LIMITATION.to_owned());
+        }
+        let mut adapter = FakeAdapter {
+            events: Vec::new(),
+            source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_B.to_owned())]),
+            validation: Some(Ok(())),
+            source_revalidations: VecDeque::new(),
+            artifact_validations: VecDeque::new(),
+            steps: VecDeque::from([(
+                ExecutionStepResult {
+                    summary: "step deploy-branch-sync failed during pull".to_owned(),
+                    evidence: Some(serde_json::json!({
+                        "failure_phase": "pull",
+                        "process_category": "nonzero"
+                    })),
+                    connected_network_attempted: true,
+                    ..ExecutionStepResult::default()
+                },
+                Some(ExecutionError::new("native sync failed")),
+            )]),
+        };
+
+        let outcome = execute_with_adapter(configured, &mut adapter);
+
+        assert_eq!(
+            outcome
+                .report
+                .cannot_claim
+                .iter()
+                .filter(|claim| claim.as_str() == LIMITATION)
+                .count(),
+            1,
+            "initially_present={initially_present}"
+        );
+    }
 }
 
 #[test]
@@ -1111,8 +1156,8 @@ fn system_execution_adapter_runs_connected_sync_then_stops_on_artifact_start_fai
             Ok(format!("\u{205f}{SHA_A}\u{3000}").into_bytes()),
             Ok(configured.deploy_branch.as_bytes().to_vec()),
             Ok(Vec::new()),
-            Ok(url.as_bytes().to_vec()),
-            Ok(url.as_bytes().to_vec()),
+            Ok(url.clone()),
+            Ok(url),
             Ok(SHA_B.as_bytes().to_vec()),
         ]),
         sync_calls: Vec::new(),
@@ -1172,6 +1217,9 @@ fn system_execution_adapter_runs_connected_sync_then_stops_on_artifact_start_fai
     assert_eq!(outcome.report.plan.remote_deploy_ref, SHA_A);
     assert_eq!(outcome.report.plan.deploy_ref, SHA_A);
     assert_eq!(outcome.report.deployment_status, DeploymentStatus::Failed);
+    assert!(outcome.report.cannot_claim.iter().any(|claim| {
+        claim == "connected origin identity samples do not bind subsequent Git network children"
+    }));
     assert_eq!(
         outcome.report.steps[1].evidence,
         Some(serde_json::json!({
@@ -1200,19 +1248,90 @@ fn system_validation_stops_target_and_declared_branch_mismatches_before_connecte
 
     let mut unresolved = plan(Vec::new());
     unresolved.target = None;
-    assert!(adapter.validate_execution(&unresolved).is_err());
+    assert!(
+        adapter
+            .validate_execution(&unresolved)
+            .expect_err("resolved target gate")
+            .to_string()
+            .contains("resolved Shopify target")
+    );
     let mut request_mismatch = plan(Vec::new());
     request_mismatch.requested_target.expected_connected_branch =
         "deploy/main/store/other".to_owned();
-    assert!(adapter.validate_execution(&request_mismatch).is_err());
+    assert!(
+        adapter
+            .validate_execution(&request_mismatch)
+            .expect_err("requested branch gate")
+            .to_string()
+            .contains("declared Shopify connector branch")
+    );
     let mut target_mismatch = plan(Vec::new());
     target_mismatch
         .target
         .as_mut()
         .expect("target")
         .connected_branch = "deploy/main/store/other".to_owned();
-    assert!(adapter.validate_execution(&target_mismatch).is_err());
+    assert!(
+        adapter
+            .validate_execution(&target_mismatch)
+            .expect_err("target branch gate")
+            .to_string()
+            .contains("resolved Shopify target connector branch")
+    );
+    let mut sentinel = plan(Vec::new());
+    sentinel.connected_root = "<connected-root>".to_owned();
+    assert!(
+        adapter
+            .validate_execution(&sentinel)
+            .expect_err("connected root sentinel gate")
+            .to_string()
+            .contains("connected-root-required")
+    );
     assert!(adapter.runner().calls.is_empty());
+}
+
+#[test]
+fn system_validation_connected_children_ignore_the_cancelled_executor_context() {
+    let temporary = tempfile::tempdir().expect("create validation context fixture");
+    let project = temporary.path().join("project");
+    let connected = temporary.path().join("connected");
+    std::fs::create_dir(&project).expect("create project root");
+    std::fs::create_dir(&connected).expect("create connected root");
+    let mut configured = plan(Vec::new());
+    configured.project_root = project.clone();
+    configured.connected_root = connected.to_string_lossy().into_owned();
+    let url = configured.connected_origin.clone();
+    let runner = GitRunner {
+        calls: Vec::new(),
+        outputs: VecDeque::from([
+            Ok(configured.deploy_branch.as_bytes().to_vec()),
+            Ok(Vec::new()),
+            Ok(url.clone()),
+            Ok(url),
+        ]),
+        sync_calls: Vec::new(),
+        sync_outputs: VecDeque::new(),
+    };
+    let context = ExecutionProcessContext::background();
+    context.cancel();
+    let mut adapter = SystemExecutionAdapter::with_runners_and_context(
+        project,
+        runner,
+        SystemExecutionProcessRunner,
+        context,
+    );
+
+    adapter
+        .validate_execution(&configured)
+        .expect("ValidateExecution keeps its source Background context exception");
+    assert_eq!(adapter.runner().calls.len(), 4);
+    assert!(
+        adapter
+            .runner()
+            .calls
+            .iter()
+            .all(|call| call.family == ConnectedGitFamily::CombinedOutput)
+    );
 }
 
 #[test]

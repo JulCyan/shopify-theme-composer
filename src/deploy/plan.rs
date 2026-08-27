@@ -128,8 +128,8 @@ pub struct PlanOptions {
     pub deploy_branch: String,
     pub dist_root: PathBuf,
     pub connected_root: PathBuf,
-    pub connected_origin: String,
-    pub connected_push_urls: Vec<String>,
+    pub connected_origin: Vec<u8>,
+    pub connected_push_urls: Vec<Vec<u8>>,
     pub deploy_ref: String,
     pub remote_write: bool,
     pub requires_confirm: bool,
@@ -156,9 +156,9 @@ pub struct Plan {
     pub dist_root: String,
     pub connected_root: String,
     #[serde(skip)]
-    pub connected_origin: String,
+    pub connected_origin: Vec<u8>,
     #[serde(skip)]
-    pub connected_push_urls: Vec<String>,
+    pub connected_push_urls: Vec<Vec<u8>>,
     pub theme_check_mode: ThemeCheckMode,
     pub theme_check_config_path: String,
     pub requested_target: RequestedTarget,

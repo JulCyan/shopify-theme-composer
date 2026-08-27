@@ -6,7 +6,7 @@ use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use super::unicode15::trim_space;
+use super::unicode15::{trim_space, trim_space_bytes};
 
 const GIT_EXECUTABLE: &str = "git";
 const CONNECTED_ROOT_SENTINEL: &str = "<connected-root>";
@@ -86,8 +86,8 @@ impl ConnectedGitRunner for SystemConnectedGitRunner {
 
 #[derive(Clone, Eq, PartialEq)]
 pub struct ConnectedRemoteIdentity {
-    pub fetch_url: String,
-    pub push_urls: Vec<String>,
+    pub fetch_url: Vec<u8>,
+    pub push_urls: Vec<Vec<u8>>,
 }
 
 impl fmt::Debug for ConnectedRemoteIdentity {
@@ -265,7 +265,7 @@ fn inspect_connected_head_at_root_with_runner<Runner: ConnectedGitRunner>(
     runner: &mut Runner,
 ) -> Result<String, ConnectedError> {
     inspect_readiness(root, branch, runner)?;
-    let head = run_trimmed(
+    let head = run_trimmed_bytes(
         runner,
         root,
         ConnectedGitFamily::StdoutOutput,
@@ -277,7 +277,7 @@ fn inspect_connected_head_at_root_with_runner<Runner: ConnectedGitRunner>(
             "connected-head-invalid: connected repository HEAD is not a full lowercase commit; verify the connected repository and retry",
         ));
     }
-    Ok(head)
+    Ok(String::from_utf8(head).expect("validated commit identity is ASCII"))
 }
 
 pub fn validate_connected_execution(
@@ -329,7 +329,7 @@ pub fn validate_connected_execution_with_runner<Runner: ConnectedGitRunner>(
         ));
     }
     inspect_readiness(&root, branch, runner)?;
-    if trim_space(&frozen_identity.fetch_url).is_empty() {
+    if trim_space_bytes(&frozen_identity.fetch_url).is_empty() {
         return Err(ConnectedError::new(
             "connected-origin-required: connected repository origin identity is required before deploy execution",
         ));
@@ -390,7 +390,7 @@ fn inspect_remote_identity<Runner: ConnectedGitRunner>(
     root: &Path,
     runner: &mut Runner,
 ) -> Result<ConnectedRemoteIdentity, ConnectedError> {
-    let fetch_url = run_trimmed(
+    let fetch_url = run_trimmed_bytes(
         runner,
         root,
         ConnectedGitFamily::CombinedOutput,
@@ -403,7 +403,7 @@ fn inspect_remote_identity<Runner: ConnectedGitRunner>(
         ));
     }
 
-    let push_output = run_trimmed(
+    let push_output = run_trimmed_bytes(
         runner,
         root,
         ConnectedGitFamily::CombinedOutput,
@@ -411,8 +411,8 @@ fn inspect_remote_identity<Runner: ConnectedGitRunner>(
         "inspect connected repository push identities",
     )?;
     let push_urls = push_output
-        .split('\n')
-        .map(|value| trim_space(value).to_owned())
+        .split(|byte| *byte == b'\n')
+        .map(|value| trim_space_bytes(value).to_vec())
         .collect::<Vec<_>>();
     if push_urls
         .iter()
@@ -438,20 +438,20 @@ fn inspect_readiness<Runner: ConnectedGitRunner>(
     branch: &str,
     runner: &mut Runner,
 ) -> Result<(), ConnectedError> {
-    let current = run_trimmed(
+    let current = run_trimmed_bytes(
         runner,
         root,
         ConnectedGitFamily::CombinedOutput,
         &["rev-parse", "--abbrev-ref", "HEAD"],
         "inspect connected repository branch",
     )?;
-    if current != branch {
+    if current != branch.as_bytes() {
         return Err(ConnectedError::new(
             "connected-branch-mismatch: connected repository is not on the deploy branch; switch to the declared branch and retry",
         ));
     }
 
-    let status = run_trimmed(
+    let status = run_trimmed_bytes(
         runner,
         root,
         ConnectedGitFamily::CombinedOutput,
@@ -464,8 +464,8 @@ fn inspect_readiness<Runner: ConnectedGitRunner>(
         "inspect connected repository status",
     )?;
     if status
-        .split('\n')
-        .any(|line| !line.is_empty() && !line.starts_with("!! .shopify/"))
+        .split(|byte| *byte == b'\n')
+        .any(|line| !line.is_empty() && !line.starts_with(b"!! .shopify/"))
     {
         return Err(ConnectedError::new(
             "connected-root-dirty: connected repository must be clean before deploy execution; preserve or remove local changes and retry",
@@ -474,13 +474,13 @@ fn inspect_readiness<Runner: ConnectedGitRunner>(
     Ok(())
 }
 
-fn run_trimmed<Runner: ConnectedGitRunner>(
+fn run_trimmed_bytes<Runner: ConnectedGitRunner>(
     runner: &mut Runner,
     root: &Path,
     family: ConnectedGitFamily,
     arguments: &[&str],
     action: &str,
-) -> Result<String, ConnectedError> {
+) -> Result<Vec<u8>, ConnectedError> {
     let call = ConnectedGitCall {
         root: root.to_path_buf(),
         arguments: arguments.iter().map(OsString::from).collect(),
@@ -489,18 +489,18 @@ fn run_trimmed<Runner: ConnectedGitRunner>(
     let output = runner
         .run(call)
         .map_err(|error| ConnectedError::process(action, error))?;
-    let decoded = go_lossy_utf8(&output);
-    Ok(trim_space(&decoded).to_owned())
+    Ok(trim_space_bytes(&output).to_vec())
 }
 
-fn contains_identity_control(value: &str) -> bool {
-    value.contains(['\r', '\n', '\0'])
+fn contains_identity_control(value: &[u8]) -> bool {
+    value.iter().any(|byte| matches!(byte, b'\r' | b'\n' | 0))
 }
 
-fn is_full_lowercase_sha(value: &str) -> bool {
+fn is_full_lowercase_sha(value: &[u8]) -> bool {
     value.len() == 40
         && value
-            .bytes()
+            .iter()
+            .copied()
             .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
 }
 
@@ -520,26 +520,6 @@ fn clean_path(path: &Path) -> PathBuf {
         }
     }
     clean
-}
-
-fn go_lossy_utf8(bytes: &[u8]) -> String {
-    let mut remaining = bytes;
-    let mut output = String::new();
-    while !remaining.is_empty() {
-        match std::str::from_utf8(remaining) {
-            Ok(valid) => {
-                output.push_str(valid);
-                break;
-            }
-            Err(error) => {
-                let valid = &remaining[..error.valid_up_to()];
-                output.push_str(std::str::from_utf8(valid).expect("verified UTF-8 prefix"));
-                output.push('\u{fffd}');
-                remaining = &remaining[error.valid_up_to() + 1..];
-            }
-        }
-    }
-    output
 }
 
 fn git_command(call: &ConnectedGitCall) -> Command {

@@ -10,6 +10,30 @@ pub fn trim_space(value: &str) -> &str {
     value.trim_matches(is_space)
 }
 
+pub fn trim_space_bytes(value: &[u8]) -> &[u8] {
+    let mut start = 0;
+    let mut end = value.len();
+    while start < end {
+        let Some((character, width)) = decode_first(&value[start..end]) else {
+            break;
+        };
+        if !is_space(character) {
+            break;
+        }
+        start += width;
+    }
+    while start < end {
+        let Some((character, width)) = decode_last(&value[start..end]) else {
+            break;
+        };
+        if !is_space(character) {
+            break;
+        }
+        end -= width;
+    }
+    &value[start..end]
+}
+
 pub fn is_space(value: char) -> bool {
     matches!(
         value,
@@ -98,11 +122,51 @@ fn fold_ascii_equivalent(value: char) -> Option<u8> {
     }
 }
 
+fn decode_first(value: &[u8]) -> Option<(char, usize)> {
+    let first = *value.first()?;
+    let width = match first {
+        0x00..=0x7f => 1,
+        0xc0..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf7 => 4,
+        _ => return None,
+    };
+    let prefix = value.get(..width)?;
+    let decoded = std::str::from_utf8(prefix).ok()?;
+    let mut characters = decoded.chars();
+    let character = characters.next()?;
+    if characters.next().is_some() {
+        return None;
+    }
+    Some((character, width))
+}
+
+fn decode_last(value: &[u8]) -> Option<(char, usize)> {
+    let mut start = value.len().checked_sub(1)?;
+    while start > 0 && value[start] & 0b1100_0000 == 0b1000_0000 && value.len() - start < 4 {
+        start -= 1;
+    }
+    let suffix = &value[start..];
+    let (character, width) = decode_first(suffix)?;
+    (width == suffix.len()).then_some((character, width))
+}
+
 #[cfg(test)]
 mod tests {
     use sha2::{Digest, Sha256};
 
-    use super::{equal_fold_ascii_key, simple_lower, simple_upper};
+    use super::{equal_fold_ascii_key, simple_lower, simple_upper, trim_space_bytes};
+
+    #[test]
+    fn byte_trim_preserves_invalid_utf8_while_matching_unicode15_space_edges() {
+        assert_eq!(
+            trim_space_bytes("\u{205f}value\u{3000}".as_bytes()),
+            b"value"
+        );
+        assert_eq!(trim_space_bytes(b" \x80 "), b"\x80");
+        assert_eq!(trim_space_bytes(b"\x80 \x81"), b"\x80 \x81");
+        assert_eq!(trim_space_bytes(b"\xc0 value "), b"\xc0 value");
+    }
 
     #[test]
     fn full_domain_simple_case_mapping_matches_frozen_go_1_26_4_unicode_15() {

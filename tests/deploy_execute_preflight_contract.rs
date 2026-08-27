@@ -132,7 +132,7 @@ fn successful_non_live_preflight_freezes_target_identity_and_all_five_connected_
     assert_eq!(prepared.target.theme_id, "42");
     assert_eq!(prepared.target.connected_branch, BRANCH);
     assert_eq!(prepared.connected.head, HEAD);
-    assert_eq!(prepared.connected.identity.fetch_url, URL);
+    assert_eq!(prepared.connected.identity.fetch_url, URL.as_bytes());
     assert_eq!(
         events.borrow().as_slice(),
         [

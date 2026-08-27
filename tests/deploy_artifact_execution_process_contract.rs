@@ -615,7 +615,7 @@ fn produced_lineage_fixture(run_id: &str) -> (tempfile::TempDir, PathBuf, Plan, 
     let remote = root.parent().expect("fixture parent").join("remote.git");
     initialize_local_bare_remote(&connected, &remote, &plan.deploy_branch);
     plan.connected_root = connected.to_string_lossy().into_owned();
-    plan.connected_origin = remote.to_string_lossy().into_owned();
+    plan.connected_origin = remote.to_string_lossy().into_owned().into_bytes();
     plan.connected_push_urls = vec![plan.connected_origin.clone()];
     plan.deploy_ref = parent.clone();
     plan.remote_deploy_ref = parent.clone();
@@ -912,8 +912,8 @@ fn artifact_plan(root: &Path, run_id: &str) -> Plan {
         deploy_branch: requested.expected_connected_branch.clone(),
         dist_root: dist.to_string_lossy().into_owned(),
         connected_root: connected.to_string_lossy().into_owned(),
-        connected_origin: "ssh://synthetic@example.invalid/theme.git".to_owned(),
-        connected_push_urls: vec!["ssh://synthetic@example.invalid/theme.git".to_owned()],
+        connected_origin: b"ssh://synthetic@example.invalid/theme.git".to_vec(),
+        connected_push_urls: vec![b"ssh://synthetic@example.invalid/theme.git".to_vec()],
         theme_check_mode: ThemeCheckMode::None,
         theme_check_config_path: root
             .join("config/theme-check.deploy.yml")

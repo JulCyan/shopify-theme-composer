@@ -60,15 +60,30 @@ fi
 case "$3:$4:$5:$6:$7" in
   remote:get-url:origin::)
     printf '\342\201\237%s\343\200\200' "$FAKE_CONNECTED_URL"
+    if [ "$FAKE_CONNECTED_SCENARIO" = stderr-fetch ]; then
+      printf 'tainted-child-output' >&2
+    fi
+    if [ "$FAKE_CONNECTED_SCENARIO" = held-pipe ]; then
+      (sleep 0.4; printf 'held-pipe-marker') &
+    fi
     ;;
   remote:get-url:--push:--all:origin)
     printf '\n%s\n' "$FAKE_CONNECTED_URL"
+    if [ "$FAKE_CONNECTED_SCENARIO" = stderr-push ]; then
+      printf 'tainted-child-output' >&2
+    fi
     ;;
   rev-parse:--abbrev-ref:HEAD::)
     printf '\342\201\237%s\343\200\200' "$FAKE_CONNECTED_BRANCH"
+    if [ "$FAKE_CONNECTED_SCENARIO" = stderr-branch ]; then
+      printf 'tainted-child-output' >&2
+    fi
     ;;
   status:--porcelain:--untracked-files=all:--ignored=matching:)
     printf '!! .shopify/cache\n'
+    if [ "$FAKE_CONNECTED_SCENARIO" = stderr-status ]; then
+      printf 'tainted-child-output' >&2
+    fi
     ;;
   rev-parse:HEAD:::)
     printf '\n%s\n' "$FAKE_CONNECTED_HEAD"
@@ -184,8 +199,14 @@ fn connected_process_child_entry() {
         Ok(inspection) => format!(
             "ok\n{}\n{}\n{}\n{}\n",
             inspection.root.display(),
-            inspection.identity.fetch_url,
-            inspection.identity.push_urls.join("\n"),
+            String::from_utf8_lossy(&inspection.identity.fetch_url),
+            inspection
+                .identity
+                .push_urls
+                .iter()
+                .map(|value| String::from_utf8_lossy(value))
+                .collect::<Vec<_>>()
+                .join("\n"),
             inspection.head
         ),
         Err(error) => format!("error\n{:?}\n{}\n", error.exit_code(), error),
@@ -263,5 +284,26 @@ fn system_runner_closes_start_and_nonzero_without_child_output() {
             .map(|record| record.matches("BEGIN\n").count())
             .unwrap_or_default();
         assert_eq!(observed_calls, calls);
+    }
+}
+
+#[test]
+fn combined_success_stderr_and_held_descendant_pipes_affect_only_the_declared_parser() {
+    for (scenario, expected, calls) in [
+        ("stderr-fetch", "connected-origin-mismatch", 2usize),
+        ("stderr-push", "connected-origin-mismatch", 2usize),
+        ("stderr-branch", "connected-branch-mismatch", 3usize),
+        ("stderr-status", "connected-root-dirty", 4usize),
+        ("held-pipe", "connected-origin-malformed", 1usize),
+    ] {
+        let fixture = Fixture::new();
+        let output = fixture.run(scenario);
+        assert_child_success(&output);
+        let result = fs::read_to_string(&fixture.result).expect("read connected parser result");
+        assert!(result.contains(expected), "{scenario}: {result}");
+        assert!(!result.contains("tainted-child-output"));
+        assert!(!result.contains("held-pipe-marker"));
+        let record = fs::read_to_string(&fixture.log).expect("read connected process log");
+        assert_eq!(record.matches("BEGIN\n").count(), calls, "{scenario}");
     }
 }

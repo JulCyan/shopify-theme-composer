@@ -117,8 +117,8 @@ fn options(remote: &str, deploy_ref: &str) -> PushOptions {
         deploy_ref: deploy_ref.to_owned(),
         deploy_commit: DEPLOY.to_owned(),
         frozen_identity: ConnectedRemoteIdentity {
-            fetch_url: ORIGIN.to_owned(),
-            push_urls: vec![ORIGIN.to_owned()],
+            fetch_url: ORIGIN.as_bytes().to_vec(),
+            push_urls: vec![ORIGIN.as_bytes().to_vec()],
         },
         command: exact_command(&connected_root, DEPLOY),
         context: PushProcessContext::background(),
@@ -203,6 +203,19 @@ fn exact_success_prefix_uses_connected_root_and_non_force_governed_refspec() {
 
     let events = events.borrow();
     assert_eq!(events.len(), 8);
+    assert!(events.iter().all(|event| {
+        match event {
+            Event::Push(call) => call
+                .arguments
+                .iter()
+                .all(|argument| argument.as_encoded_bytes() != ORIGIN.as_bytes()),
+            Event::Connected(call) => call
+                .arguments
+                .iter()
+                .all(|argument| argument.as_encoded_bytes() != ORIGIN.as_bytes()),
+            Event::Governance => true,
+        }
+    }));
     assert_push_call(
         &events[0],
         PushGitKind::RemoteRef,

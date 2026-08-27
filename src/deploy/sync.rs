@@ -218,6 +218,7 @@ pub struct BranchSyncResult {
     pub connected_head_before: String,
     pub remote_deploy_ref: String,
     pub deploy_ref: String,
+    pub network_child_attempted: bool,
 }
 
 impl fmt::Debug for BranchSyncResult {
@@ -235,6 +236,7 @@ impl fmt::Debug for BranchSyncResult {
                 &safe_sha_projection(&self.remote_deploy_ref),
             )
             .field("deploy_ref", &safe_sha_projection(&self.deploy_ref))
+            .field("network_child_attempted", &self.network_child_attempted)
             .finish()
     }
 }
@@ -267,6 +269,7 @@ pub fn synchronize_connected_branch_with_runner<Runner: SyncGitRunner>(
     };
     result.connected_head_before.clone_from(&local_head);
 
+    result.network_child_attempted = true;
     let pull = runner.run(network_call(
         root,
         ["pull", "--no-rebase", "--no-edit", "origin", branch],
