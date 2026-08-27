@@ -94,6 +94,10 @@ POST_THEME_CHECK_FAILURE_CLAIMS = [
     "Theme Check executable identity samples do not bind intervening child executions",
     "Theme Check temporary snapshot cleanup outcome is not observable",
 ]
+POST_THEME_CHECK_JSON_FAILURE_CLAIMS = [
+    *POST_THEME_CHECK_FAILURE_CLAIMS,
+    "Theme Check JSON child capture has no internal timeout or output bound",
+]
 NO_CONTENT_POST_THEME_CHECK_FAILURE_CLAIMS = [
     NO_CONTENT_CLAIM,
     *POST_THEME_CHECK_FAILURE_CLAIMS,
@@ -842,6 +846,89 @@ class DeployBlackBoxTests(unittest.TestCase):
         self.assertEqual(
             manifest["error"],
             "Theme Check text child failed; inspect Shopify CLI locally and retry",
+        )
+
+    def test_post_theme_check_json_child_failure_adds_only_attempted_capture_limit(self) -> None:
+        theme_check_config = self.sandbox.root / "config" / "theme-check.deploy.yml"
+        theme_check_config.parent.mkdir(parents=True, exist_ok=True)
+        theme_check_config.write_text("root: .\n", encoding="utf-8")
+        self.sandbox.environment["COMPOSER_DEPLOY_SHOPIFY_FAIL_CALLS"] = "6"
+
+        completed = self.sandbox.run_deploy(
+            "python-post-theme-check-json-failure",
+            json_output=True,
+            extra_arguments=["--theme-check-mode", "post"],
+        )
+
+        self.assertEqual(completed.returncode, 23)
+        report = self.sandbox.report("python-post-theme-check-json-failure")
+        self.assertEqual(report["status"], "incomplete")
+        self.assertEqual(report["deployment_status"], "readback_verified")
+        self.assertEqual(report["theme_check_status"], "failed")
+        self.assertEqual(
+            [step["status"] for step in report["steps"]],
+            ["passed", "passed", "passed", "passed", "passed", "failed"],
+        )
+        self.assertEqual(report["readback"]["status"], "passed")
+        self.assertEqual(
+            next(step for step in report["steps"] if step["id"] == "theme-check")[
+                "evidence"
+            ],
+            {
+                "exit_status": 23,
+                "failure_phase": "json-process",
+                "process_category": "nonzero",
+            },
+        )
+        self.assertEqual(report["cannot_claim"], POST_THEME_CHECK_JSON_FAILURE_CLAIMS)
+
+        events = self.sandbox.events()
+        self.assertEqual(len(events), 135)
+        self.assertEqual([event["sequence"] for event in events], list(range(1, 136)))
+        self.assertEqual(sum(event["tool"] == "git" for event in events), 129)
+        self.assertEqual(sum(event["tool"] == "shopify" for event in events), 6)
+        theme_checks = [
+            event
+            for event in events
+            if event["tool"] == "shopify"
+            and event["argv"][:2] == ["theme", "check"]
+        ]
+        self.assertEqual(
+            [
+                event["argv"][event["argv"].index("--output") + 1]
+                for event in theme_checks
+            ],
+            ["text", "json"],
+        )
+        self.assertEqual(
+            sum(event["tool"] == "shopify" and event["argv"] == ["version"] for event in events),
+            1,
+        )
+        self.assertEqual(
+            sum(event["tool"] == "git" and "push" in event["argv"] for event in events),
+            1,
+        )
+        self.assertEqual(
+            sum(
+                event["tool"] == "shopify"
+                and event["argv"][:2] == ["theme", "pull"]
+                for event in events
+            ),
+            1,
+        )
+        self.assertTrue(all("publish" not in event["argv"] for event in events))
+
+        manifest = json.loads(
+            (
+                self.sandbox.runtime_root("python-post-theme-check-json-failure")
+                / "run-manifest.json"
+            ).read_bytes()
+        )
+        self.assertEqual(manifest["status"], "failed")
+        self.assertEqual(manifest["cannot_claim"], report["cannot_claim"])
+        self.assertEqual(
+            manifest["error"],
+            "Theme Check JSON child failed; inspect Shopify CLI locally and retry",
         )
 
     def test_no_content_post_theme_check_failure_preserves_both_limitations(self) -> None:
