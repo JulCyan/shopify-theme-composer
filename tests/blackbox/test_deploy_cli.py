@@ -1443,6 +1443,114 @@ class DeployBlackBoxTests(unittest.TestCase):
             "Theme Check JSON could not be decoded as a single file-result array",
         )
 
+    def test_pre_theme_check_consistency_failure_stops_before_remote_write(self) -> None:
+        self._assert_pre_theme_check_validation_failure(
+            scenario="consistency-severity-failure",
+            run_id="python-pre-theme-check-consistency-failure",
+            failure_phase="consistency",
+            expected_children=113,
+            expected_shopify_children=4,
+            expected_outputs=["text", "json"],
+            expected_claims=PRE_THEME_CHECK_JSON_FAILURE_CLAIMS,
+            raw_payload=b"synthetic Theme Check consistency raw sentinel",
+            expected_error="Theme Check text and JSON severity totals do not match",
+        )
+
+    def _assert_pre_theme_check_validation_failure(
+        self,
+        *,
+        scenario: str,
+        run_id: str,
+        failure_phase: str,
+        expected_children: int,
+        expected_shopify_children: int,
+        expected_outputs: list[str],
+        expected_claims: list[str],
+        raw_payload: bytes,
+        expected_error: str,
+    ) -> None:
+        theme_check_config = self.sandbox.root / "config" / "theme-check.deploy.yml"
+        theme_check_config.parent.mkdir(parents=True, exist_ok=True)
+        theme_check_config.write_text("root: .\n", encoding="utf-8")
+        self.sandbox.environment["COMPOSER_DEPLOY_THEME_CHECK_SCENARIO"] = scenario
+
+        completed = self.sandbox.run_deploy(
+            run_id,
+            json_output=True,
+            extra_arguments=["--theme-check-mode", "pre"],
+        )
+
+        self.assertEqual(completed.returncode, 1)
+        report = self.sandbox.report(run_id)
+        self.assertEqual(report["status"], "failed")
+        self.assertEqual(report["deployment_status"], "not_started")
+        self.assertEqual(report["theme_check_status"], "failed")
+        self.assertNotIn("readback", report)
+        self.assertEqual(
+            [step["status"] for step in report["steps"]],
+            ["passed", "passed", "passed", "failed", "skipped", "skipped"],
+        )
+        theme_check = next(
+            step for step in report["steps"] if step["id"] == "theme-check"
+        )
+        self.assertEqual(
+            theme_check["evidence"],
+            {
+                "failure_phase": failure_phase,
+                "process_category": "validation",
+            },
+        )
+        self.assertEqual(report["cannot_claim"], expected_claims)
+        self.assertNotIn(raw_payload, completed.stdout.encode())
+        self.assertNotIn(raw_payload, completed.stderr.encode())
+        self.assertNotIn(raw_payload, json.dumps(report).encode())
+
+        events = self.sandbox.events()
+        self.assertEqual(len(events), expected_children)
+        self.assertEqual(sum(event["tool"] == "git" for event in events), 109)
+        self.assertEqual(
+            sum(event["tool"] == "shopify" for event in events),
+            expected_shopify_children,
+        )
+        theme_checks = [
+            event
+            for event in events
+            if event["tool"] == "shopify"
+            and event["argv"][:2] == ["theme", "check"]
+        ]
+        self.assertEqual(
+            [
+                event["argv"][event["argv"].index("--output") + 1]
+                for event in theme_checks
+            ],
+            expected_outputs,
+        )
+        self.assertEqual(
+            sum(
+                event["tool"] == "shopify" and event["argv"] == ["version"]
+                for event in events
+            ),
+            1,
+        )
+        self.assertFalse(any("push" in event["argv"] for event in events))
+        self.assertFalse(
+            any(
+                event["tool"] == "shopify"
+                and event["argv"][:2] == ["theme", "pull"]
+                for event in events
+            )
+        )
+        self.assertTrue(all("publish" not in event["argv"] for event in events))
+
+        manifest_bytes = (
+            self.sandbox.runtime_root(run_id) / "run-manifest.json"
+        ).read_bytes()
+        self.assertNotIn(raw_payload, manifest_bytes)
+        manifest = json.loads(manifest_bytes)
+        self.assertEqual(manifest["status"], "failed")
+        self.assertEqual(manifest["cannot_claim"], expected_claims)
+        self.assertEqual(manifest["error"], expected_error)
+
     def test_eventual_readback_retries_mismatch_then_completes_without_stopping(self) -> None:
         self.sandbox.environment["COMPOSER_DEPLOY_PULL_SCENARIO"] = "eventual"
         completed = self.sandbox.run_deploy("python-eventual", json_output=True)

@@ -1078,6 +1078,11 @@ Evidence语义 MUST保持下列层级独立：
 - **WHEN** Go oracle与Rust CLI完成parser failure projection、report与runtime finalization
 - **THEN** exact 113 children（Git109/Shopify4）、top-level exit1，Theme Check evidence为exact `failure_phase="json-parse",process_category="validation"`；overall=`failed`、deployment=`not_started`、Theme Check=`failed`，after-version、push与readback child count均为0。Initial vector按actual JSON attempt在config→executable→snapshot之后追加JSON capture限制；raw JSON在Rust stdout/report/manifest中count0。把validation投影成child nonzero、遗漏/提前JSON限制、保留raw payload、运行after sample或执行remote write的mutants失败
 
+#### Scenario: pre Theme Check text/JSON consistency failure阻断remote write
+- **GIVEN** deploy artifact与lineage已passed，pre text child以exit1返回可解析的一项error统计，JSON child以exit0返回可解析的zero-offense array，且两者severity totals不一致
+- **WHEN** Go oracle与Rust CLI在两次snapshot verify及parser成功后执行consistency gate、report projection与runtime finalization
+- **THEN** exact 113 children（Git109/Shopify4）、top-level1、overall=`failed`、deployment=`not_started`、Theme Check=`failed`，step为passed×3→failed→skipped×2；text/JSON各attempt一次、before-version1，after-version、push、pull均0。Rust evidence为`consistency/validation`且不把text child exit1投影为step exit status；initial vector按actual JSON attempt追加capture限制，raw preamble在stdout/stderr/report/manifest count0，Publish/Live claim均为0。先做exit consistency而改变error、运行after identity、执行任何remote write、遗漏JSON限制或泄漏raw output的mutants失败
+
 #### Scenario: post Theme Check JSON child失败只追加已attempt的capture限制
 - **GIVEN** push与scoped readback已passed，post Theme Check before-version与text child成功，JSON child以positive exit失败
 - **WHEN** Go oracle与Rust CLI完成failure projection、report与runtime finalization
