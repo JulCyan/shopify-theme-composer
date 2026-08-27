@@ -1837,8 +1837,13 @@ pub fn execute_with_adapter<Adapter: ExecutionAdapter>(
             step.command.clone_from(&command);
             report.steps[index].command = command;
         }
-        if step.id == StepId::Push && report.deploy_commit.is_none() {
-            return missing_push_commit_outcome(report, index);
+        if step.id == StepId::Push {
+            let Some(deploy_commit) = report.deploy_commit.as_deref() else {
+                return missing_push_commit_outcome(report, index);
+            };
+            let command = push_command(&plan.connected_root, &plan.deploy_branch, deploy_commit);
+            step.command.clone_from(&command);
+            report.steps[index].command = command;
         }
         if plan.remote_write
             && matches!(step.id, StepId::ArtifactLineageMerge | StepId::Push)
@@ -2232,22 +2237,6 @@ pub fn execute_with_adapter<Adapter: ExecutionAdapter>(
             result.lineage_outcome = lineage_report.outcome;
             result.readback_paths = lineage_report.readback_paths.clone().unwrap_or_default();
             validated_lineage_report = Some(lineage_report.clone());
-            let deploy_commit = lineage_report
-                .deploy_commit
-                .as_deref()
-                .expect("validated lineage deploy commit");
-            replace_push_command(
-                &mut plan.steps,
-                &plan.connected_root,
-                &plan.deploy_branch,
-                deploy_commit,
-            );
-            replace_push_command(
-                &mut report.steps,
-                &plan.connected_root,
-                &plan.deploy_branch,
-                deploy_commit,
-            );
         }
 
         if step.id == StepId::Push {
@@ -2563,17 +2552,15 @@ fn step_consumes_artifact(step: StepId, theme_check_mode: ThemeCheckMode) -> boo
     ) || (step == StepId::ThemeCheck && theme_check_mode != ThemeCheckMode::Post)
 }
 
-fn replace_push_command(steps: &mut [Step], root: &str, branch: &str, deploy_commit: &str) {
-    if let Some(step) = steps.iter_mut().find(|step| step.id == StepId::Push) {
-        step.command = vec![
-            "git".to_owned(),
-            "-C".to_owned(),
-            root.to_owned(),
-            "push".to_owned(),
-            "origin".to_owned(),
-            format!("{deploy_commit}:refs/heads/{branch}"),
-        ];
-    }
+fn push_command(root: &str, branch: &str, deploy_commit: &str) -> Vec<String> {
+    vec![
+        "git".to_owned(),
+        "-C".to_owned(),
+        root.to_owned(),
+        "push".to_owned(),
+        "origin".to_owned(),
+        format!("{deploy_commit}:refs/heads/{branch}"),
+    ]
 }
 
 fn valid_push_structured_result(

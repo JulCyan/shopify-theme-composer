@@ -251,7 +251,7 @@ Dry-run MUST设置：target resolution为`error/target resolution not executed i
 - sync：`git -C <connected-root> pull --no-rebase --no-edit origin <deploy-branch>`
 - artifact：当前`shopify-theme-composer deploy-plan --store ... --root ... --out ... --run-id ... --json`
 - lineage：当前`shopify-theme-composer deploy-lineage-merge`及exact store/root/dist/connected/branch/evidence/parent/readback-base/run-id flags
-- push placeholder：`git -C <connected-root> push origin <deploy-merge-sha>:refs/heads/<deploy-branch>`；执行前top-level execution step必须替换为governed full SHA，但嵌套`report.plan.steps`仍保留placeholder
+- push placeholder：`git -C <connected-root> push origin <deploy-merge-sha>:refs/heads/<deploy-branch>`；只有executor实际进入push iteration且governed commit nonempty时，才为该iteration与top-level execution step替换为governed full SHA。Lineage成功不得提前改写未来step，因此pre Theme Check先失败时top-level push command仍必须是placeholder；嵌套`report.plan.steps`始终保留placeholder
 - readback initial Plan argv exact为`shopify theme pull --store <requested-shopify-store> --theme <theme-identifier> --only <deploy-merge-readback-paths> --path <temp-readback> --force`；Plan构造时paths参数为空必须保留这一个literal `--only` placeholder，不能omit、展开为空或预先发明actual path。`<theme-identifier>`的value precedence exact为resolved `plan.Target.ThemeID` nonempty→requested target ID→requested target name→literal `<resolved-target-theme-id>`。Lineage完成时只把nonempty `plan.ReadbackPaths`带入working/nested Plan fields；直到executor实际进入readback iteration，才以同一store/theme/path/temp/force顺序重建该iteration及top-level execution command，并按report payload order为每项生成repeated actual `--only <path>`。若push或任一pre-readback gate先失败，top-level readback command MUST仍保留initial placeholder。嵌套`report.plan.steps`始终保留initial placeholder，不得在Plan阶段套用writer union、把actual argv反写进Plan或在consumer阶段排序/去重。Sync lineage identities/flags按source更新嵌套Plan是唯一相邻例外，不授权后续command mutation
 - Theme Check声明模板：`shopify theme check --path <dist> --config <config> --fail-level error --no-color --output text`；它是Plan中冻结的canonical command，不是最终child argv
 
@@ -282,10 +282,10 @@ Plan initial `cannot_claim` vector逐项逐byte、按下列顺序exact，不能�
 - **WHEN** serialise plan
 - **THEN** step IDs与位置exact符合上述序列，且仅push标记remote_write=true
 
-#### Scenario: initial readback placeholder与theme identifier precedence
-- **GIVEN** Plan分别有resolved target ID；无target但requested ID；仅requested name；三者均empty，并让initial paths empty；另在lineage后注入payload-order actual paths
-- **WHEN** 构造initial Plan及executor的readback step command
-- **THEN** 四个initial command的theme value依次为resolved ID→requested ID→requested name→`<resolved-target-theme-id>`，都exact含单个`--only <deploy-merge-readback-paths>`与末尾`--path <temp-readback> --force`；lineage只保存paths，readback iteration开始后才按payload order替换top-level command为repeated actual `--only`。Push/pre-readback failure仍保留top-level placeholder；initial empty/actual-path、name优先于ID、placeholder省略、lineage时提前mutation或consumer排序/去重mutant失败
+#### Scenario: initial push/readback placeholder与theme identifier precedence
+- **GIVEN** Plan分别有resolved target ID；无target但requested ID；仅requested name；三者均empty，并让initial paths empty；另在lineage后注入payload-order actual paths，且pre Theme Check text child在push前失败
+- **WHEN** 构造initial Plan及executor的push/readback step command
+- **THEN** 四个initial readback command的theme value依次为resolved ID→requested ID→requested name→`<resolved-target-theme-id>`，都exact含单个`--only <deploy-merge-readback-paths>`与末尾`--path <temp-readback> --force`；lineage只保存paths，readback iteration开始后才按payload order替换top-level command为repeated actual `--only`。只有push iteration开始时才把该top-level command的refspec换成governed SHA，pre Theme Check失败则push与readback都保留top-level placeholder；嵌套Plan始终保持两项initial placeholder。Initial empty/actual-path、name优先于ID、placeholder省略、lineage时提前mutation或consumer排序/去重mutant失败
 
 #### Scenario: no shell execution
 - **GIVEN** root/branch/theme包含可作为shell metacharacter的数据

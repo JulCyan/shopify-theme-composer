@@ -81,6 +81,21 @@ POST_THEME_CHECK_FAILURE_CLAIMS = [
     "Theme Check executable identity samples do not bind intervening child executions",
     "Theme Check temporary snapshot cleanup outcome is not observable",
 ]
+PRE_THEME_CHECK_FAILURE_CLAIMS = [
+    "deploy branch push has not been executed",
+    "Shopify Connector readback has not been executed",
+    "Shopify theme push or publish has not been executed",
+    "all configured store rollouts have not been completed",
+    "Shopify connected branch is operator-declared and not independently read from Shopify",
+    "OpenSpec-native evidence finalization has not been completed",
+    RUNTIME_PATH_CLAIM,
+    "connected origin identity samples do not bind subsequent Git network children",
+    "runtime manifest and artifact validation symlink preflight does not bind subsequent file reads",
+    "runtime step report final read is not identity-bound to prior artifact validation",
+    "Theme Check config filesystem reads are not regular-file, identity-bound, or internally bounded",
+    "Theme Check executable identity samples do not bind intervening child executions",
+    "Theme Check temporary snapshot cleanup outcome is not observable",
+]
 
 
 def runtime_source_state_claims(*, dirty: bool, detached: bool) -> list[str]:
@@ -784,6 +799,74 @@ class DeployBlackBoxTests(unittest.TestCase):
         )
         self.assertEqual(manifest["status"], "failed")
         self.assertEqual(manifest["cannot_claim"], report["cannot_claim"])
+        self.assertEqual(
+            manifest["error"],
+            "Theme Check text child failed; inspect Shopify CLI locally and retry",
+        )
+
+    def test_pre_theme_check_failure_stops_before_push_and_readback(self) -> None:
+        theme_check_config = self.sandbox.root / "config" / "theme-check.deploy.yml"
+        theme_check_config.parent.mkdir(parents=True, exist_ok=True)
+        theme_check_config.write_text("root: .\n", encoding="utf-8")
+        self.sandbox.environment["COMPOSER_DEPLOY_SHOPIFY_FAIL_CALLS"] = "3"
+
+        completed = self.sandbox.run_deploy(
+            "python-pre-theme-check-failure",
+            json_output=True,
+            extra_arguments=["--theme-check-mode", "pre"],
+        )
+
+        self.assertEqual(completed.returncode, 23)
+        report = self.sandbox.report("python-pre-theme-check-failure")
+        self.assertEqual(report["status"], "failed")
+        self.assertEqual(report["deployment_status"], "not_started")
+        self.assertEqual(report["theme_check_status"], "failed")
+        self.assertEqual(
+            [step["status"] for step in report["steps"]],
+            ["passed", "passed", "passed", "failed", "skipped", "skipped"],
+        )
+        theme_check = next(
+            step for step in report["steps"] if step["id"] == "theme-check"
+        )
+        self.assertEqual(
+            theme_check["evidence"],
+            {
+                "exit_status": 23,
+                "failure_phase": "text-process",
+                "process_category": "nonzero",
+            },
+        )
+        self.assertEqual(report["cannot_claim"], PRE_THEME_CHECK_FAILURE_CLAIMS)
+
+        events = self.sandbox.events()
+        self.assertEqual(len(events), 112)
+        self.assertEqual(sum(event["tool"] == "git" for event in events), 109)
+        self.assertEqual(sum(event["tool"] == "shopify" for event in events), 3)
+        self.assertFalse(any("push" in event["argv"] for event in events))
+        self.assertFalse(
+            any(
+                event["tool"] == "shopify"
+                and event["argv"][:2] == ["theme", "pull"]
+                for event in events
+            )
+        )
+        self.assertEqual(
+            sum(
+                event["tool"] == "shopify"
+                and event["argv"][:2] == ["theme", "check"]
+                for event in events
+            ),
+            1,
+        )
+
+        manifest = json.loads(
+            (
+                self.sandbox.runtime_root("python-pre-theme-check-failure")
+                / "run-manifest.json"
+            ).read_bytes()
+        )
+        self.assertEqual(manifest["status"], "failed")
+        self.assertEqual(manifest["cannot_claim"], PRE_THEME_CHECK_FAILURE_CLAIMS)
         self.assertEqual(
             manifest["error"],
             "Theme Check text child failed; inspect Shopify CLI locally and retry",

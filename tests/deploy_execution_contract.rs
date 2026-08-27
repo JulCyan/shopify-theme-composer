@@ -4055,6 +4055,73 @@ fn report_writer_uses_fixed_pre_push_theme_check_success_summary() {
 }
 
 #[test]
+fn pre_theme_check_failure_keeps_the_unexecuted_push_placeholder_command() {
+    let artifact = artifact_report();
+    let lineage = lineage_report();
+    let placeholder_refspec = "<deploy-merge-sha>:refs/heads/deploy/main/store/default".to_owned();
+    let mut push = step(StepId::Push, true);
+    push.command = vec![
+        "git".to_owned(),
+        "-C".to_owned(),
+        "/synthetic/connected".to_owned(),
+        "push".to_owned(),
+        "origin".to_owned(),
+        placeholder_refspec.clone(),
+    ];
+    let mut configured = exact_claim_plan(vec![
+        step(StepId::Artifact, false),
+        step(StepId::ArtifactLineageMerge, false),
+        step(StepId::ThemeCheck, false),
+        push,
+        step(StepId::Readback, true),
+    ]);
+    configured.theme_check_mode = ThemeCheckMode::Pre;
+    let mut adapter = FakeAdapter {
+        events: Vec::new(),
+        source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_B.to_owned())]),
+        validation: Some(Ok(())),
+        source_revalidations: VecDeque::from([Ok(())]),
+        artifact_validations: VecDeque::from([Ok(()), Ok(()), Ok(())]),
+        steps: VecDeque::from([
+            (
+                ExecutionStepResult {
+                    artifact_report: Some(artifact.clone()),
+                    evidence: Some(artifact_evidence(&artifact)),
+                    ..ExecutionStepResult::default()
+                },
+                None,
+            ),
+            (
+                ExecutionStepResult {
+                    lineage_report: Some(lineage),
+                    ..ExecutionStepResult::default()
+                },
+                None,
+            ),
+            (
+                ExecutionStepResult {
+                    evidence: Some(serde_json::json!({
+                        "failure_phase": "text-parse",
+                    })),
+                    ..ExecutionStepResult::default()
+                },
+                Some(ExecutionError::with_exit_code(
+                    "synthetic pre Theme Check failure",
+                    Some(23),
+                )),
+            ),
+        ]),
+    };
+
+    let outcome = execute_with_adapter(configured, &mut adapter);
+
+    assert_eq!(outcome.report.status, ExecutionStatus::Failed);
+    assert_eq!(outcome.report.steps[2].status, Some(StepStatus::Failed));
+    assert_eq!(outcome.report.steps[3].status, Some(StepStatus::Skipped));
+    assert_eq!(outcome.report.steps[3].command[5], placeholder_refspec);
+}
+
+#[test]
 fn report_writer_rejects_pre_theme_check_success_outside_governed_authority() {
     for label in [
         "candidate-source",
