@@ -36,7 +36,9 @@ use super::readback::{
 };
 use super::runtime::Run;
 use super::source_gate::{SourceBranchGateStatus, inspect_source_branch_gate_with_git};
-use super::sync::{SyncGitRunner, synchronize_deploy_branch_with_runner};
+use super::sync::{
+    SyncGitRunner, SyncProcessContext, synchronize_deploy_branch_with_runner_and_context,
+};
 use super::target::{ResolutionStatus, TargetProcessContext, revalidate_shopify_target};
 use super::unicode15::trim_space;
 
@@ -44,6 +46,8 @@ const REPORT_STAGE: &str = "Shopify Theme Composer deploy execution";
 const UNAVAILABLE_COMMIT: &str = "<unavailable-or-noncanonical>";
 const CONNECTED_ORIGIN_SAMPLE_LIMITATION: &str =
     "connected origin identity samples do not bind subsequent Git network children";
+const SOURCE_OBJECT_RESIDUE_LIMITATION: &str =
+    "source object database may retain objects from local commit-availability fetch after failure";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -148,6 +152,7 @@ pub struct ExecutionStepResult {
     pub pushed_ref: Option<String>,
     pub readback: Option<serde_json::Value>,
     pub connected_network_attempted: bool,
+    pub commit_availability_fetch_attempted: bool,
 }
 
 pub trait ExecutionAdapter {
@@ -231,6 +236,7 @@ impl ExecutionProcessRunner for SystemExecutionProcessRunner {
 pub struct ExecutionProcessContext {
     target: TargetProcessContext,
     push: PushProcessContext,
+    sync: SyncProcessContext,
 }
 
 impl ExecutionProcessContext {
@@ -238,12 +244,14 @@ impl ExecutionProcessContext {
         Self {
             target: TargetProcessContext::background(),
             push: PushProcessContext::background(),
+            sync: SyncProcessContext::background(),
         }
     }
 
     pub fn cancel(&self) {
         self.target.cancel();
         self.push.cancel();
+        self.sync.cancel();
     }
 }
 
@@ -671,10 +679,11 @@ where
             } else {
                 &self.root
             };
-            let (result, error) = synchronize_deploy_branch_with_runner(
+            let (result, error) = synchronize_deploy_branch_with_runner_and_context(
                 source_root,
                 Path::new(&plan.connected_root),
                 &plan.deploy_branch,
+                &self.context.sync,
                 &mut self.runner,
             );
             return (
@@ -685,6 +694,7 @@ where
                     remote_deploy_ref: nonempty(result.remote_deploy_ref),
                     deploy_ref: nonempty(result.deploy_ref),
                     connected_network_attempted: result.network_child_attempted,
+                    commit_availability_fetch_attempted: result.commit_availability_fetch_attempted,
                     ..ExecutionStepResult::default()
                 },
                 error.map(|error| {
@@ -1550,6 +1560,16 @@ pub fn execute_with_adapter<Adapter: ExecutionAdapter>(
                 .cannot_claim
                 .push(CONNECTED_ORIGIN_SAMPLE_LIMITATION.to_owned());
         }
+        if result.commit_availability_fetch_attempted
+            && !report
+                .cannot_claim
+                .iter()
+                .any(|claim| claim == SOURCE_OBJECT_RESIDUE_LIMITATION)
+        {
+            report
+                .cannot_claim
+                .push(SOURCE_OBJECT_RESIDUE_LIMITATION.to_owned());
+        }
         if let Some(error) = error {
             if step.id == StepId::Push {
                 result.evidence = Some(project_push_failure_evidence(result.evidence.as_ref()));
@@ -2115,11 +2135,13 @@ fn failed_readback_cannot_claim(
         .into_iter()
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    if prior
-        .iter()
-        .any(|claim| claim == CONNECTED_ORIGIN_SAMPLE_LIMITATION)
-    {
-        claims.push(CONNECTED_ORIGIN_SAMPLE_LIMITATION.to_owned());
+    for limitation in [
+        CONNECTED_ORIGIN_SAMPLE_LIMITATION,
+        SOURCE_OBJECT_RESIDUE_LIMITATION,
+    ] {
+        if prior.iter().any(|claim| claim == limitation) {
+            claims.push(limitation.to_owned());
+        }
     }
     claims
 }
@@ -2325,6 +2347,8 @@ mod cannot_claim_contract_tests {
         let prior = vec![
             CONNECTED_ORIGIN_SAMPLE_LIMITATION.to_owned(),
             CONNECTED_ORIGIN_SAMPLE_LIMITATION.to_owned(),
+            SOURCE_OBJECT_RESIDUE_LIMITATION.to_owned(),
+            SOURCE_OBJECT_RESIDUE_LIMITATION.to_owned(),
         ];
 
         let claims = failed_readback_cannot_claim(None, &prior);
@@ -2337,8 +2361,18 @@ mod cannot_claim_contract_tests {
             1
         );
         assert_eq!(
-            claims.last().map(String::as_str),
-            Some(CONNECTED_ORIGIN_SAMPLE_LIMITATION)
+            claims
+                .iter()
+                .filter(|claim| claim.as_str() == SOURCE_OBJECT_RESIDUE_LIMITATION)
+                .count(),
+            1
+        );
+        assert_eq!(
+            &claims[claims.len() - 2..],
+            [
+                CONNECTED_ORIGIN_SAMPLE_LIMITATION,
+                SOURCE_OBJECT_RESIDUE_LIMITATION
+            ]
         );
     }
 }

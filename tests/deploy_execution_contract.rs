@@ -16,7 +16,9 @@ use shopify_theme_composer::deploy::plan::{Plan, Step, StepId, StepStatus, Theme
 use shopify_theme_composer::deploy::push::{
     PushGitCall, PushGitOutput, PushGitRunner, PushResultKind, PushSuccessReport,
 };
-use shopify_theme_composer::deploy::sync::{SyncGitCall, SyncGitOutput, SyncGitRunner};
+use shopify_theme_composer::deploy::sync::{
+    SyncGitCall, SyncGitOutput, SyncGitRunner, SyncProcessError,
+};
 use shopify_theme_composer::deploy::target::{
     RequestedTarget, Resolution, ResolutionStatus, Target,
 };
@@ -425,6 +427,67 @@ fn attempted_connected_network_child_appends_the_origin_sample_limitation_once()
             1,
             "initially_present={initially_present}"
         );
+    }
+}
+
+#[test]
+fn attempted_commit_availability_fetch_appends_the_residue_limitation_once_after_origin_sample() {
+    const ORIGIN_LIMITATION: &str =
+        "connected origin identity samples do not bind subsequent Git network children";
+    const RESIDUE_LIMITATION: &str = "source object database may retain objects from local commit-availability fetch after failure";
+    for initially_present in [false, true] {
+        let mut configured = plan(vec![step(StepId::DeployBranchSync, false)]);
+        if initially_present {
+            configured.cannot_claim.push(RESIDUE_LIMITATION.to_owned());
+        }
+        let mut adapter = FakeAdapter {
+            events: Vec::new(),
+            source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_B.to_owned())]),
+            validation: Some(Ok(())),
+            source_revalidations: VecDeque::new(),
+            artifact_validations: VecDeque::new(),
+            steps: VecDeque::from([(
+                ExecutionStepResult {
+                    summary: "step deploy-branch-sync failed during commit-availability".to_owned(),
+                    evidence: Some(serde_json::json!({
+                        "failure_phase": "commit-availability",
+                        "process_category": "nonzero"
+                    })),
+                    connected_network_attempted: true,
+                    commit_availability_fetch_attempted: true,
+                    ..ExecutionStepResult::default()
+                },
+                Some(ExecutionError::new("local object transfer failed")),
+            )]),
+        };
+
+        let outcome = execute_with_adapter(configured, &mut adapter);
+
+        assert_eq!(
+            outcome
+                .report
+                .cannot_claim
+                .iter()
+                .filter(|claim| claim.as_str() == RESIDUE_LIMITATION)
+                .count(),
+            1,
+            "initially_present={initially_present}"
+        );
+        if !initially_present {
+            let origin = outcome
+                .report
+                .cannot_claim
+                .iter()
+                .position(|claim| claim == ORIGIN_LIMITATION)
+                .expect("origin sampling limitation");
+            let residue = outcome
+                .report
+                .cannot_claim
+                .iter()
+                .position(|claim| claim == RESIDUE_LIMITATION)
+                .expect("object residue limitation");
+            assert!(origin < residue);
+        }
     }
 }
 
@@ -1172,13 +1235,22 @@ fn system_execution_adapter_runs_connected_sync_then_stops_on_artifact_start_fai
             SyncGitOutput::success(Vec::new()),
             SyncGitOutput::success(Vec::new()),
             SyncGitOutput::success(SHA_A.as_bytes()),
+            SyncGitOutput::failed(SyncProcessError::Exit(Some(1)), Vec::new()),
+            SyncGitOutput::success(Vec::new()),
             SyncGitOutput::success(Vec::new()),
             SyncGitOutput::success(
                 format!("{SHA_A}\trefs/heads/{}\n", configured.deploy_branch).into_bytes(),
             ),
         ]),
     };
-    let mut adapter = SystemExecutionAdapter::with_runner(project.clone(), runner);
+    let context = ExecutionProcessContext::background();
+    context.cancel();
+    let mut adapter = SystemExecutionAdapter::with_runners_and_context(
+        project.clone(),
+        runner,
+        SystemExecutionProcessRunner,
+        context,
+    );
 
     let outcome = execute_with_adapter(configured, &mut adapter);
     let calls = &adapter.runner().calls;
@@ -1212,13 +1284,24 @@ fn system_execution_adapter_runs_connected_sync_then_stops_on_artifact_start_fai
         outcome.report.steps[1].summary,
         "step artifact failed during command"
     );
-    assert_eq!(adapter.runner().sync_calls.len(), 12);
+    assert_eq!(adapter.runner().sync_calls.len(), 14);
+    assert!(
+        adapter
+            .runner()
+            .sync_calls
+            .iter()
+            .all(|call| call.context.is_cancelled())
+    );
     assert_eq!(outcome.report.plan.connected_head_before, SHA_A);
     assert_eq!(outcome.report.plan.remote_deploy_ref, SHA_A);
     assert_eq!(outcome.report.plan.deploy_ref, SHA_A);
     assert_eq!(outcome.report.deployment_status, DeploymentStatus::Failed);
     assert!(outcome.report.cannot_claim.iter().any(|claim| {
         claim == "connected origin identity samples do not bind subsequent Git network children"
+    }));
+    assert!(outcome.report.cannot_claim.iter().any(|claim| {
+        claim
+            == "source object database may retain objects from local commit-availability fetch after failure"
     }));
     assert_eq!(
         outcome.report.steps[1].evidence,

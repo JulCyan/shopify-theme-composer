@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use super::{
     NETWORK_GIT_WAIT_DELAY, SyncGitCall, SyncGitEnvironment, SyncGitFamily, SyncGitOutput,
-    SyncGitRunner, remote_ref_sha_with_timeout_nanos,
+    SyncGitRunner, SyncProcessError, remote_ref_sha_with_timeout_nanos,
 };
 
 const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -114,5 +114,39 @@ fn parser_rejects_empty_multiline_wrong_ref_noncanonical_and_extra_field_without
             remote_ref_sha_with_timeout_nanos(&mut git, Path::new("/synthetic/source"), BRANCH, 1)
                 .expect_err("invalid binding");
         assert!(!error.to_string().contains(taint));
+    }
+}
+
+#[test]
+fn process_failures_keep_nonzero_cancellation_timeout_and_wait_delay_categories_distinct() {
+    for (process_error, expected) in [
+        (SyncProcessError::Exit(Some(23)), "status 23"),
+        (SyncProcessError::Cancelled, "cancelled"),
+        (SyncProcessError::CancelledBeforeSpawn, "cancelled"),
+        (SyncProcessError::TimedOut, "timeout"),
+        (SyncProcessError::WaitDelay, "wait-delay"),
+    ] {
+        let mut git = Runner {
+            calls: Vec::new(),
+            outputs: VecDeque::from([SyncGitOutput::failed(
+                process_error,
+                b"synthetic-credential-value".as_slice(),
+            )]),
+        };
+
+        let error = remote_ref_sha_with_timeout_nanos(
+            &mut git,
+            Path::new("/synthetic/source"),
+            BRANCH,
+            15_000_000_000,
+        )
+        .expect_err("remote ref process failure");
+
+        assert!(
+            error.to_string().contains(expected),
+            "{process_error:?}: {error}"
+        );
+        assert!(!error.to_string().contains("synthetic-credential-value"));
+        assert_eq!(git.calls.len(), 1);
     }
 }

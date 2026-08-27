@@ -778,7 +778,7 @@ Status projection使用下列closed matrix，不能由实现用一个泛化succe
 #### Scenario: local commit availability short-circuit与residue
 - **GIVEN** first cat-file分别success或任意error，local fetch success/fail，second cat-file success/fail
 - **WHEN** sync确保M0在source object database可用
-- **THEN** existing path exact1 call，missing/error path exact3 calls且flags/context/process policy成立；fetch后failure保留objects/residue Cannot Claim，object-copy/libgit/network-env或initial-error-short-circuit mutants失败
+- **THEN** existing path exact1 call；first probe error后local fetch失败为exact2 calls并保留fetch首错，fetch成功后才以相同cat-file复验并成为exact3 calls；各分支flags/context/process policy成立，fetch后failure保留objects/residue Cannot Claim，object-copy/libgit/network-env、initial-error-short-circuit或统一2/3-call mutants失败
 
 #### Scenario: sync final remote CAS固定使用source root
 - **GIVEN** source与connected root的fake origin返回不同remote SHA，且availability覆盖success/failure

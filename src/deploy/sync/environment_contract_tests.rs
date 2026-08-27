@@ -105,3 +105,25 @@ fn no_match_appends_batch_mode_and_pull_editor_overrides_are_effectively_last() 
     assert!(rendered.contains(&"GIT_EDITOR=true".to_owned()));
     assert!(rendered.contains(&"GIT_SEQUENCE_EDITOR=true".to_owned()));
 }
+
+#[test]
+fn batch_mode_replacement_matches_each_unanchored_go_regexp_value_prefix() {
+    let source = vec![
+        pair("SSH_ASKPASS", "/synthetic/askpass"),
+        pair(
+            "GIT_SSH_COMMAND",
+            "ssh -oBatchMode=yesman -o BatchMode = asklater -oBatchMode=nope",
+        ),
+    ];
+
+    let environment = noninteractive_environment(&source, SyncGitEnvironment::NonInteractive);
+    let rendered = entries(&environment);
+
+    assert!(
+        rendered.contains(
+            &"GIT_SSH_COMMAND=ssh -oBatchMode=noman -o BatchMode = nolater -oBatchMode=nope"
+                .to_owned()
+        ),
+        "{rendered:?}"
+    );
+}

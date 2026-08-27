@@ -5,6 +5,10 @@ use std::fmt;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
@@ -39,6 +43,51 @@ pub struct SyncGitCall {
     pub environment: SyncGitEnvironment,
     pub timeout: Option<Duration>,
     pub wait_delay: Option<Duration>,
+    pub context: SyncProcessContext,
+}
+
+#[derive(Clone)]
+pub struct SyncProcessContext {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl SyncProcessContext {
+    pub fn background() -> Self {
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
+
+impl fmt::Debug for SyncProcessContext {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SyncProcessContext")
+            .field("cancelled", &self.is_cancelled())
+            .finish()
+    }
+}
+
+impl PartialEq for SyncProcessContext {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.cancelled, &other.cancelled)
+    }
+}
+
+impl Eq for SyncProcessContext {}
+
+impl Default for SyncProcessContext {
+    fn default() -> Self {
+        Self::background()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -48,6 +97,9 @@ pub enum SyncProcessError {
     Wait,
     Capture,
     TimedOut,
+    WaitDelay,
+    Cancelled,
+    CancelledBeforeSpawn,
 }
 
 impl SyncProcessError {
@@ -63,7 +115,8 @@ impl SyncProcessError {
             Self::Start => "start",
             Self::Exit(_) => "nonzero",
             Self::TimedOut => "timeout",
-            Self::Wait | Self::Capture => "io",
+            Self::Cancelled | Self::CancelledBeforeSpawn => "cancelled",
+            Self::Wait | Self::Capture | Self::WaitDelay => "io",
         }
     }
 
@@ -83,6 +136,12 @@ impl SyncProcessError {
             }
             Self::TimedOut => {
                 "sync-git-timeout: Git exceeded its bounded command timeout; retry after checking network access".to_owned()
+            }
+            Self::WaitDelay => {
+                "sync-git-wait-delay: Git output pipes remained open after the child exited; retry after checking descendant processes".to_owned()
+            }
+            Self::Cancelled | Self::CancelledBeforeSpawn => {
+                "sync-git-cancelled: Git was cancelled by the caller; retry when ready".to_owned()
             }
         }
     }
@@ -219,6 +278,7 @@ pub struct BranchSyncResult {
     pub remote_deploy_ref: String,
     pub deploy_ref: String,
     pub network_child_attempted: bool,
+    pub commit_availability_fetch_attempted: bool,
 }
 
 impl fmt::Debug for BranchSyncResult {
@@ -237,6 +297,10 @@ impl fmt::Debug for BranchSyncResult {
             )
             .field("deploy_ref", &safe_sha_projection(&self.deploy_ref))
             .field("network_child_attempted", &self.network_child_attempted)
+            .field(
+                "commit_availability_fetch_attempted",
+                &self.commit_availability_fetch_attempted,
+            )
             .finish()
     }
 }
@@ -253,6 +317,16 @@ pub fn synchronize_connected_branch_with_runner<Runner: SyncGitRunner>(
     branch: &str,
     runner: &mut Runner,
 ) -> (BranchSyncResult, Option<BranchSyncError>) {
+    let context = SyncProcessContext::background();
+    synchronize_connected_branch_with_runner_and_context(root, branch, &context, runner)
+}
+
+pub fn synchronize_connected_branch_with_runner_and_context<Runner: SyncGitRunner>(
+    root: &Path,
+    branch: &str,
+    context: &SyncProcessContext,
+    runner: &mut Runner,
+) -> (BranchSyncResult, Option<BranchSyncError>) {
     let mut result = BranchSyncResult {
         evidence: Value::Object(Map::new()),
         ..BranchSyncResult::default()
@@ -260,7 +334,7 @@ pub fn synchronize_connected_branch_with_runner<Runner: SyncGitRunner>(
 
     let local_head = match observe_trimmed(
         runner,
-        local_call(root, ["rev-parse", "HEAD"]),
+        local_call(context, root, ["rev-parse", "HEAD"]),
         "local-head",
         "freeze connected deploy head before pull",
     ) {
@@ -271,6 +345,7 @@ pub fn synchronize_connected_branch_with_runner<Runner: SyncGitRunner>(
 
     result.network_child_attempted = true;
     let pull = runner.run(network_call(
+        context,
         root,
         ["pull", "--no-rebase", "--no-edit", "origin", branch],
         SyncGitEnvironment::NonInteractiveMerge,
@@ -279,7 +354,7 @@ pub fn synchronize_connected_branch_with_runner<Runner: SyncGitRunner>(
 
     let remote_head = match observe_trimmed(
         runner,
-        local_call(root, ["rev-parse", &format!("origin/{branch}")]),
+        local_call(context, root, ["rev-parse", &format!("origin/{branch}")]),
         "remote-head-after-pull",
         "inspect connected remote deploy head after pull",
     ) {
@@ -313,6 +388,7 @@ pub fn synchronize_connected_branch_with_runner<Runner: SyncGitRunner>(
 
     if let Some(pull_error) = pull_error {
         let conflicts_output = runner.run(local_call(
+            context,
             root,
             ["diff", "--name-only", "--diff-filter=U", "-z"],
         ));
@@ -363,7 +439,7 @@ pub fn synchronize_connected_branch_with_runner<Runner: SyncGitRunner>(
 
     let merged_head = match observe_trimmed(
         runner,
-        local_call(root, ["rev-parse", "HEAD"]),
+        local_call(context, root, ["rev-parse", "HEAD"]),
         "merged-head",
         "freeze connected deploy head after pull",
     ) {
@@ -386,8 +462,14 @@ pub fn synchronize_connected_branch_with_runner<Runner: SyncGitRunner>(
         );
     }
 
-    if let Err(error) = require_ancestor(runner, root, &local_head, &merged_head, "local-ancestry")
-    {
+    if let Err(error) = require_ancestor(
+        runner,
+        context,
+        root,
+        &local_head,
+        &merged_head,
+        "local-ancestry",
+    ) {
         return fail(
             result,
             BranchSyncError::wrap(
@@ -396,9 +478,14 @@ pub fn synchronize_connected_branch_with_runner<Runner: SyncGitRunner>(
             ),
         );
     }
-    if let Err(error) =
-        require_ancestor(runner, root, &remote_head, &merged_head, "remote-ancestry")
-    {
+    if let Err(error) = require_ancestor(
+        runner,
+        context,
+        root,
+        &remote_head,
+        &merged_head,
+        "remote-ancestry",
+    ) {
         return fail(
             result,
             BranchSyncError::wrap(
@@ -407,7 +494,7 @@ pub fn synchronize_connected_branch_with_runner<Runner: SyncGitRunner>(
             ),
         );
     }
-    if let Err(error) = validate_ready(runner, root, branch, "connected-readiness") {
+    if let Err(error) = validate_ready(runner, context, root, branch, "connected-readiness") {
         evidence_mut(&mut result).insert("post_pull_validation".to_owned(), json!("failed"));
         return fail(
             result,
@@ -433,8 +520,29 @@ pub fn synchronize_deploy_branch_with_runner<Runner: SyncGitRunner>(
     branch: &str,
     runner: &mut Runner,
 ) -> (BranchSyncResult, Option<BranchSyncError>) {
-    let (mut result, local_error) =
-        synchronize_connected_branch_with_runner(connected_root, branch, runner);
+    let context = SyncProcessContext::background();
+    synchronize_deploy_branch_with_runner_and_context(
+        source_root,
+        connected_root,
+        branch,
+        &context,
+        runner,
+    )
+}
+
+pub fn synchronize_deploy_branch_with_runner_and_context<Runner: SyncGitRunner>(
+    source_root: &Path,
+    connected_root: &Path,
+    branch: &str,
+    context: &SyncProcessContext,
+    runner: &mut Runner,
+) -> (BranchSyncResult, Option<BranchSyncError>) {
+    let (mut result, local_error) = synchronize_connected_branch_with_runner_and_context(
+        connected_root,
+        branch,
+        context,
+        runner,
+    );
     if local_error.is_some() {
         return (result, local_error);
     }
@@ -442,6 +550,7 @@ pub fn synchronize_deploy_branch_with_runner<Runner: SyncGitRunner>(
 
     let refspec = format!("refs/heads/{branch}:refs/remotes/origin/{branch}");
     let source_fetch = runner.run(network_call(
+        context,
         source_root,
         [
             OsString::from("fetch"),
@@ -465,7 +574,11 @@ pub fn synchronize_deploy_branch_with_runner<Runner: SyncGitRunner>(
 
     let source_remote = match observe_trimmed(
         runner,
-        local_call(source_root, ["rev-parse", &format!("origin/{branch}")]),
+        local_call(
+            context,
+            source_root,
+            ["rev-parse", &format!("origin/{branch}")],
+        ),
         "source-remote-head",
         "inspect fetched source deploy ref",
     ) {
@@ -496,9 +609,15 @@ pub fn synchronize_deploy_branch_with_runner<Runner: SyncGitRunner>(
         return fail(result, error);
     }
 
-    if let Err(error) =
-        ensure_commit_available(runner, source_root, connected_root, &result.deploy_ref)
-    {
+    let availability = ensure_commit_available(
+        runner,
+        context,
+        source_root,
+        connected_root,
+        &result.deploy_ref,
+    );
+    result.commit_availability_fetch_attempted = availability.fetch_attempted;
+    if let Some(error) = availability.error {
         return fail(
             result,
             BranchSyncError::wrap(
@@ -508,7 +627,7 @@ pub fn synchronize_deploy_branch_with_runner<Runner: SyncGitRunner>(
         );
     }
 
-    let remote_now = match remote_ref_sha(runner, source_root, branch) {
+    let remote_now = match remote_ref_sha(runner, context, source_root, branch) {
         Ok(value) => value,
         Err(error) => {
             return fail(
@@ -533,14 +652,21 @@ pub fn synchronize_deploy_branch_with_runner<Runner: SyncGitRunner>(
     (result, None)
 }
 
+struct CommitAvailabilityResult {
+    fetch_attempted: bool,
+    error: Option<BranchSyncError>,
+}
+
 fn ensure_commit_available<Runner: SyncGitRunner>(
     runner: &mut Runner,
+    context: &SyncProcessContext,
     target_root: &Path,
     source_root: &Path,
     commit: &str,
-) -> Result<(), BranchSyncError> {
+) -> CommitAvailabilityResult {
     let commit_object = format!("{commit}^{{commit}}");
     let available = runner.run(local_call(
+        context,
         target_root,
         [
             OsString::from("cat-file"),
@@ -549,10 +675,14 @@ fn ensure_commit_available<Runner: SyncGitRunner>(
         ],
     ));
     if available.error.is_none() {
-        return Ok(());
+        return CommitAvailabilityResult {
+            fetch_attempted: false,
+            error: None,
+        };
     }
 
     let transfer = runner.run(local_call(
+        context,
         target_root,
         [
             OsString::from("fetch"),
@@ -568,10 +698,14 @@ fn ensure_commit_available<Runner: SyncGitRunner>(
             "fetch merged commit from connected root failed; inspect both repositories and retry",
             &transfer,
         );
-        return Err(cause);
+        return CommitAvailabilityResult {
+            fetch_attempted: true,
+            error: Some(cause),
+        };
     }
 
     let verify = runner.run(local_call(
+        context,
         target_root,
         [
             OsString::from("cat-file"),
@@ -585,26 +719,46 @@ fn ensure_commit_available<Runner: SyncGitRunner>(
             "verify fetched merged commit failed; inspect both repositories and retry",
             &verify,
         );
-        return Err(cause);
+        return CommitAvailabilityResult {
+            fetch_attempted: true,
+            error: Some(cause),
+        };
     }
-    Ok(())
+    CommitAvailabilityResult {
+        fetch_attempted: true,
+        error: None,
+    }
 }
 
 fn remote_ref_sha<Runner: SyncGitRunner>(
     runner: &mut Runner,
+    context: &SyncProcessContext,
     root: &Path,
     branch: &str,
 ) -> Result<String, BranchSyncError> {
-    remote_ref_sha_with_timeout_nanos(
+    remote_ref_sha_with_timeout_nanos_and_context(
         runner,
+        context,
         root,
         branch,
         i64::try_from(REMOTE_REF_TIMEOUT.as_nanos()).expect("15 seconds fits in i64 nanoseconds"),
     )
 }
 
+#[cfg(test)]
 fn remote_ref_sha_with_timeout_nanos<Runner: SyncGitRunner>(
     runner: &mut Runner,
+    root: &Path,
+    branch: &str,
+    timeout_nanos: i64,
+) -> Result<String, BranchSyncError> {
+    let context = SyncProcessContext::background();
+    remote_ref_sha_with_timeout_nanos_and_context(runner, &context, root, branch, timeout_nanos)
+}
+
+fn remote_ref_sha_with_timeout_nanos_and_context<Runner: SyncGitRunner>(
+    runner: &mut Runner,
+    context: &SyncProcessContext,
     root: &Path,
     branch: &str,
     timeout_nanos: i64,
@@ -633,6 +787,7 @@ fn remote_ref_sha_with_timeout_nanos<Runner: SyncGitRunner>(
         environment: SyncGitEnvironment::NonInteractive,
         timeout: Some(timeout),
         wait_delay: Some(NETWORK_GIT_WAIT_DELAY),
+        context: context.clone(),
     });
     if output.error.is_some() {
         return Err(BranchSyncError::process(
@@ -743,13 +898,14 @@ fn fail(
 
 fn validate_ready<Runner: SyncGitRunner>(
     runner: &mut Runner,
+    context: &SyncProcessContext,
     root: &Path,
     branch: &str,
     phase: &'static str,
 ) -> Result<(), BranchSyncError> {
     let current = observe_trimmed(
         runner,
-        local_call(root, ["rev-parse", "--abbrev-ref", "HEAD"]),
+        local_call(context, root, ["rev-parse", "--abbrev-ref", "HEAD"]),
         phase,
         "inspect connected root branch",
     )?;
@@ -762,6 +918,7 @@ fn validate_ready<Runner: SyncGitRunner>(
     let status = observe_trimmed(
         runner,
         local_call(
+            context,
             root,
             [
                 "status",
@@ -787,12 +944,14 @@ fn validate_ready<Runner: SyncGitRunner>(
 
 fn require_ancestor<Runner: SyncGitRunner>(
     runner: &mut Runner,
+    context: &SyncProcessContext,
     root: &Path,
     ancestor: &str,
     descendant: &str,
     phase: &'static str,
 ) -> Result<(), BranchSyncError> {
     let output = runner.run(local_call(
+        context,
         root,
         ["merge-base", "--is-ancestor", ancestor, descendant],
     ));
@@ -819,7 +978,7 @@ fn observe_trimmed<Runner: SyncGitRunner>(
     Ok(trimmed_output(&output.output))
 }
 
-fn local_call<I, S>(root: &Path, arguments: I) -> SyncGitCall
+fn local_call<I, S>(context: &SyncProcessContext, root: &Path, arguments: I) -> SyncGitCall
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
@@ -834,10 +993,16 @@ where
         environment: SyncGitEnvironment::Parent,
         timeout: None,
         wait_delay: None,
+        context: context.clone(),
     }
 }
 
-fn network_call<I, S>(root: &Path, arguments: I, environment: SyncGitEnvironment) -> SyncGitCall
+fn network_call<I, S>(
+    context: &SyncProcessContext,
+    root: &Path,
+    arguments: I,
+    environment: SyncGitEnvironment,
+) -> SyncGitCall
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
@@ -852,6 +1017,7 @@ where
         environment,
         timeout: Some(NETWORK_GIT_TIMEOUT),
         wait_delay: Some(NETWORK_GIT_WAIT_DELAY),
+        context: context.clone(),
     }
 }
 
@@ -1109,17 +1275,14 @@ fn replace_batch_mode(command: &str, batch_mode: &str) -> Option<String> {
             cursor += 1;
         }
         let value_start = cursor;
-        while lower
-            .as_bytes()
-            .get(cursor)
-            .is_some_and(u8::is_ascii_alphabetic)
-        {
-            cursor += 1;
-        }
-        if !matches!(&lower[value_start..cursor], "yes" | "no" | "ask") {
-            offset = cursor;
+        let Some(value) = ["yes", "no", "ask"]
+            .into_iter()
+            .find(|value| lower[value_start..].starts_with(value))
+        else {
+            offset = value_start.saturating_add(1);
             continue;
-        }
+        };
+        cursor += value.len();
         ranges.push(value_start..cursor);
         offset = cursor;
     }
@@ -1147,6 +1310,9 @@ fn run_system_git(call: SyncGitCall) -> SyncGitOutput {
     use std::os::unix::net::UnixStream;
     use std::sync::mpsc;
 
+    if call.context.is_cancelled() {
+        return SyncGitOutput::failed(SyncProcessError::CancelledBeforeSpawn, Vec::new());
+    }
     let (mut reader, stdout_writer) = match UnixStream::pair() {
         Ok(pair) => pair,
         Err(_) => return SyncGitOutput::failed(SyncProcessError::Capture, Vec::new()),
@@ -1184,7 +1350,7 @@ fn run_system_git(call: SyncGitCall) -> SyncGitOutput {
         let _ = sender.send(result);
     });
 
-    let (status, timed_out) = match wait_for_child(&mut child, call.timeout) {
+    let (status, stop) = match wait_for_child(&mut child, call.timeout, &call.context) {
         Ok(value) => value,
         Err(error) => {
             let _ = child.kill();
@@ -1195,10 +1361,23 @@ fn run_system_git(call: SyncGitCall) -> SyncGitOutput {
     };
     let captured = match receive_capture(receiver, &control, call.wait_delay) {
         Ok(bytes) => bytes,
-        Err(error) => return SyncGitOutput::failed(error, Vec::new()),
+        Err(error) => {
+            if let Some(stop) = stop {
+                let stop_error = match stop {
+                    ProcessStop::TimedOut => SyncProcessError::TimedOut,
+                    ProcessStop::Cancelled => SyncProcessError::Cancelled,
+                };
+                return SyncGitOutput::failed(stop_error, Vec::new());
+            }
+            return SyncGitOutput::failed(error, Vec::new());
+        }
     };
-    if timed_out {
-        return SyncGitOutput::failed(SyncProcessError::TimedOut, captured);
+    if let Some(stop) = stop {
+        let error = match stop {
+            ProcessStop::TimedOut => SyncProcessError::TimedOut,
+            ProcessStop::Cancelled => SyncProcessError::Cancelled,
+        };
+        return SyncGitOutput::failed(error, captured);
     }
     if status.success() {
         SyncGitOutput::success(captured)
@@ -1224,7 +1403,7 @@ fn receive_capture(
             Ok(value) => value,
             Err(RecvTimeoutError::Timeout) => {
                 let _ = control.shutdown(Shutdown::Both);
-                return Err(SyncProcessError::Capture);
+                return Err(SyncProcessError::WaitDelay);
             }
             Err(RecvTimeoutError::Disconnected) => return Err(SyncProcessError::Capture),
         },
@@ -1237,38 +1416,60 @@ fn receive_capture(
 fn wait_for_child(
     child: &mut std::process::Child,
     timeout: Option<Duration>,
-) -> Result<(std::process::ExitStatus, bool), SyncProcessError> {
+    context: &SyncProcessContext,
+) -> Result<(std::process::ExitStatus, Option<ProcessStop>), SyncProcessError> {
     use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::time::Instant;
 
     use rustix::process::{Pid, Signal, kill_process};
 
-    let Some(timeout) = timeout else {
-        return child
-            .wait()
-            .map(|status| (status, false))
-            .map_err(|_| SyncProcessError::Wait);
-    };
     let Some(pid) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) else {
         let _ = child.kill();
         let _ = child.wait();
         return Err(SyncProcessError::Start);
     };
     let (completed, watchdog) = mpsc::channel();
-    let timeout_thread = std::thread::spawn(move || match watchdog.recv_timeout(timeout) {
-        Err(RecvTimeoutError::Timeout) => {
-            let _ = kill_process(pid, Signal::KILL);
-            true
+    let context = context.clone();
+    let timeout_thread = std::thread::spawn(move || {
+        let deadline = timeout.map(|timeout| Instant::now() + timeout);
+        loop {
+            if context.is_cancelled() {
+                let _ = kill_process(pid, Signal::KILL);
+                return Some(ProcessStop::Cancelled);
+            }
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                let _ = kill_process(pid, Signal::KILL);
+                return Some(ProcessStop::TimedOut);
+            }
+            let interval = deadline.map_or(Duration::from_millis(10), |deadline| {
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(10))
+            });
+            match watchdog.recv_timeout(interval) {
+                Ok(()) | Err(RecvTimeoutError::Disconnected) => return None,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
         }
-        Ok(()) | Err(RecvTimeoutError::Disconnected) => false,
     });
     let status = child.wait().map_err(|_| SyncProcessError::Wait);
     let _ = completed.send(());
-    let timed_out = timeout_thread.join().map_err(|_| SyncProcessError::Wait)?;
-    status.map(|status| (status, timed_out))
+    let stop = timeout_thread.join().map_err(|_| SyncProcessError::Wait)?;
+    status.map(|status| (status, stop))
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProcessStop {
+    TimedOut,
+    Cancelled,
 }
 
 #[cfg(not(unix))]
 fn run_system_git(call: SyncGitCall) -> SyncGitOutput {
+    if call.context.is_cancelled() {
+        return SyncGitOutput::failed(SyncProcessError::CancelledBeforeSpawn, Vec::new());
+    }
     let family = call.family;
     let mut command = git_command(&call);
     command.stdout(Stdio::piped()).stderr(Stdio::piped());

@@ -5,8 +5,9 @@ use std::time::Duration;
 
 use shopify_theme_composer::deploy::sync::{
     NETWORK_GIT_TIMEOUT, NETWORK_GIT_WAIT_DELAY, REMOTE_REF_TIMEOUT, SyncGitCall,
-    SyncGitEnvironment, SyncGitFamily, SyncGitOutput, SyncGitRunner, SyncProcessError,
-    synchronize_connected_branch_with_runner, synchronize_deploy_branch_with_runner,
+    SyncGitEnvironment, SyncGitFamily, SyncGitOutput, SyncGitRunner, SyncProcessContext,
+    SyncProcessError, synchronize_connected_branch_with_runner,
+    synchronize_deploy_branch_with_runner, synchronize_deploy_branch_with_runner_and_context,
 };
 
 const L0: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -411,6 +412,7 @@ fn call_arguments_remain_structured_os_strings() {
         environment: SyncGitEnvironment::Parent,
         timeout: None,
         wait_delay: None,
+        context: SyncProcessContext::background(),
     };
     assert_eq!(arguments(&call), ["rev-parse", "HEAD"]);
 }
@@ -511,6 +513,31 @@ fn full_sync_fetches_exact_source_refspec_makes_m0_visible_and_revalidates_remot
 }
 
 #[test]
+fn full_sync_threads_one_caller_context_through_every_local_and_network_git_child() {
+    let context = SyncProcessContext::background();
+    let mut outputs = local_sync_success(L0, D0, M0);
+    outputs.extend([
+        success(Vec::new()),
+        success(D0.as_bytes()),
+        success(Vec::new()),
+        success(format!("{D0}\trefs/heads/{BRANCH}\n").into_bytes()),
+    ]);
+    let mut git = runner(outputs);
+
+    let (_, error) = synchronize_deploy_branch_with_runner_and_context(
+        Path::new("/synthetic/source"),
+        Path::new("/synthetic/connected"),
+        BRANCH,
+        &context,
+        &mut git,
+    );
+
+    assert!(error.is_none());
+    assert_eq!(git.calls.len(), 12);
+    assert!(git.calls.iter().all(|call| call.context == context));
+}
+
+#[test]
 fn source_fetch_failure_withholds_output_and_stops_before_source_ref_inspection() {
     let mut outputs = local_sync_success(L0, D0, M0);
     outputs.push(failed(31, TAINT.as_bytes()));
@@ -593,9 +620,11 @@ fn unavailable_m0_is_fetched_from_connected_root_then_verified_in_source_root() 
     ]);
     let mut git = runner(outputs);
 
-    let (_, error) = synchronize_deploy_branch_with_runner(source, connected, BRANCH, &mut git);
+    let (result, error) =
+        synchronize_deploy_branch_with_runner(source, connected, BRANCH, &mut git);
 
     assert!(error.is_none(), "{error:?}");
+    assert!(result.commit_availability_fetch_attempted);
     assert_eq!(git.calls.len(), 14);
     assert_eq!(git.calls[11].root, source);
     assert_eq!(
@@ -614,6 +643,99 @@ fn unavailable_m0_is_fetched_from_connected_root_then_verified_in_source_root() 
         arguments(&git.calls[12]),
         ["cat-file", "-e", &format!("{M0}^{{commit}}")]
     );
+}
+
+#[test]
+fn commit_availability_freezes_conditional_one_two_and_three_call_paths() {
+    let source = Path::new("/synthetic/source");
+    let connected = Path::new("/synthetic/connected");
+
+    let mut existing_outputs = local_sync_success(L0, D0, M0);
+    existing_outputs.extend([
+        success(Vec::new()),
+        success(D0.as_bytes()),
+        success(Vec::new()),
+        success(format!("{D0}\trefs/heads/{BRANCH}\n").into_bytes()),
+    ]);
+    let mut existing = runner(existing_outputs);
+    let (result, error) =
+        synchronize_deploy_branch_with_runner(source, connected, BRANCH, &mut existing);
+    assert!(error.is_none());
+    assert!(!result.commit_availability_fetch_attempted);
+    assert_eq!(existing.calls.len(), 12);
+
+    let mut fetch_failure_outputs = local_sync_success(L0, D0, M0);
+    fetch_failure_outputs.extend([
+        success(Vec::new()),
+        success(D0.as_bytes()),
+        failed(1, b"synthetic-probe-output".as_slice()),
+        failed(23, TAINT.as_bytes()),
+    ]);
+    let mut fetch_failure = runner(fetch_failure_outputs);
+    let (result, error) =
+        synchronize_deploy_branch_with_runner(source, connected, BRANCH, &mut fetch_failure);
+    let error = error.expect("local fetch failure");
+    assert!(result.commit_availability_fetch_attempted);
+    assert_eq!(result.evidence["failure_phase"], "commit-availability");
+    assert_eq!(fetch_failure.calls.len(), 12);
+    assert_eq!(arguments(&fetch_failure.calls[11])[0], "fetch");
+    assert!(!error.to_string().contains("synthetic-probe-output"));
+    assert!(!error.to_string().contains(TAINT));
+
+    let mut verify_failure_outputs = local_sync_success(L0, D0, M0);
+    verify_failure_outputs.extend([
+        success(Vec::new()),
+        success(D0.as_bytes()),
+        failed(1, Vec::new()),
+        success(Vec::new()),
+        failed(17, TAINT.as_bytes()),
+    ]);
+    let mut verify_failure = runner(verify_failure_outputs);
+    let (result, error) =
+        synchronize_deploy_branch_with_runner(source, connected, BRANCH, &mut verify_failure);
+    let error = error.expect("local verify failure");
+    assert!(result.commit_availability_fetch_attempted);
+    assert_eq!(verify_failure.calls.len(), 13);
+    assert_eq!(arguments(&verify_failure.calls[12])[0], "cat-file");
+    assert!(!error.to_string().contains(TAINT));
+}
+
+#[test]
+fn every_initial_commit_probe_error_is_swallowed_before_local_fetch_and_reverification() {
+    for probe_error in [
+        SyncProcessError::Start,
+        SyncProcessError::Exit(Some(1)),
+        SyncProcessError::Wait,
+        SyncProcessError::Capture,
+        SyncProcessError::TimedOut,
+        SyncProcessError::WaitDelay,
+        SyncProcessError::Cancelled,
+        SyncProcessError::CancelledBeforeSpawn,
+    ] {
+        let mut outputs = local_sync_success(L0, D0, M0);
+        outputs.extend([
+            success(Vec::new()),
+            success(D0.as_bytes()),
+            SyncGitOutput::failed(probe_error, TAINT.as_bytes()),
+            success(Vec::new()),
+            success(Vec::new()),
+            success(format!("{D0}\trefs/heads/{BRANCH}\n").into_bytes()),
+        ]);
+        let mut git = runner(outputs);
+
+        let (result, error) = synchronize_deploy_branch_with_runner(
+            Path::new("/synthetic/source"),
+            Path::new("/synthetic/connected"),
+            BRANCH,
+            &mut git,
+        );
+
+        assert!(error.is_none(), "probe_error={probe_error:?}: {error:?}");
+        assert!(result.commit_availability_fetch_attempted);
+        assert_eq!(git.calls.len(), 14);
+        assert_eq!(arguments(&git.calls[11])[0], "fetch");
+        assert_eq!(arguments(&git.calls[12])[0], "cat-file");
+    }
 }
 
 #[test]
@@ -699,6 +821,71 @@ fn noncanonical_l0_is_never_reused_in_argv_or_exposed_in_evidence_or_error() {
             "remote_head_after_pull",
             "remote_head_status",
         ]
+    );
+}
+
+#[test]
+fn noncanonical_d0_or_m0_stops_after_the_fixed_observation_prefix_before_identity_reuse() {
+    for (label, local, remote, merged) in [
+        ("D0", L0.as_bytes(), TAINT.as_bytes(), M0.as_bytes()),
+        ("M0", L0.as_bytes(), D0.as_bytes(), TAINT.as_bytes()),
+    ] {
+        let mut git = runner(vec![
+            success(local),
+            success(Vec::new()),
+            success(remote),
+            success(merged),
+        ]);
+
+        let (result, error) = synchronize_connected_branch_with_runner(
+            Path::new("/synthetic/connected"),
+            BRANCH,
+            &mut git,
+        );
+
+        let error = error.unwrap_or_else(|| panic!("{label} must fail identity validation"));
+        assert_eq!(result.evidence["failure_phase"], "identity-validation");
+        assert_eq!(git.calls.len(), 4, "label={label}");
+        assert!(error.to_string().contains("noncanonical-git-identity"));
+        assert!(!error.to_string().contains(TAINT));
+        assert!(
+            !serde_json::to_string(&result.evidence)
+                .expect("encode safe evidence")
+                .contains(TAINT)
+        );
+    }
+}
+
+#[test]
+fn l0_d0_and_m0_use_whole_unicode15_trim_before_canonical_identity_validation() {
+    let mut git = runner(vec![
+        success(format!("\u{205f}{L0}\u{3000}").into_bytes()),
+        success(Vec::new()),
+        success(format!("\t{D0}\r\n").into_bytes()),
+        success(format!("\u{3000}{M0}\u{205f}").into_bytes()),
+        success(Vec::new()),
+        success(Vec::new()),
+        success(BRANCH.as_bytes()),
+        success(Vec::new()),
+    ]);
+
+    let (result, error) = synchronize_connected_branch_with_runner(
+        Path::new("/synthetic/connected"),
+        BRANCH,
+        &mut git,
+    );
+
+    assert!(error.is_none(), "{error:?}");
+    assert_eq!(result.connected_head_before, L0);
+    assert_eq!(result.remote_deploy_ref, D0);
+    assert_eq!(result.deploy_ref, M0);
+    assert_eq!(
+        arguments(&git.calls[4]),
+        ["merge-base", "--is-ancestor", L0, M0]
+    );
+    assert_eq!(
+        arguments(&git.calls[5]),
+        ["merge-base", "--is-ancestor", D0, M0]
     );
 }
 
