@@ -64,6 +64,23 @@ NO_CONTENT_PASSED_CLAIMS = [
     "governed readback Git blob lookup has no internal timeout or cancellation context",
     "readback temporary-directory cleanup outcome is not observable",
 ]
+POST_THEME_CHECK_FAILURE_CLAIMS = [
+    "post-deploy Theme Check did not pass",
+    "artifact reachability through the deploy merge second parent does not prove Theme Check passed",
+    "Shopify theme publish has not been executed",
+    "all configured store rollouts have not been completed",
+    "Shopify connected branch is operator-declared and not independently read from Shopify",
+    "OpenSpec-native evidence finalization has not been completed",
+    RUNTIME_PATH_CLAIM,
+    "connected origin identity samples do not bind subsequent Git network children",
+    "runtime manifest and artifact validation symlink preflight does not bind subsequent file reads",
+    "runtime step report final read is not identity-bound to prior artifact validation",
+    "governed readback Git blob lookup has no internal timeout or cancellation context",
+    "readback temporary-directory cleanup outcome is not observable",
+    "Theme Check config filesystem reads are not regular-file, identity-bound, or internally bounded",
+    "Theme Check executable identity samples do not bind intervening child executions",
+    "Theme Check temporary snapshot cleanup outcome is not observable",
+]
 
 
 def runtime_source_state_claims(*, dirty: bool, detached: bool) -> list[str]:
@@ -682,6 +699,95 @@ class DeployBlackBoxTests(unittest.TestCase):
             1,
         )
         self.assertTrue(all("publish" not in event["argv"] for event in events))
+
+    def test_post_theme_check_failure_stops_after_verified_readback(self) -> None:
+        theme_check_config = self.sandbox.root / "config" / "theme-check.deploy.yml"
+        theme_check_config.parent.mkdir(parents=True, exist_ok=True)
+        theme_check_config.write_text("root: .\n", encoding="utf-8")
+        self.sandbox.environment["COMPOSER_DEPLOY_SHOPIFY_FAIL_CALLS"] = "5"
+
+        completed = self.sandbox.run_deploy(
+            "python-post-theme-check-failure",
+            json_output=True,
+            extra_arguments=["--theme-check-mode", "post"],
+        )
+
+        self.assertEqual(completed.returncode, 23)
+        report = self.sandbox.report("python-post-theme-check-failure")
+        self.assertEqual(report["status"], "incomplete")
+        self.assertEqual(report["deployment_status"], "readback_verified")
+        self.assertEqual(report["theme_check_status"], "failed")
+        self.assertEqual(
+            [step["status"] for step in report["steps"]],
+            ["passed", "passed", "passed", "passed", "passed", "failed"],
+        )
+        self.assertEqual(report["readback"]["status"], "passed")
+        self.assertEqual(
+            next(step for step in report["steps"] if step["id"] == "theme-check")[
+                "evidence"
+            ],
+            {
+                "exit_status": 23,
+                "failure_phase": "text-process",
+                "process_category": "nonzero",
+            },
+        )
+        self.assertEqual(report["cannot_claim"], POST_THEME_CHECK_FAILURE_CLAIMS)
+
+        events = self.sandbox.events()
+        self.assertEqual(len(events), 134)
+        self.assertEqual(
+            [event["sequence"] for event in events],
+            list(range(1, 135)),
+        )
+        self.assertEqual(sum(event["tool"] == "git" for event in events), 129)
+        self.assertEqual(sum(event["tool"] == "shopify" for event in events), 5)
+        self.assertEqual(
+            sum(event["tool"] == "git" and "push" in event["argv"] for event in events),
+            1,
+        )
+        self.assertEqual(
+            sum(
+                event["tool"] == "shopify"
+                and event["argv"][:2] == ["theme", "pull"]
+                for event in events
+            ),
+            1,
+        )
+        self.assertEqual(
+            sum(
+                event["tool"] == "shopify"
+                and event["argv"][:2] == ["theme", "check"]
+                for event in events
+            ),
+            1,
+        )
+        self.assertTrue(all("publish" not in event["argv"] for event in events))
+        self.assertEqual(
+            sum(event["tool"] == "shopify" and event["argv"] == ["version"] for event in events),
+            1,
+        )
+        self.assertFalse(
+            any(
+                event["tool"] == "shopify"
+                and event["argv"][:2] == ["theme", "check"]
+                and event["argv"][event["argv"].index("--output") + 1] == "json"
+                for event in events
+            )
+        )
+
+        manifest = json.loads(
+            (
+                self.sandbox.runtime_root("python-post-theme-check-failure")
+                / "run-manifest.json"
+            ).read_bytes()
+        )
+        self.assertEqual(manifest["status"], "failed")
+        self.assertEqual(manifest["cannot_claim"], report["cannot_claim"])
+        self.assertEqual(
+            manifest["error"],
+            "Theme Check text child failed; inspect Shopify CLI locally and retry",
+        )
 
     def test_eventual_readback_retries_mismatch_then_completes_without_stopping(self) -> None:
         self.sandbox.environment["COMPOSER_DEPLOY_PULL_SCENARIO"] = "eventual"
