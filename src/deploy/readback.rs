@@ -1331,6 +1331,22 @@ where
     Runner: ThemePullRunner + ?Sized,
     Filesystem: ReadbackFilesystem + ?Sized,
 {
+    let mut source_parser = |input: &[u8]| shopify_json_source_bytes(input).ok();
+    verify_theme_pull_with_source_parser(options, context, runner, filesystem, &mut source_parser)
+}
+
+fn verify_theme_pull_with_source_parser<Runner, Filesystem, SourceParser>(
+    options: PullOptions,
+    context: &TargetProcessContext,
+    runner: &mut Runner,
+    filesystem: &mut Filesystem,
+    source_parser: &mut SourceParser,
+) -> Result<Vec<String>, ReadbackError>
+where
+    Runner: ThemePullRunner + ?Sized,
+    Filesystem: ReadbackFilesystem + ?Sized,
+    SourceParser: FnMut(&[u8]) -> Option<Vec<u8>> + ?Sized,
+{
     if trim_space(&options.store).is_empty() {
         return Err(ReadbackError::new("store is required"));
     }
@@ -1378,13 +1394,14 @@ where
         &root,
         expected_files,
         expected_missing,
+        source_parser,
     );
     let _ = filesystem.remove_temp_root(&root);
     result
 }
 
 #[allow(clippy::too_many_arguments)]
-fn verify_theme_pull_in_root<Runner, Filesystem>(
+fn verify_theme_pull_in_root<Runner, Filesystem, SourceParser>(
     options: PullOptions,
     context: &TargetProcessContext,
     runner: &mut Runner,
@@ -1392,10 +1409,12 @@ fn verify_theme_pull_in_root<Runner, Filesystem>(
     root: &Path,
     expected_files: Option<BTreeMap<String, Vec<u8>>>,
     mut expected_missing: BTreeSet<String>,
+    source_parser: &mut SourceParser,
 ) -> Result<Vec<String>, ReadbackError>
 where
     Runner: ThemePullRunner + ?Sized,
     Filesystem: ReadbackFilesystem + ?Sized,
+    SourceParser: FnMut(&[u8]) -> Option<Vec<u8>> + ?Sized,
 {
     let paths = options
         .paths
@@ -1450,7 +1469,7 @@ where
             let pulled = filesystem
                 .read(&pulled_path)
                 .map_err(|_| ReadbackError::new(format!("read pulled file for {path}")))?;
-            compare_readback_bytes(path, expected, &pulled)?;
+            compare_readback_bytes_with_source_parser(path, expected, &pulled, source_parser)?;
         } else if let Some(dist_root) = &options.dist_root {
             let dist_path = dist_root.join(path);
             let expected = filesystem
@@ -1459,7 +1478,7 @@ where
             let pulled = filesystem
                 .read(&pulled_path)
                 .map_err(|_| ReadbackError::new(format!("read pulled file for {path}")))?;
-            compare_readback_bytes(path, &expected, &pulled)?;
+            compare_readback_bytes_with_source_parser(path, &expected, &pulled, source_parser)?;
         }
         verified.push(path.clone());
     }
@@ -1553,13 +1572,26 @@ pub fn compare_readback_bytes(
     expected: &[u8],
     pulled: &[u8],
 ) -> Result<(), ReadbackError> {
+    let mut source_parser = |input: &[u8]| shopify_json_source_bytes(input).ok();
+    compare_readback_bytes_with_source_parser(theme_path, expected, pulled, &mut source_parser)
+}
+
+fn compare_readback_bytes_with_source_parser<SourceParser>(
+    theme_path: &str,
+    expected: &[u8],
+    pulled: &[u8],
+    source_parser: &mut SourceParser,
+) -> Result<(), ReadbackError>
+where
+    SourceParser: FnMut(&[u8]) -> Option<Vec<u8>> + ?Sized,
+{
     if extension_is_json(theme_path) {
-        let expected = shopify_json_source_bytes(expected).map_err(|_| {
+        let expected = source_parser(expected).ok_or_else(|| {
             ReadbackError::new(format!(
                 "readback Shopify JSON {theme_path}: expected input is invalid"
             ))
         })?;
-        let pulled = shopify_json_source_bytes(pulled).map_err(|_| {
+        let pulled = source_parser(pulled).ok_or_else(|| {
             ReadbackError::new(format!(
                 "readback Shopify JSON {theme_path}: pulled input is invalid"
             ))
@@ -1936,4 +1968,328 @@ fn parse_json_number(input: &[u8], cursor: &mut usize) -> bool {
     }
     *cursor = index;
     true
+}
+
+#[cfg(test)]
+mod first_error_order_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    const ORDER_ROOT: &str = "/synthetic/readback-order";
+    const ORDER_DIST: &str = "/synthetic/readback-dist";
+    const JSON_PATH: &str = "templates/index.json";
+
+    #[derive(Clone)]
+    enum OrderedEntry {
+        Bytes(Vec<u8>),
+        Unreadable,
+    }
+
+    struct OrderedFilesystem {
+        entries: BTreeMap<PathBuf, OrderedEntry>,
+        events: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl ReadbackFilesystem for OrderedFilesystem {
+        fn create_temp_root(&mut self) -> io::Result<PathBuf> {
+            self.events.borrow_mut().push("temp:create".to_owned());
+            Ok(PathBuf::from(ORDER_ROOT))
+        }
+
+        fn remove_temp_root(&mut self, _path: &Path) -> io::Result<()> {
+            self.events.borrow_mut().push("temp:cleanup".to_owned());
+            Ok(())
+        }
+
+        fn metadata(&mut self, path: &Path) -> io::Result<ReadbackMetadata> {
+            self.events
+                .borrow_mut()
+                .push(format!("stat:{}", path.display()));
+            self.entries
+                .get(path)
+                .map(|_| ReadbackMetadata::non_directory())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing"))
+        }
+
+        fn read(&mut self, path: &Path) -> io::Result<Vec<u8>> {
+            self.events
+                .borrow_mut()
+                .push(format!("read:{}", path.display()));
+            match self.entries.get(path) {
+                Some(OrderedEntry::Bytes(bytes)) => Ok(bytes.clone()),
+                Some(OrderedEntry::Unreadable) => {
+                    Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
+                }
+                None => Err(io::Error::new(io::ErrorKind::NotFound, "missing")),
+            }
+        }
+    }
+
+    struct OrderedRunner {
+        events: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl ThemePullRunner for OrderedRunner {
+        fn run_theme_pull(
+            &mut self,
+            _context: &TargetProcessContext,
+            _command: &ThemePullCommand,
+        ) -> Result<Vec<u8>, ShopifyProcessError> {
+            self.events.borrow_mut().push("child".to_owned());
+            Ok(Vec::new())
+        }
+    }
+
+    fn ordered_options() -> PullOptions {
+        PullOptions {
+            store: "example.myshopify.com".to_owned(),
+            theme_id: "100000000001".to_owned(),
+            paths: vec![JSON_PATH.to_owned()],
+            dist_root: None,
+            expected_files: None,
+            expected_missing_paths: Vec::new(),
+        }
+    }
+
+    fn run_ordered(
+        options: PullOptions,
+        entries: BTreeMap<PathBuf, OrderedEntry>,
+    ) -> (Result<Vec<String>, ReadbackError>, Vec<String>) {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mut runner = OrderedRunner {
+            events: events.clone(),
+        };
+        let mut filesystem = OrderedFilesystem {
+            entries,
+            events: events.clone(),
+        };
+        let parser_events = events.clone();
+        let mut parser = move |input: &[u8]| {
+            parser_events
+                .borrow_mut()
+                .push(format!("parse:{}", String::from_utf8_lossy(input)));
+            shopify_json_source_bytes(input).ok()
+        };
+        let result = verify_theme_pull_with_source_parser(
+            options,
+            &TargetProcessContext::background(),
+            &mut runner,
+            &mut filesystem,
+            &mut parser,
+        );
+        let recorded = events.borrow().clone();
+        (result, recorded)
+    }
+
+    fn pulled_path() -> PathBuf {
+        Path::new(ORDER_ROOT).join(JSON_PATH)
+    }
+
+    fn dist_path() -> PathBuf {
+        Path::new(ORDER_DIST).join(JSON_PATH)
+    }
+
+    #[test]
+    fn authority_read_failures_precede_every_json_parser_call() {
+        let mut frozen = ordered_options();
+        frozen.expected_files = Some(BTreeMap::from([(
+            JSON_PATH.to_owned(),
+            b"expected-invalid".to_vec(),
+        )]));
+        let (result, events) = run_ordered(
+            frozen,
+            BTreeMap::from([(pulled_path(), OrderedEntry::Unreadable)]),
+        );
+        assert!(
+            result
+                .expect_err("pulled read must fail")
+                .to_string()
+                .contains("read pulled file")
+        );
+        assert_eq!(
+            events,
+            [
+                "temp:create".to_owned(),
+                "child".to_owned(),
+                format!("stat:{}", pulled_path().display()),
+                format!("read:{}", pulled_path().display()),
+                "temp:cleanup".to_owned(),
+            ]
+        );
+
+        let mut unreadable_dist = ordered_options();
+        unreadable_dist.dist_root = Some(PathBuf::from(ORDER_DIST));
+        let (result, events) = run_ordered(
+            unreadable_dist,
+            BTreeMap::from([
+                (dist_path(), OrderedEntry::Unreadable),
+                (pulled_path(), OrderedEntry::Unreadable),
+            ]),
+        );
+        assert!(
+            result
+                .expect_err("dist read must fail")
+                .to_string()
+                .contains("read dist file")
+        );
+        assert_eq!(
+            events,
+            [
+                "temp:create".to_owned(),
+                "child".to_owned(),
+                format!("stat:{}", pulled_path().display()),
+                format!("read:{}", dist_path().display()),
+                "temp:cleanup".to_owned(),
+            ]
+        );
+
+        let mut invalid_dist = ordered_options();
+        invalid_dist.dist_root = Some(PathBuf::from(ORDER_DIST));
+        let (result, events) = run_ordered(
+            invalid_dist,
+            BTreeMap::from([
+                (dist_path(), OrderedEntry::Bytes(b"dist-invalid".to_vec())),
+                (pulled_path(), OrderedEntry::Unreadable),
+            ]),
+        );
+        assert!(
+            result
+                .expect_err("pulled read must precede dist parse")
+                .to_string()
+                .contains("read pulled file")
+        );
+        assert_eq!(
+            events,
+            [
+                "temp:create".to_owned(),
+                "child".to_owned(),
+                format!("stat:{}", pulled_path().display()),
+                format!("read:{}", dist_path().display()),
+                format!("read:{}", pulled_path().display()),
+                "temp:cleanup".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn json_parser_runs_expected_then_pulled_and_stops_at_the_first_invalid_input() {
+        let mut frozen_invalid_expected = ordered_options();
+        frozen_invalid_expected.expected_files = Some(BTreeMap::from([(
+            JSON_PATH.to_owned(),
+            b"expected-invalid".to_vec(),
+        )]));
+        let (result, events) = run_ordered(
+            frozen_invalid_expected,
+            BTreeMap::from([(
+                pulled_path(),
+                OrderedEntry::Bytes(b"pulled-invalid".to_vec()),
+            )]),
+        );
+        assert!(
+            result
+                .expect_err("expected parse must fail first")
+                .to_string()
+                .contains("expected input is invalid")
+        );
+        assert_eq!(
+            events,
+            [
+                "temp:create".to_owned(),
+                "child".to_owned(),
+                format!("stat:{}", pulled_path().display()),
+                format!("read:{}", pulled_path().display()),
+                "parse:expected-invalid".to_owned(),
+                "temp:cleanup".to_owned(),
+            ]
+        );
+
+        let mut frozen_invalid_pulled = ordered_options();
+        frozen_invalid_pulled.expected_files = Some(BTreeMap::from([(
+            JSON_PATH.to_owned(),
+            br#"{"valid":true}"#.to_vec(),
+        )]));
+        let (result, events) = run_ordered(
+            frozen_invalid_pulled,
+            BTreeMap::from([(
+                pulled_path(),
+                OrderedEntry::Bytes(b"pulled-invalid".to_vec()),
+            )]),
+        );
+        assert!(
+            result
+                .expect_err("pulled parse must fail second")
+                .to_string()
+                .contains("pulled input is invalid")
+        );
+        assert_eq!(
+            events,
+            [
+                "temp:create".to_owned(),
+                "child".to_owned(),
+                format!("stat:{}", pulled_path().display()),
+                format!("read:{}", pulled_path().display()),
+                "parse:{\"valid\":true}".to_owned(),
+                "parse:pulled-invalid".to_owned(),
+                "temp:cleanup".to_owned(),
+            ]
+        );
+
+        let mut dist_invalid_expected = ordered_options();
+        dist_invalid_expected.dist_root = Some(PathBuf::from(ORDER_DIST));
+        let (result, events) = run_ordered(
+            dist_invalid_expected,
+            BTreeMap::from([
+                (dist_path(), OrderedEntry::Bytes(b"dist-invalid".to_vec())),
+                (
+                    pulled_path(),
+                    OrderedEntry::Bytes(br#"{"valid":true}"#.to_vec()),
+                ),
+            ]),
+        );
+        assert!(
+            result
+                .expect_err("dist parse must fail before pulled parse")
+                .to_string()
+                .contains("expected input is invalid")
+        );
+        assert_eq!(
+            events,
+            [
+                "temp:create".to_owned(),
+                "child".to_owned(),
+                format!("stat:{}", pulled_path().display()),
+                format!("read:{}", dist_path().display()),
+                format!("read:{}", pulled_path().display()),
+                "parse:dist-invalid".to_owned(),
+                "temp:cleanup".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn non_json_comparison_never_calls_the_json_source_parser() {
+        let mut calls = 0;
+        let mut parser = |_input: &[u8]| {
+            calls += 1;
+            None
+        };
+        compare_readback_bytes_with_source_parser(
+            "assets/theme.js",
+            b"exact",
+            b"exact",
+            &mut parser,
+        )
+        .expect("non-JSON exact bytes pass without parsing");
+        assert!(
+            compare_readback_bytes_with_source_parser(
+                "assets/theme.js",
+                b"exact",
+                b"different",
+                &mut parser,
+            )
+            .is_err()
+        );
+        assert_eq!(calls, 0);
+    }
 }

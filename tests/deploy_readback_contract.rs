@@ -166,6 +166,20 @@ fn validation_order_places_expected_missing_before_temp_and_requested_paths_afte
         ["temp:create", "temp:cleanup:/synthetic/readback-root"]
     );
     assert!(runner.calls.is_empty());
+
+    let mut create_failure = FakeFilesystem {
+        create_error: true,
+        ..FakeFilesystem::default()
+    };
+    let error = verify(
+        options(&["assets/theme.js"]),
+        &mut runner,
+        &mut create_failure,
+    )
+    .expect_err("temp creation failure must not register cleanup or start a child");
+    assert!(error.contains("create readback temporary directory"));
+    assert_eq!(create_failure.events, ["temp:create"]);
+    assert!(runner.calls.is_empty());
 }
 
 #[test]
@@ -818,6 +832,171 @@ fn readback_error_category(message: &str) -> &'static str {
         "mismatch"
     } else {
         "other"
+    }
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug)]
+enum PostStatReplacement {
+    InodeMatching,
+    InodeUnreadable,
+    AncestorMatching,
+    AncestorUnreadable,
+    SymlinkMatching,
+    SymlinkUnreadable,
+}
+
+#[cfg(unix)]
+impl PostStatReplacement {
+    fn matching(self) -> bool {
+        matches!(
+            self,
+            Self::InodeMatching | Self::AncestorMatching | Self::SymlinkMatching
+        )
+    }
+}
+
+#[cfg(unix)]
+struct PostStatFilesystem {
+    inner: SystemReadbackFilesystem,
+    replacement: PostStatReplacement,
+    root: Option<PathBuf>,
+    replacements: usize,
+}
+
+#[cfg(unix)]
+impl PostStatFilesystem {
+    fn new(replacement: PostStatReplacement) -> Self {
+        Self {
+            inner: SystemReadbackFilesystem,
+            replacement,
+            root: None,
+            replacements: 0,
+        }
+    }
+
+    fn replace_after_stat(&mut self, pulled: &Path) -> io::Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let root = self.root.as_ref().expect("temp root exists before stat");
+        match self.replacement {
+            PostStatReplacement::InodeMatching | PostStatReplacement::InodeUnreadable => {
+                std::fs::rename(pulled, root.join("detached-original"))?;
+                if self.replacement.matching() {
+                    std::fs::write(pulled, b"after-stat")?;
+                } else {
+                    std::fs::create_dir(pulled)?;
+                }
+            }
+            PostStatReplacement::AncestorMatching | PostStatReplacement::AncestorUnreadable => {
+                let ancestor = pulled.parent().expect("pulled path has an ancestor");
+                std::fs::rename(ancestor, root.join("detached-ancestor"))?;
+                std::fs::create_dir_all(ancestor)?;
+                if self.replacement.matching() {
+                    std::fs::write(pulled, b"after-stat")?;
+                } else {
+                    std::fs::create_dir(pulled)?;
+                }
+            }
+            PostStatReplacement::SymlinkMatching | PostStatReplacement::SymlinkUnreadable => {
+                std::fs::rename(pulled, root.join("detached-symlink-source"))?;
+                let target = root.join("replacement-target");
+                if self.replacement.matching() {
+                    std::fs::write(&target, b"after-stat")?;
+                }
+                symlink(target, pulled)?;
+            }
+        }
+        self.replacements += 1;
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+impl ReadbackFilesystem for PostStatFilesystem {
+    fn create_temp_root(&mut self) -> io::Result<PathBuf> {
+        let root = self.inner.create_temp_root()?;
+        self.root = Some(root.clone());
+        Ok(root)
+    }
+
+    fn remove_temp_root(&mut self, path: &Path) -> io::Result<()> {
+        self.inner.remove_temp_root(path)
+    }
+
+    fn metadata(&mut self, path: &Path) -> io::Result<ReadbackMetadata> {
+        let metadata = self.inner.metadata(path)?;
+        if self.replacements == 0 {
+            self.replace_after_stat(path)?;
+        }
+        Ok(metadata)
+    }
+
+    fn read(&mut self, path: &Path) -> io::Result<Vec<u8>> {
+        self.inner.read(path)
+    }
+}
+
+#[cfg(unix)]
+struct PostStatRunner;
+
+#[cfg(unix)]
+impl ThemePullRunner for PostStatRunner {
+    fn run_theme_pull(
+        &mut self,
+        _context: &TargetProcessContext,
+        command: &ThemePullCommand,
+    ) -> Result<Vec<u8>, ShopifyProcessError> {
+        let pulled = command.temp_root.join(&command.paths[0]);
+        std::fs::create_dir_all(pulled.parent().expect("pulled path has a parent"))
+            .expect("create pulled parent");
+        std::fs::write(pulled, b"before-stat").expect("write original pulled file");
+        Ok(Vec::new())
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn successful_stat_does_not_bind_later_reads_to_the_observed_inode_ancestor_or_target() {
+    for replacement in [
+        PostStatReplacement::InodeMatching,
+        PostStatReplacement::AncestorMatching,
+        PostStatReplacement::SymlinkMatching,
+        PostStatReplacement::InodeUnreadable,
+        PostStatReplacement::AncestorUnreadable,
+        PostStatReplacement::SymlinkUnreadable,
+    ] {
+        let mut configured = options(&["assets/theme.js"]);
+        configured.expected_files = Some(files(&[("assets/theme.js", b"after-stat")]));
+        let mut runner = PostStatRunner;
+        let mut filesystem = PostStatFilesystem::new(replacement);
+        let result = verify_theme_pull_with(
+            configured,
+            &TargetProcessContext::background(),
+            &mut runner,
+            &mut filesystem,
+        );
+        if replacement.matching() {
+            assert_eq!(
+                result.expect("matching post-stat replacement uses final read bytes"),
+                ["assets/theme.js"]
+            );
+        } else {
+            assert!(
+                result
+                    .expect_err("unreadable post-stat replacement must fail")
+                    .to_string()
+                    .contains("read pulled file")
+            );
+        }
+        assert_eq!(filesystem.replacements, 1);
+        assert!(
+            !filesystem
+                .root
+                .as_ref()
+                .expect("readback root was created")
+                .exists()
+        );
     }
 }
 
