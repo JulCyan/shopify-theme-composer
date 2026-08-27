@@ -75,6 +75,7 @@ class DeploySandbox:
         self.event_count = temporary_root / "event-count"
         self.git_count = temporary_root / "git-count"
         self.shopify_count = temporary_root / "shopify-count"
+        self.version_count = temporary_root / "version-count"
         self.pull_count = temporary_root / "pull-count"
         self.reap_barrier = temporary_root / "reap-barrier"
         self._write_fake_git()
@@ -86,6 +87,7 @@ class DeploySandbox:
             "COMPOSER_DEPLOY_EVENT_COUNT": str(self.event_count),
             "COMPOSER_DEPLOY_GIT_COUNT": str(self.git_count),
             "COMPOSER_DEPLOY_SHOPIFY_COUNT": str(self.shopify_count),
+            "COMPOSER_DEPLOY_VERSION_COUNT": str(self.version_count),
             "COMPOSER_DEPLOY_PULL_COUNT": str(self.pull_count),
             "COMPOSER_DEPLOY_PROJECT_ROOT": str(self.root),
             "COMPOSER_DEPLOY_CONNECTED_ROOT": str(self.connected),
@@ -532,7 +534,14 @@ if (
     raise SystemExit(23)
 
 if arguments == ["version"]:
-    sys.stdout.write("3.99.0-synthetic\n")
+    version_call = next_count("COMPOSER_DEPLOY_VERSION_COUNT")
+    if (
+        os.environ.get("COMPOSER_DEPLOY_THEME_CHECK_SCENARIO") == "identity-mismatch"
+        and version_call > 1
+    ):
+        sys.stdout.write("3.99.1-synthetic-drift\n")
+    else:
+        sys.stdout.write("3.99.0-synthetic\n")
     raise SystemExit(0)
 
 if arguments == ["theme", "list", "--store", "example.myshopify.com", "--json"]:

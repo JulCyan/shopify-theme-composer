@@ -1083,6 +1083,11 @@ Evidence语义 MUST保持下列层级独立：
 - **WHEN** Go oracle与Rust CLI在两次snapshot verify及parser成功后执行consistency gate、report projection与runtime finalization
 - **THEN** exact 113 children（Git109/Shopify4）、top-level1、overall=`failed`、deployment=`not_started`、Theme Check=`failed`，step为passed×3→failed→skipped×2；text/JSON各attempt一次、before-version1，after-version、push、pull均0。Rust evidence为`consistency/validation`且不把text child exit1投影为step exit status；initial vector按actual JSON attempt追加capture限制，raw preamble在stdout/stderr/report/manifest count0，Publish/Live claim均为0。先做exit consistency而改变error、运行after identity、执行任何remote write、遗漏JSON限制或泄漏raw output的mutants失败
 
+#### Scenario: pre Theme Check CLI identity drift在remote write前失败
+- **GIVEN** deploy artifact与lineage已passed，candidate text/JSON均成功且zero-error，但第二次Shopify CLI executable/version identity sample与before sample不一致
+- **WHEN** Go oracle与Rust CLI完成after sample、failure projection与runtime finalization
+- **THEN** exact 114 children（Git109/Shopify5）、top-level1、overall=`failed`、deployment=`not_started`、Theme Check=`failed`且passed×3→failed→skipped×2；Theme Check text/JSON各一次、version exact2，push/pull/Publish均0。Rust evidence exact只有`failure_phase="cli-identity"`，不得添加`process_category`或raw/digest/version；initial vector按actual JSON attempt追加capture限制，两个synthetic version在stdout/stderr/report/manifest count0。只采样before、把identity drift降为validation/process error、继续input-stability或remote write、泄漏identity bytes的mutants失败
+
 #### Scenario: post Theme Check JSON child失败只追加已attempt的capture限制
 - **GIVEN** push与scoped readback已passed，post Theme Check before-version与text child成功，JSON child以positive exit失败
 - **WHEN** Go oracle与Rust CLI完成failure projection、report与runtime finalization
@@ -1097,6 +1102,11 @@ Evidence语义 MUST保持下列层级独立：
 - **GIVEN** push与scoped readback已passed，post text child以exit1返回可解析的一项error统计，JSON child以exit0返回可解析的zero-offense array，且两者severity totals不一致
 - **WHEN** Go oracle与Rust CLI在两次snapshot verify及parser成功后执行consistency gate、report projection与runtime finalization
 - **THEN** exact 135 children（Git129/Shopify6）、top-level1、overall=`incomplete`、deployment=`readback_verified`、Readback=`passed`且Theme Check=`failed`；text/JSON各attempt一次、before-version1、after-version0、push/pull各一次。Rust evidence为`consistency/validation`且不把child exit1误投影为step exit status，post-failure vector按actual JSON attempt追加JSON capture限制；synthetic raw preamble在stdout/report/manifest count0，Publish/Live claim均为0。提前在parser前判断、继续after identity、回写readback、投影child exit1、遗漏JSON限制或泄漏raw output的mutants失败
+
+#### Scenario: post Theme Check CLI identity drift保留verified readback
+- **GIVEN** push与scoped readback已passed，post candidate text/JSON均成功且zero-error，但第二次Shopify CLI identity sample与before sample不一致
+- **WHEN** Go oracle与Rust CLI完成after sample、failure projection与runtime finalization
+- **THEN** exact 136 children（Git129/Shopify7）、top-level1、overall=`incomplete`、deployment=`readback_verified`、Readback=`passed`且Theme Check=`failed`；Theme Check text/JSON各一次、version exact2，push/pull各一次、Publish0。Rust evidence exact只有`failure_phase="cli-identity"`，post-failure vector按actual JSON attempt追加capture限制，raw/digest/version bytes在stdout/stderr/report/manifest count0。回写readback、把identity drift伪装成validation/process error、继续input-stability或passed、泄漏identity bytes的mutants失败
 
 #### Scenario: no-content与post Theme Check failure限制同时保留
 - **GIVEN** governed push/readback已passed且push evidence证明theme tree无内容变化，随后post Theme Check text child以positive exit失败

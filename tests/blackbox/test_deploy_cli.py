@@ -976,6 +976,21 @@ class DeployBlackBoxTests(unittest.TestCase):
             expected_error="Theme Check text and JSON severity totals do not match",
         )
 
+    def test_post_theme_check_cli_identity_drift_preserves_verified_readback(self) -> None:
+        self._assert_post_theme_check_validation_failure(
+            scenario="identity-mismatch",
+            run_id="python-post-theme-check-identity-mismatch",
+            failure_phase="cli-identity",
+            process_category=None,
+            expected_children=136,
+            expected_shopify_children=7,
+            expected_outputs=["text", "json"],
+            expected_claims=POST_THEME_CHECK_JSON_FAILURE_CLAIMS,
+            raw_payload=b"3.99.1-synthetic-drift",
+            expected_error="Shopify CLI identity changed during Theme Check",
+            expected_version_children=2,
+        )
+
     def _assert_post_theme_check_validation_failure(
         self,
         *,
@@ -988,6 +1003,8 @@ class DeployBlackBoxTests(unittest.TestCase):
         expected_claims: list[str],
         raw_payload: bytes,
         expected_error: str,
+        process_category: str | None = "validation",
+        expected_version_children: int = 1,
     ) -> None:
         theme_check_config = self.sandbox.root / "config" / "theme-check.deploy.yml"
         theme_check_config.parent.mkdir(parents=True, exist_ok=True)
@@ -1013,13 +1030,10 @@ class DeployBlackBoxTests(unittest.TestCase):
         theme_check = next(
             step for step in report["steps"] if step["id"] == "theme-check"
         )
-        self.assertEqual(
-            theme_check["evidence"],
-            {
-                "failure_phase": failure_phase,
-                "process_category": "validation",
-            },
-        )
+        expected_evidence = {"failure_phase": failure_phase}
+        if process_category is not None:
+            expected_evidence["process_category"] = process_category
+        self.assertEqual(theme_check["evidence"], expected_evidence)
         self.assertEqual(report["cannot_claim"], expected_claims)
         self.assertNotIn(raw_payload, completed.stdout.encode())
         self.assertNotIn(raw_payload, json.dumps(report).encode())
@@ -1049,7 +1063,7 @@ class DeployBlackBoxTests(unittest.TestCase):
                 event["tool"] == "shopify" and event["argv"] == ["version"]
                 for event in events
             ),
-            1,
+            expected_version_children,
         )
         self.assertEqual(
             sum(event["tool"] == "git" and "push" in event["argv"] for event in events),
@@ -1456,6 +1470,21 @@ class DeployBlackBoxTests(unittest.TestCase):
             expected_error="Theme Check text and JSON severity totals do not match",
         )
 
+    def test_pre_theme_check_cli_identity_drift_stops_before_remote_write(self) -> None:
+        self._assert_pre_theme_check_validation_failure(
+            scenario="identity-mismatch",
+            run_id="python-pre-theme-check-identity-mismatch",
+            failure_phase="cli-identity",
+            process_category=None,
+            expected_children=114,
+            expected_shopify_children=5,
+            expected_outputs=["text", "json"],
+            expected_claims=PRE_THEME_CHECK_JSON_FAILURE_CLAIMS,
+            raw_payload=b"3.99.1-synthetic-drift",
+            expected_error="Shopify CLI identity changed during Theme Check",
+            expected_version_children=2,
+        )
+
     def _assert_pre_theme_check_validation_failure(
         self,
         *,
@@ -1468,6 +1497,8 @@ class DeployBlackBoxTests(unittest.TestCase):
         expected_claims: list[str],
         raw_payload: bytes,
         expected_error: str,
+        process_category: str | None = "validation",
+        expected_version_children: int = 1,
     ) -> None:
         theme_check_config = self.sandbox.root / "config" / "theme-check.deploy.yml"
         theme_check_config.parent.mkdir(parents=True, exist_ok=True)
@@ -1493,13 +1524,10 @@ class DeployBlackBoxTests(unittest.TestCase):
         theme_check = next(
             step for step in report["steps"] if step["id"] == "theme-check"
         )
-        self.assertEqual(
-            theme_check["evidence"],
-            {
-                "failure_phase": failure_phase,
-                "process_category": "validation",
-            },
-        )
+        expected_evidence = {"failure_phase": failure_phase}
+        if process_category is not None:
+            expected_evidence["process_category"] = process_category
+        self.assertEqual(theme_check["evidence"], expected_evidence)
         self.assertEqual(report["cannot_claim"], expected_claims)
         self.assertNotIn(raw_payload, completed.stdout.encode())
         self.assertNotIn(raw_payload, completed.stderr.encode())
@@ -1530,7 +1558,7 @@ class DeployBlackBoxTests(unittest.TestCase):
                 event["tool"] == "shopify" and event["argv"] == ["version"]
                 for event in events
             ),
-            1,
+            expected_version_children,
         )
         self.assertFalse(any("push" in event["argv"] for event in events))
         self.assertFalse(

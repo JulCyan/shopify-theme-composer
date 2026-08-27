@@ -226,6 +226,10 @@ POST_THEME_CHECK_CONSISTENCY_FAILURE_SUMMARIES = [
     *EXECUTION_SUMMARIES,
     "step theme-check failed during consistency",
 ]
+POST_THEME_CHECK_CLI_IDENTITY_FAILURE_SUMMARIES = [
+    *EXECUTION_SUMMARIES,
+    "step theme-check failed during cli-identity",
+]
 PRE_THEME_CHECK_FAILURE_SUMMARIES = [
     *EXECUTION_SUMMARIES[:3],
     "step theme-check failed during text-process",
@@ -249,6 +253,11 @@ PRE_THEME_CHECK_JSON_PARSE_FAILURE_SUMMARIES = [
 PRE_THEME_CHECK_CONSISTENCY_FAILURE_SUMMARIES = [
     *EXECUTION_SUMMARIES[:3],
     "step theme-check failed during consistency",
+    *STEP_SUMMARIES[3:],
+]
+PRE_THEME_CHECK_CLI_IDENTITY_FAILURE_SUMMARIES = [
+    *EXECUTION_SUMMARIES[:3],
+    "step theme-check failed during cli-identity",
     *STEP_SUMMARIES[3:],
 ]
 FINAL_CAS_FAILURE_SUMMARIES = [
@@ -327,6 +336,8 @@ THEME_CHECK_CONSISTENCY_ERROR = (
 THEME_CHECK_CONSISTENCY_STOP_REASON = (
     "theme-check failed: " + THEME_CHECK_CONSISTENCY_ERROR
 )
+THEME_CHECK_IDENTITY_ERROR = "Shopify CLI identity changed during Theme Check"
+THEME_CHECK_IDENTITY_STOP_REASON = "theme-check failed: " + THEME_CHECK_IDENTITY_ERROR
 SYNC_FAILURE_SUMMARIES = [
     "step deploy-branch-sync failed during pull",
     *STEP_SUMMARIES[1:],
@@ -1690,6 +1701,22 @@ class DeployCliDifferentialTests(unittest.TestCase):
             raw_payload=b"synthetic Theme Check consistency raw sentinel",
         )
 
+    def test_post_theme_check_cli_identity_drift_preserves_readback_in_both(self) -> None:
+        self._assert_post_theme_check_validation_failure_in_both(
+            scenario="identity-mismatch",
+            run_id="deploy-cli-post-theme-check-identity-mismatch-differential",
+            failure_phase="cli-identity",
+            process_category=None,
+            expected_children=136,
+            expected_theme_check_children=2,
+            neutral_claims=NEUTRAL_POST_THEME_CHECK_JSON_FAILURE_CLAIMS,
+            expected_summaries=POST_THEME_CHECK_CLI_IDENTITY_FAILURE_SUMMARIES,
+            expected_error=THEME_CHECK_IDENTITY_ERROR,
+            expected_stop_reason=THEME_CHECK_IDENTITY_STOP_REASON,
+            raw_payload=b"3.99.1-synthetic-drift",
+            expected_version_children=2,
+        )
+
     def _assert_post_theme_check_validation_failure_in_both(
         self,
         *,
@@ -1703,6 +1730,8 @@ class DeployCliDifferentialTests(unittest.TestCase):
         expected_error: str,
         expected_stop_reason: str,
         raw_payload: bytes,
+        process_category: str | None = "validation",
+        expected_version_children: int = 1,
     ) -> None:
         for sandbox in (self.rust, self.reference):
             config = sandbox.root / "config" / "theme-check.deploy.yml"
@@ -1723,10 +1752,9 @@ class DeployCliDifferentialTests(unittest.TestCase):
             extra_arguments=["--theme-check-mode", "post"],
         )
         self.assertEqual((rust.returncode, reference.returncode), (1, 1))
-        safe_evidence = {
-            "failure_phase": failure_phase,
-            "process_category": "validation",
-        }
+        safe_evidence = {"failure_phase": failure_phase}
+        if process_category is not None:
+            safe_evidence["process_category"] = process_category
         assert_safe_equal(
             self,
             normalize_post_theme_check_failure_report(
@@ -1852,7 +1880,7 @@ class DeployCliDifferentialTests(unittest.TestCase):
                 and event.get("argv", []) == ["version"]
                 for event in rust_events
             ),
-            1,
+            expected_version_children,
         )
         self.assertEqual(
             sum(
@@ -2663,6 +2691,22 @@ class DeployCliDifferentialTests(unittest.TestCase):
             raw_payload=b"synthetic Theme Check consistency raw sentinel",
         )
 
+    def test_pre_theme_check_cli_identity_drift_stops_remote_write_in_both(self) -> None:
+        self._assert_pre_theme_check_validation_failure_in_both(
+            scenario="identity-mismatch",
+            run_id="deploy-cli-pre-theme-check-identity-mismatch-differential",
+            failure_phase="cli-identity",
+            process_category=None,
+            expected_children=114,
+            expected_theme_check_children=2,
+            neutral_claims=NEUTRAL_PRE_THEME_CHECK_JSON_FAILURE_CLAIMS,
+            expected_summaries=PRE_THEME_CHECK_CLI_IDENTITY_FAILURE_SUMMARIES,
+            expected_error=THEME_CHECK_IDENTITY_ERROR,
+            expected_stop_reason=THEME_CHECK_IDENTITY_STOP_REASON,
+            raw_payload=b"3.99.1-synthetic-drift",
+            expected_version_children=2,
+        )
+
     def _assert_pre_theme_check_validation_failure_in_both(
         self,
         *,
@@ -2676,6 +2720,8 @@ class DeployCliDifferentialTests(unittest.TestCase):
         expected_error: str,
         expected_stop_reason: str,
         raw_payload: bytes,
+        process_category: str | None = "validation",
+        expected_version_children: int = 1,
     ) -> None:
         for sandbox in (self.rust, self.reference):
             config = sandbox.root / "config" / "theme-check.deploy.yml"
@@ -2696,10 +2742,9 @@ class DeployCliDifferentialTests(unittest.TestCase):
             extra_arguments=["--theme-check-mode", "pre"],
         )
         self.assertEqual((rust.returncode, reference.returncode), (1, 1))
-        safe_evidence = {
-            "failure_phase": failure_phase,
-            "process_category": "validation",
-        }
+        safe_evidence = {"failure_phase": failure_phase}
+        if process_category is not None:
+            safe_evidence["process_category"] = process_category
         assert_safe_equal(
             self,
             normalize_pre_theme_check_failure_report(
@@ -2825,7 +2870,7 @@ class DeployCliDifferentialTests(unittest.TestCase):
                 and event.get("argv", []) == ["version"]
                 for event in rust_events
             ),
-            1,
+            expected_version_children,
         )
         self.assertFalse(any("push" in event.get("argv", []) for event in rust_events))
         self.assertFalse(
