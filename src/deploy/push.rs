@@ -66,6 +66,7 @@ pub struct PushGitCall {
 pub enum PushProcessError {
     Start,
     Exit(Option<i32>),
+    WrappedExit(Option<i32>),
     Wait,
     Capture,
     TimedOut,
@@ -78,7 +79,7 @@ impl PushProcessError {
     const fn process_category(self) -> &'static str {
         match self {
             Self::Start => "start",
-            Self::Exit(_) => "nonzero",
+            Self::Exit(_) | Self::WrappedExit(_) => "nonzero",
             Self::TimedOut => "timeout",
             Self::Cancelled | Self::CancelledBeforeSpawn => "cancelled",
             Self::Wait | Self::Capture | Self::WaitDelay => "io",
@@ -87,7 +88,7 @@ impl PushProcessError {
 
     const fn exit_code(self) -> Option<i32> {
         match self {
-            Self::Exit(Some(code)) if code > 0 => Some(code),
+            Self::Exit(code) | Self::WrappedExit(code) => code,
             _ => None,
         }
     }
@@ -588,7 +589,9 @@ impl<Runner: PushGitRunner> ConnectedGitRunner for ContextualConnectedRunner<'_,
             None => Ok(output.output),
             Some(error) => Err(match error {
                 PushProcessError::Start => ConnectedProcessError::Start,
-                PushProcessError::Exit(code) => ConnectedProcessError::Exit(code),
+                PushProcessError::Exit(code) | PushProcessError::WrappedExit(code) => {
+                    ConnectedProcessError::Exit(code)
+                }
                 PushProcessError::Wait => ConnectedProcessError::Wait,
                 PushProcessError::Capture => ConnectedProcessError::Capture,
                 PushProcessError::TimedOut => ConnectedProcessError::TimedOut,
@@ -919,18 +922,21 @@ fn run_system_git(call: PushGitCall) -> PushGitOutput {
             return PushGitOutput::failed(error, captured);
         }
     };
-    let captured = match receive_capture(receiver, &control, call.wait_delay) {
+    let captured = receive_capture(receiver, &control, call.wait_delay);
+    if call.kind == PushGitKind::Push && !status.success() {
+        return PushGitOutput::failed(
+            PushProcessError::Exit(Some(status.code().unwrap_or(-1))),
+            captured.unwrap_or_default(),
+        );
+    }
+    let captured = match captured {
         Ok(bytes) => bytes,
         Err(error) => return PushGitOutput::failed(error, Vec::new()),
     };
     if let Some(stop) = stop {
-        let error = if call.kind == PushGitKind::Push {
-            PushProcessError::Exit(status.code().filter(|code| *code > 0))
-        } else {
-            match stop {
-                ProcessStop::TimedOut => PushProcessError::TimedOut,
-                ProcessStop::Cancelled => PushProcessError::Cancelled,
-            }
+        let error = match stop {
+            ProcessStop::TimedOut => PushProcessError::TimedOut,
+            ProcessStop::Cancelled => PushProcessError::Cancelled,
         };
         return PushGitOutput::failed(error, captured);
     }
@@ -938,7 +944,7 @@ fn run_system_git(call: PushGitCall) -> PushGitOutput {
         PushGitOutput::success(captured)
     } else {
         PushGitOutput::failed(
-            PushProcessError::Exit(status.code().filter(|code| *code > 0)),
+            PushProcessError::Exit(Some(status.code().unwrap_or(-1))),
             captured,
         )
     }
@@ -1040,7 +1046,7 @@ fn run_system_git(call: PushGitCall) -> PushGitOutput {
         PushGitOutput::success(captured)
     } else {
         PushGitOutput::failed(
-            PushProcessError::Exit(output.status.code().filter(|code| *code > 0)),
+            PushProcessError::Exit(Some(output.status.code().unwrap_or(-1))),
             captured,
         )
     }

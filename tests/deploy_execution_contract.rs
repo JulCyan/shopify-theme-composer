@@ -1472,38 +1472,14 @@ fn post_theme_check_failure_keeps_readback_fact_but_marks_delivery_incomplete() 
     );
 }
 
-#[test]
-fn ambiguous_push_with_confirmed_remote_is_incomplete_but_preserves_pushed_fact() {
+fn push_failure_adapter(
+    evidence: serde_json::Value,
+    pushed_ref: Option<String>,
+    observed_exit_code: Option<i32>,
+) -> FakeAdapter {
     let artifact = artifact_report();
     let lineage = lineage_report();
-    let deploy_commit = lineage
-        .deploy_commit
-        .clone()
-        .expect("synthetic lineage deploy commit");
-    let pushed_ref = "origin/deploy/main/store/default".to_owned();
-    let ambiguous = serde_json::json!({
-        "deploy_commit": deploy_commit,
-        "deploy_content_changed": true,
-        "deploy_delta_path_count": 1,
-        "deploy_delta_paths": ["layout/theme.liquid"],
-        "deploy_delta_paths_withheld": false,
-        "post_push_verification_stage": "push-command-outcome",
-        "post_push_verification_status": "incomplete",
-        "push_command_attempted": true,
-        "push_command_status": "ambiguous",
-        "push_command_succeeded": false,
-        "push_result": "updated",
-        "remote_binding_readback_attempted": true,
-        "remote_binding_status": "deploy_merge_confirmed",
-        "remote_sha": "dddddddddddddddddddddddddddddddddddddddd",
-        "failure_phase": "push-command",
-        "process_category": "nonzero",
-        "exit_status": 23,
-    });
-    let mut returned_ambiguous = ambiguous.clone();
-    returned_ambiguous["output"] = serde_json::json!("synthetic-ambiguous-output-secret");
-    returned_ambiguous["unknown"] = serde_json::json!("synthetic-unknown-secret");
-    let mut adapter = FakeAdapter {
+    FakeAdapter {
         events: Vec::new(),
         source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_B.to_owned())]),
         validation: Some(Ok(())),
@@ -1528,39 +1504,220 @@ fn ambiguous_push_with_confirmed_remote_is_incomplete_but_preserves_pushed_fact(
             (
                 ExecutionStepResult {
                     summary: "step push failed during push-command".to_owned(),
-                    evidence: Some(returned_ambiguous),
-                    pushed_ref: Some(pushed_ref.clone()),
+                    evidence: Some(evidence),
+                    pushed_ref,
                     ..ExecutionStepResult::default()
                 },
                 Some(ExecutionError::with_exit_code(
-                    "governed exact-ref push outcome is ambiguous",
-                    Some(23),
+                    "governed exact-ref push failed",
+                    observed_exit_code,
                 )),
             ),
         ]),
-    };
+    }
+}
 
-    let outcome = execute_with_adapter(
-        plan(vec![
-            step(StepId::Artifact, false),
-            step(StepId::ArtifactLineageMerge, false),
-            step(StepId::Push, true),
-        ]),
-        &mut adapter,
-    );
+fn ambiguous_push_evidence(
+    binding_status: &str,
+    remote_sha: Option<&str>,
+    exit_status: Option<i32>,
+) -> serde_json::Value {
+    let mut evidence = serde_json::json!({
+        "deploy_commit": "dddddddddddddddddddddddddddddddddddddddd",
+        "deploy_content_changed": true,
+        "deploy_delta_path_count": 1,
+        "deploy_delta_paths": ["layout/theme.liquid"],
+        "deploy_delta_paths_withheld": false,
+        "post_push_verification_stage": "push-command-outcome",
+        "post_push_verification_status": "incomplete",
+        "push_command_attempted": true,
+        "push_command_status": "ambiguous",
+        "push_command_succeeded": false,
+        "push_result": "updated",
+        "remote_binding_readback_attempted": true,
+        "remote_binding_status": binding_status,
+        "failure_phase": "push-command",
+        "process_category": "nonzero",
+    });
+    if let Some(remote_sha) = remote_sha {
+        evidence["remote_sha"] = serde_json::json!(remote_sha);
+    }
+    if let Some(exit_status) = exit_status.filter(|status| *status > 0) {
+        evidence["exit_status"] = serde_json::json!(exit_status);
+    }
+    evidence
+}
 
-    assert_eq!(outcome.report.status, ExecutionStatus::Incomplete);
-    assert_eq!(outcome.report.deployment_status, DeploymentStatus::Pushed);
-    assert_eq!(
-        outcome.report.pushed_ref.as_deref(),
-        Some(pushed_ref.as_str())
-    );
-    assert_eq!(outcome.report.steps[2].status, Some(StepStatus::Failed));
-    assert_eq!(outcome.report.steps[2].evidence, Some(ambiguous));
-    let encoded = encode_struct(&outcome.report).expect("encode ambiguous report");
-    assert!(!encoded.contains("synthetic-ambiguous-output-secret"));
-    assert!(!encoded.contains("synthetic-unknown-secret"));
-    assert_eq!(outcome.error.expect("ambiguous push error").exit_code(), 23);
+#[test]
+fn direct_exit_push_matrix_preserves_exit_and_closed_report_shape_after_every_readback_outcome() {
+    let pushed_ref = "origin/deploy/main/store/default";
+    for (
+        label,
+        binding_status,
+        remote_sha,
+        observed_exit_code,
+        expected_cli_exit,
+        expected_pushed_ref,
+        expected_deployment,
+    ) in [
+        (
+            "ordinary-confirmed",
+            "deploy_merge_confirmed",
+            Some("dddddddddddddddddddddddddddddddddddddddd"),
+            23,
+            23,
+            Some(pushed_ref),
+            DeploymentStatus::Pushed,
+        ),
+        (
+            "ordinary-mismatch",
+            "deploy_merge_not_confirmed",
+            Some(SHA_A),
+            23,
+            23,
+            None,
+            DeploymentStatus::Failed,
+        ),
+        (
+            "ordinary-readback-failed",
+            "readback_failed",
+            None,
+            23,
+            23,
+            None,
+            DeploymentStatus::Failed,
+        ),
+        (
+            "post-spawn-cancel-confirmed",
+            "deploy_merge_confirmed",
+            Some("dddddddddddddddddddddddddddddddddddddddd"),
+            -1,
+            1,
+            Some(pushed_ref),
+            DeploymentStatus::Pushed,
+        ),
+    ] {
+        let expected =
+            ambiguous_push_evidence(binding_status, remote_sha, Some(observed_exit_code));
+        let mut returned = expected.clone();
+        returned["output"] = serde_json::json!("synthetic-ambiguous-output-secret");
+        returned["unknown"] = serde_json::json!("synthetic-unknown-secret");
+        let mut adapter = push_failure_adapter(
+            returned,
+            expected_pushed_ref.map(str::to_owned),
+            Some(observed_exit_code),
+        );
+
+        let outcome = execute_with_adapter(
+            plan(vec![
+                step(StepId::Artifact, false),
+                step(StepId::ArtifactLineageMerge, false),
+                step(StepId::Push, true),
+            ]),
+            &mut adapter,
+        );
+
+        assert_eq!(
+            outcome.report.status,
+            ExecutionStatus::Incomplete,
+            "{label}"
+        );
+        assert_eq!(
+            outcome.report.deployment_status, expected_deployment,
+            "{label}"
+        );
+        assert_eq!(
+            outcome.report.pushed_ref.as_deref(),
+            expected_pushed_ref,
+            "{label}"
+        );
+        assert_eq!(outcome.report.steps[2].status, Some(StepStatus::Failed));
+        assert_eq!(outcome.report.steps[2].evidence, Some(expected), "{label}");
+        assert_eq!(
+            outcome.report.cannot_claim,
+            ["remote evidence is incomplete"],
+            "{label}"
+        );
+        let encoded = encode_struct(&outcome.report).expect("encode ambiguous report");
+        assert_eq!(
+            encoded.matches("synthetic-ambiguous-output-secret").count(),
+            0
+        );
+        assert_eq!(encoded.matches("synthetic-unknown-secret").count(), 0);
+        let error = outcome.error.expect("ambiguous push error");
+        assert_eq!(error.observed_exit_code(), Some(observed_exit_code));
+        assert_eq!(error.exit_code(), expected_cli_exit, "{label}");
+    }
+}
+
+#[test]
+fn ordinary_push_error_matrix_keeps_empty_domain_shape_and_global_exit_fallback() {
+    for (label, category, observed_exit_code, expected_cli_exit) in [
+        ("missing-start", "start", None, 1),
+        ("pre-spawn-cancel", "cancelled", None, 1),
+        ("wait-delay", "io", None, 1),
+        ("wrapped-exit", "nonzero", Some(23), 23),
+    ] {
+        let mut returned = serde_json::json!({
+            "failure_phase": "push-command",
+            "process_category": category,
+            "output": "ordinary-child-output-must-remain-memory-only",
+            "push_command_status": "ordinary",
+            "remote_binding_readback_attempted": true,
+            "remote_binding_status": "deploy_merge_confirmed",
+        });
+        let mut expected = serde_json::json!({
+            "failure_phase": "push-command",
+            "process_category": category,
+        });
+        if let Some(exit_status) = observed_exit_code.filter(|status| *status > 0) {
+            returned["exit_status"] = serde_json::json!(exit_status);
+            expected["exit_status"] = serde_json::json!(exit_status);
+        }
+        let mut adapter = push_failure_adapter(returned, None, observed_exit_code);
+
+        let outcome = execute_with_adapter(
+            plan(vec![
+                step(StepId::Artifact, false),
+                step(StepId::ArtifactLineageMerge, false),
+                step(StepId::Push, true),
+            ]),
+            &mut adapter,
+        );
+
+        assert_eq!(
+            outcome.report.status,
+            ExecutionStatus::Incomplete,
+            "{label}"
+        );
+        assert_eq!(
+            outcome.report.deployment_status,
+            DeploymentStatus::Failed,
+            "{label}"
+        );
+        assert!(outcome.report.pushed_ref.is_none(), "{label}");
+        assert_eq!(outcome.report.steps[2].evidence, Some(expected), "{label}");
+        assert_eq!(
+            outcome.report.cannot_claim,
+            ["remote evidence is incomplete"],
+            "{label}"
+        );
+        let encoded = encode_struct(&outcome.report).expect("encode ordinary push failure");
+        assert_eq!(
+            encoded
+                .matches("ordinary-child-output-must-remain-memory-only")
+                .count(),
+            0,
+            "{label}"
+        );
+        assert!(
+            !encoded.contains("remote_binding_readback_attempted"),
+            "{label}"
+        );
+        let error = outcome.error.expect("ordinary push error");
+        assert_eq!(error.observed_exit_code(), observed_exit_code, "{label}");
+        assert_eq!(error.exit_code(), expected_cli_exit, "{label}");
+    }
 }
 
 struct GitRunner {

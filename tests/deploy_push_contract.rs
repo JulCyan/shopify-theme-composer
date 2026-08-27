@@ -567,7 +567,7 @@ fn ambiguous_exit_readback_uses_a_fresh_context_after_the_push_context_is_cancel
             remote_output(D0),
             PushGitOutput::success(Vec::new()),
             PushGitOutput::success(b"layout/theme.liquid\0".to_vec()),
-            PushGitOutput::failed(PushProcessError::Exit(None), Vec::new()),
+            PushGitOutput::failed(PushProcessError::Exit(Some(-1)), Vec::new()),
             remote_output(DEPLOY),
         ]),
         connected_outputs: VecDeque::from([
@@ -583,7 +583,12 @@ fn ambiguous_exit_readback_uses_a_fresh_context_after_the_push_context_is_cancel
     let (result, error) =
         push_governed_deploy_with_runner(&options, &mut runner, governance(Rc::clone(&events)));
 
-    assert!(error.is_some(), "ambiguous child exit remains incomplete");
+    let error = error.expect("ambiguous child exit remains incomplete");
+    assert_eq!(
+        error.exit_code(),
+        Some(-1),
+        "post-spawn signal ExitCode must reach the global fallback boundary"
+    );
     assert_eq!(
         result.evidence["remote_binding_status"],
         "deploy_merge_confirmed"
@@ -631,6 +636,7 @@ fn non_exit_push_failures_never_read_remote_or_retain_precommand_delta() {
         PushProcessError::Start,
         PushProcessError::Wait,
         PushProcessError::Capture,
+        PushProcessError::TimedOut,
         PushProcessError::WaitDelay,
         PushProcessError::Cancelled,
         PushProcessError::CancelledBeforeSpawn,
@@ -667,6 +673,50 @@ fn non_exit_push_failures_never_read_remote_or_retain_precommand_delta() {
             "{failure:?}"
         );
     }
+}
+
+#[test]
+fn wrapped_exit_preserves_its_code_but_is_not_a_direct_exit_for_ambiguous_readback() {
+    let options = options(D0, M0);
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let mut runner = FakeRunner {
+        events: Rc::clone(&events),
+        push_outputs: VecDeque::from([
+            remote_output(D0),
+            PushGitOutput::success(Vec::new()),
+            PushGitOutput::success(b"layout/theme.liquid\0memory-only-delta".to_vec()),
+            PushGitOutput::failed(
+                PushProcessError::WrappedExit(Some(23)),
+                b"wrapped-child-output-must-remain-memory-only".to_vec(),
+            ),
+        ]),
+        connected_outputs: VecDeque::from([
+            Ok(ORIGIN.as_bytes().to_vec()),
+            Ok(ORIGIN.as_bytes().to_vec()),
+        ]),
+    };
+
+    let (result, error) =
+        push_governed_deploy_with_runner(&options, &mut runner, governance(Rc::clone(&events)));
+
+    assert_eq!(result.evidence, serde_json::json!({}));
+    assert!(result.pushed_ref.is_none());
+    let error = error.expect("wrapped exit remains an ordinary push failure");
+    assert_eq!(error.phase(), "push-command");
+    assert_eq!(error.process_category(), Some("nonzero"));
+    assert_eq!(error.exit_code(), Some(23));
+    assert_eq!(
+        events
+            .borrow()
+            .iter()
+            .filter(
+                |event| matches!(event, Event::Push(call) if call.kind == PushGitKind::RemoteRef)
+            )
+            .count(),
+        1,
+        "wrapped exit must not trigger the second ambiguous readback"
+    );
+    assert!(!format!("{result:?} {error}").contains("wrapped-child-output"));
 }
 
 #[test]
@@ -794,7 +844,7 @@ mod system_process_contract {
         let context = PushProcessContext::background();
         if scenario == "cancel-before" {
             context.cancel();
-        } else if scenario == "cancel-after" {
+        } else if scenario == "cancel-after" || scenario == "cancel-held-pipe" {
             let cancellation = context.clone();
             let ready =
                 PathBuf::from(std::env::var_os("FAKE_PUSH_READY").expect("fake push ready path"));
@@ -818,16 +868,23 @@ mod system_process_contract {
             kind: PushGitKind::Push,
             family: PushGitFamily::CombinedOutput,
             environment: PushGitEnvironment::NonInteractive,
-            timeout: Some(if scenario == "cancel-after" {
-                Duration::from_secs(10)
-            } else {
-                Duration::from_secs(2)
-            }),
-            wait_delay: Some(if scenario == "held-pipe" {
-                Duration::from_millis(50)
-            } else {
-                NETWORK_GIT_WAIT_DELAY
-            }),
+            timeout: Some(
+                if scenario == "cancel-after" || scenario == "cancel-held-pipe" {
+                    Duration::from_secs(10)
+                } else {
+                    Duration::from_secs(2)
+                },
+            ),
+            wait_delay: Some(
+                if matches!(
+                    scenario.as_str(),
+                    "held-pipe" | "exit23-held-pipe" | "cancel-held-pipe"
+                ) {
+                    Duration::from_millis(50)
+                } else {
+                    NETWORK_GIT_WAIT_DELAY
+                },
+            ),
             cwd: Some(project),
             context,
         };
@@ -842,12 +899,23 @@ mod system_process_contract {
                 assert_eq!(output.error, Some(PushProcessError::WaitDelay));
                 assert!(started.elapsed() < Duration::from_secs(1));
             }
+            "exit23-held-pipe" => {
+                assert_eq!(output.error, Some(PushProcessError::Exit(Some(23))));
+                assert!(started.elapsed() < Duration::from_secs(1));
+            }
             "cancel-before" => {
                 assert_eq!(output.error, Some(PushProcessError::CancelledBeforeSpawn));
             }
             "cancel-after" => {
-                assert!(matches!(output.error, Some(PushProcessError::Exit(_))));
+                assert_eq!(output.error, Some(PushProcessError::Exit(Some(-1))));
                 assert!(started.elapsed() < Duration::from_secs(5));
+            }
+            "cancel-held-pipe" => {
+                assert_eq!(output.error, Some(PushProcessError::Exit(Some(-1))));
+                assert!(started.elapsed() < Duration::from_secs(5));
+            }
+            "missing" => {
+                assert_eq!(output.error, Some(PushProcessError::Start));
             }
             _ => panic!("unexpected push child scenario"),
         }
@@ -895,6 +963,19 @@ mod system_process_contract {
     }
 
     #[test]
+    fn system_runner_prioritizes_push_exit_over_a_descendant_held_pipe() {
+        for scenario in ["exit23-held-pipe", "cancel-held-pipe"] {
+            let fixture = ProcessFixture::new(scenario);
+            let output = fixture.run_child();
+            assert!(
+                output.status.success(),
+                "{scenario} process child failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[test]
     fn system_runner_distinguishes_pre_spawn_and_post_spawn_cancellation() {
         let before = ProcessFixture::new("cancel-before");
         let output = before.run_child();
@@ -913,11 +994,21 @@ mod system_process_contract {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(after.log.exists());
+
+        let missing = ProcessFixture::new("missing");
+        let output = missing.run_child();
+        assert!(
+            output.status.success(),
+            "missing executable child failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!missing.log.exists());
     }
 
     struct ProcessFixture {
         _temporary: tempfile::TempDir,
         tools: PathBuf,
+        missing_tools: PathBuf,
         root: PathBuf,
         project: PathBuf,
         log: PathBuf,
@@ -929,9 +1020,11 @@ mod system_process_contract {
         fn new(scenario: &'static str) -> Self {
             let temporary = tempfile::tempdir().expect("create push process fixture");
             let tools = temporary.path().join("tools");
+            let missing_tools = temporary.path().join("missing-tools");
             let root = temporary.path().join("connected");
             let project = temporary.path().join("project");
             fs::create_dir(&tools).expect("create fake tools");
+            fs::create_dir(&missing_tools).expect("create missing tools directory");
             fs::create_dir(&root).expect("create connected root");
             fs::create_dir(&project).expect("create project root");
             let log = temporary.path().join("git.log");
@@ -951,6 +1044,15 @@ if [ "$FAKE_PUSH_SCENARIO" = 'held-pipe' ]; then
   (sleep 0.3) &
   exit 0
 fi
+if [ "$FAKE_PUSH_SCENARIO" = 'exit23-held-pipe' ]; then
+  (sleep 0.3) &
+  exit 23
+fi
+if [ "$FAKE_PUSH_SCENARIO" = 'cancel-held-pipe' ]; then
+  (sleep 0.3) &
+  : > "$FAKE_PUSH_READY"
+  exec sleep 8
+fi
 if [ "$FAKE_PUSH_SCENARIO" = 'cancel-after' ]; then
   : > "$FAKE_PUSH_READY"
   exec sleep 8
@@ -966,6 +1068,7 @@ printf '%s\n' 'stdout-second'
             Self {
                 _temporary: temporary,
                 tools,
+                missing_tools,
                 root,
                 project,
                 log,
@@ -975,9 +1078,14 @@ printf '%s\n' 'stdout-second'
         }
 
         fn run_child(&self) -> std::process::Output {
-            let mut path = self.tools.as_os_str().to_owned();
-            path.push(":");
-            path.push(std::env::var_os("PATH").unwrap_or_default());
+            let path = if self.scenario == "missing" {
+                self.missing_tools.as_os_str().to_owned()
+            } else {
+                let mut path = self.tools.as_os_str().to_owned();
+                path.push(":");
+                path.push(std::env::var_os("PATH").unwrap_or_default());
+                path
+            };
             Command::new(std::env::current_exe().expect("current test executable"))
                 .args([
                     "--exact",

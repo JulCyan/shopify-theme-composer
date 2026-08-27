@@ -3267,13 +3267,17 @@ fn theme_check_process_error(
 ) -> ThemeCheckError {
     let detail = match error {
         PushProcessError::Start => "Git process start failed",
-        PushProcessError::Exit(Some(code)) if code > 0 => {
+        PushProcessError::Exit(Some(code)) | PushProcessError::WrappedExit(Some(code))
+            if code > 0 =>
+        {
             return ThemeCheckError::new(
                 category,
                 format!("{action}: Git exited with status {code}; inspect local Git and retry"),
             );
         }
-        PushProcessError::Exit(_) => "Git terminated without a positive exit status",
+        PushProcessError::Exit(_) | PushProcessError::WrappedExit(_) => {
+            "Git terminated without a positive exit status"
+        }
         PushProcessError::Wait => "Git process wait failed",
         PushProcessError::Capture => "Git stdout capture failed",
         PushProcessError::TimedOut => "Git process timed out",

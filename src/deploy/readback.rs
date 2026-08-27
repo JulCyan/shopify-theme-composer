@@ -630,7 +630,9 @@ fn readback_error_from_push_process(
 ) -> ReadbackError {
     let category = match error {
         PushProcessError::Start => ReadbackProcessCategory::Start,
-        PushProcessError::Exit(_) => ReadbackProcessCategory::Nonzero,
+        PushProcessError::Exit(_) | PushProcessError::WrappedExit(_) => {
+            ReadbackProcessCategory::Nonzero
+        }
         PushProcessError::TimedOut => ReadbackProcessCategory::Timeout,
         PushProcessError::Cancelled | PushProcessError::CancelledBeforeSpawn => {
             ReadbackProcessCategory::Cancelled
@@ -640,7 +642,11 @@ fn readback_error_from_push_process(
         }
     };
     let exit_code = match error {
-        PushProcessError::Exit(Some(code)) if code > 0 => Some(code),
+        PushProcessError::Exit(Some(code)) | PushProcessError::WrappedExit(Some(code))
+            if code > 0 =>
+        {
+            Some(code)
+        }
         _ => None,
     };
     ReadbackError::from_safe_process(safe_context, category, exit_code)
@@ -1233,7 +1239,9 @@ fn unique_regular_blob_error() -> ReadbackError {
 
 fn safe_governed_git_error(error: PushProcessError, context: &str) -> String {
     match error {
-        PushProcessError::Exit(Some(code)) if code > 0 => {
+        PushProcessError::Exit(Some(code)) | PushProcessError::WrappedExit(Some(code))
+            if code > 0 =>
+        {
             format!("{context}: Git exited with status {code}; inspect local Git and retry")
         }
         PushProcessError::Start => {
@@ -1245,7 +1253,7 @@ fn safe_governed_git_error(error: PushProcessError, context: &str) -> String {
         PushProcessError::Cancelled | PushProcessError::CancelledBeforeSpawn => {
             format!("{context}: Git process was cancelled; retry when the caller is ready")
         }
-        PushProcessError::Exit(_) => format!(
+        PushProcessError::Exit(_) | PushProcessError::WrappedExit(_) => format!(
             "{context}: Git terminated without a positive exit status; inspect local Git and retry"
         ),
         PushProcessError::Wait | PushProcessError::Capture | PushProcessError::WaitDelay => {
