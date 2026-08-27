@@ -38,6 +38,8 @@ pub const THEME_CHECK_EXECUTABLE_IDENTITY_CANNOT_CLAIM: &str =
 pub const THEME_CHECK_JSON_CAPTURE_CANNOT_CLAIM: &str =
     "Theme Check JSON child capture has no internal timeout or output bound";
 pub const THEME_CHECK_TEXT_OUTPUT_LIMIT: usize = 64 << 20;
+pub const THEME_CHECK_ABSOLUTE_ZERO_POLICY: &str = "absolute-zero-errors";
+pub const THEME_CHECK_RATCHET_POLICY: &str = "frozen-deploy-changed-file-ratchet-v1";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ThemeCheckError {
@@ -333,6 +335,145 @@ pub fn project_theme_check_blocking_error(
         end_row: offense.end_row,
         end_column: offense.end_column,
     })
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ThemeCheckRatchetReport {
+    pub passed: bool,
+    pub policy: &'static str,
+    pub candidate_root_sha256: String,
+    pub baseline_root_sha256: String,
+    pub candidate_errors: i64,
+    pub baseline_errors: i64,
+    pub candidate_warnings: i64,
+    pub baseline_warnings: i64,
+    pub candidate_infos: i64,
+    pub baseline_infos: i64,
+    pub warning_delta: i64,
+    pub changed_files: Vec<String>,
+    pub removed_files: Vec<String>,
+    pub unchanged_mismatch_files: Vec<String>,
+    pub blocking_errors: Vec<ThemeCheckBlockingError>,
+}
+
+pub fn theme_check_requires_baseline(candidate: &ThemeCheckSnapshot) -> bool {
+    candidate.error_count() != 0
+}
+
+pub fn compare_theme_check_snapshots(
+    candidate: &ThemeCheckSnapshot,
+    baseline: &ThemeCheckSnapshot,
+) -> ThemeCheckRatchetReport {
+    let candidate_warnings = candidate.warning_count();
+    let baseline_warnings = baseline.warning_count();
+    let mut changed_files = Vec::new();
+    let mut removed_files = Vec::new();
+    let mut unchanged_mismatch_files = Vec::new();
+    let mut blocking_errors = Vec::new();
+
+    for (path, candidate_hash) in &candidate.file_sha256 {
+        if baseline.file_sha256.get(path) != Some(candidate_hash) {
+            changed_files.push(path.clone());
+            blocking_errors.extend(candidate.errors.get(path).into_iter().flatten().cloned());
+            continue;
+        }
+        let candidate_offenses = candidate
+            .errors
+            .get(path)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let baseline_offenses = baseline
+            .errors
+            .get(path)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let candidate_counts = theme_check_offense_multiset(candidate_offenses);
+        let baseline_counts = theme_check_offense_multiset(baseline_offenses);
+        if candidate_counts == baseline_counts {
+            continue;
+        }
+        unchanged_mismatch_files.push(path.clone());
+        for (key, count) in candidate_counts {
+            let mut remaining = count.wrapping_sub(*baseline_counts.get(&key).unwrap_or(&0));
+            if remaining <= 0 {
+                continue;
+            }
+            for offense in candidate_offenses {
+                if remaining == 0 {
+                    break;
+                }
+                if theme_check_offense_key(offense) == key {
+                    blocking_errors.push(offense.clone());
+                    remaining -= 1;
+                }
+            }
+        }
+    }
+    for path in baseline.file_sha256.keys() {
+        if !candidate.file_sha256.contains_key(path) {
+            removed_files.push(path.clone());
+        }
+    }
+
+    changed_files.sort();
+    removed_files.sort();
+    unchanged_mismatch_files.sort();
+    let mut keyed_blockers = blocking_errors
+        .into_iter()
+        .map(|offense| (theme_check_offense_key(&offense), offense))
+        .collect::<Vec<_>>();
+    keyed_blockers.sort_by(|left, right| left.0.cmp(&right.0));
+    let blocking_errors = keyed_blockers
+        .iter()
+        .map(|(_, offense)| {
+            project_theme_check_blocking_error(offense)
+                .expect("ratchet blockers are always error offenses")
+        })
+        .collect::<Vec<_>>();
+    let passed = blocking_errors.is_empty() && unchanged_mismatch_files.is_empty();
+
+    ThemeCheckRatchetReport {
+        passed,
+        policy: THEME_CHECK_RATCHET_POLICY,
+        candidate_root_sha256: candidate.root_sha256.clone().unwrap_or_default(),
+        baseline_root_sha256: baseline.root_sha256.clone().unwrap_or_default(),
+        candidate_errors: candidate.error_count(),
+        baseline_errors: baseline.error_count(),
+        candidate_warnings,
+        baseline_warnings,
+        candidate_infos: candidate.info_count(),
+        baseline_infos: baseline.info_count(),
+        warning_delta: candidate_warnings.wrapping_sub(baseline_warnings),
+        changed_files,
+        removed_files,
+        unchanged_mismatch_files,
+        blocking_errors,
+    }
+}
+
+fn theme_check_offense_multiset(offenses: &[ThemeCheckOffense]) -> BTreeMap<String, i64> {
+    let mut counts = BTreeMap::new();
+    for offense in offenses {
+        let count = counts
+            .entry(theme_check_offense_key(offense))
+            .or_insert(0i64);
+        *count = count.wrapping_add(1);
+    }
+    counts
+}
+
+fn theme_check_offense_key(offense: &ThemeCheckOffense) -> String {
+    format!(
+        "{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}",
+        offense.path,
+        offense.check,
+        offense.severity.as_str(),
+        offense.start_row,
+        offense.start_column,
+        offense.end_row,
+        offense.end_column,
+        offense.message
+    )
 }
 
 pub fn parse_theme_check_text_summary(
