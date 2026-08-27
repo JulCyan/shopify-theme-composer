@@ -49,6 +49,9 @@ const CONNECTED_ORIGIN_SAMPLE_LIMITATION: &str =
     "connected origin identity samples do not bind subsequent Git network children";
 const SOURCE_OBJECT_RESIDUE_LIMITATION: &str =
     "source object database may retain objects from local commit-availability fetch after failure";
+const RUNTIME_READER_PREFLIGHT_LIMITATION: &str = "runtime manifest and artifact validation symlink preflight does not bind subsequent file reads";
+const RUNTIME_READER_FINAL_READ_LIMITATION: &str =
+    "runtime step report final read is not identity-bound to prior artifact validation";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -154,6 +157,7 @@ pub struct ExecutionStepResult {
     pub readback: Option<serde_json::Value>,
     pub connected_network_attempted: bool,
     pub commit_availability_fetch_attempted: bool,
+    pub runtime_report_reader_attempted: bool,
 }
 
 pub trait ExecutionAdapter {
@@ -757,7 +761,10 @@ fn run_artifact_step<Runner: ExecutionProcessRunner>(
     let report = match load_artifact_runtime_report(plan) {
         Ok(report) => report,
         Err(failure) => {
-            return artifact_step_failure(failure.phase, failure.category, None, failure.context);
+            let (mut result, error) =
+                artifact_step_failure(failure.phase, failure.category, None, failure.context);
+            result.runtime_report_reader_attempted = true;
+            return (result, error);
         }
     };
     (
@@ -765,6 +772,7 @@ fn run_artifact_step<Runner: ExecutionProcessRunner>(
             summary: "Deploy artifact governance validated".to_owned(),
             evidence: Some(artifact_evidence(&report)),
             artifact_report: Some(report),
+            runtime_report_reader_attempted: true,
             ..ExecutionStepResult::default()
         },
         None,
@@ -838,12 +846,14 @@ fn run_lineage_step<Runner: ExecutionProcessRunner>(
             } else {
                 "validation"
             };
-            return lineage_step_failure(
+            let (mut result, error) = lineage_step_failure(
                 phase.as_str(),
                 category,
                 None,
                 "lineage governed runtime validation failed",
             );
+            result.runtime_report_reader_attempted = true;
+            return (result, error);
         }
     };
     (
@@ -856,6 +866,7 @@ fn run_lineage_step<Runner: ExecutionProcessRunner>(
             lineage_outcome: report.outcome,
             readback_paths: report.readback_paths.clone().unwrap_or_default(),
             lineage_report: Some(report),
+            runtime_report_reader_attempted: true,
             ..ExecutionStepResult::default()
         },
         None,
@@ -1239,6 +1250,7 @@ fn lineage_step_failure(
     )
 }
 
+#[derive(Debug)]
 struct ArtifactStepFailure {
     phase: &'static str,
     category: &'static str,
@@ -1246,13 +1258,36 @@ struct ArtifactStepFailure {
 }
 
 fn load_artifact_runtime_report(plan: &Plan) -> Result<DeployArtifactReport, ArtifactStepFailure> {
+    let body = load_artifact_runtime_report_bytes_with_hook(
+        &plan.project_root,
+        &plan.store,
+        &plan.run_id,
+        |_| {},
+    )?;
+    let report = super::artifact::decode_report(&body).map_err(|_| ArtifactStepFailure {
+        phase: "report-decode",
+        category: "decode",
+        context: "decode deploy-plan runtime report",
+    })?;
+    validate_artifact_report_for_plan(plan, &report).map_err(|_| ArtifactStepFailure {
+        phase: "governance-validation",
+        category: "validation",
+        context: "validate deploy artifact governance",
+    })?;
+    Ok(report)
+}
+
+fn load_artifact_runtime_report_bytes_with_hook(
+    root: &Path,
+    store: &str,
+    run_id: &str,
+    after_artifact_validation: impl FnOnce(&Path),
+) -> Result<Vec<u8>, ArtifactStepFailure> {
     let runtime =
-        Run::load(&plan.project_root, "deploy-plan", &plan.store, &plan.run_id).map_err(|_| {
-            ArtifactStepFailure {
-                phase: "runtime-report-load",
-                category: "validation",
-                context: "load deploy-plan runtime report",
-            }
+        Run::load(root, "deploy-plan", store, run_id).map_err(|_| ArtifactStepFailure {
+            phase: "runtime-report-load",
+            category: "validation",
+            context: "load deploy-plan runtime report",
         })?;
     if runtime.status() != "succeeded"
         || runtime.source_worktree_dirty()
@@ -1291,24 +1326,13 @@ fn load_artifact_runtime_report(plan: &Plan) -> Result<DeployArtifactReport, Art
             context: "deploy-plan runtime report artifact metadata is invalid",
         });
     }
-    let body = fs::read(runtime.path().join("reports/deploy-plan.json")).map_err(|_| {
-        ArtifactStepFailure {
-            phase: "runtime-report-load",
-            category: "io",
-            context: "read deploy-plan runtime report",
-        }
-    })?;
-    let report = super::artifact::decode_report(&body).map_err(|_| ArtifactStepFailure {
-        phase: "report-decode",
-        category: "decode",
-        context: "decode deploy-plan runtime report",
-    })?;
-    validate_artifact_report_for_plan(plan, &report).map_err(|_| ArtifactStepFailure {
-        phase: "governance-validation",
-        category: "validation",
-        context: "validate deploy artifact governance",
-    })?;
-    Ok(report)
+    let final_report_path = runtime.path().join("reports/deploy-plan.json");
+    after_artifact_validation(&final_report_path);
+    fs::read(final_report_path).map_err(|_| ArtifactStepFailure {
+        phase: "runtime-report-load",
+        category: "io",
+        context: "read deploy-plan runtime report",
+    })
 }
 
 fn artifact_step_failure(
@@ -1558,6 +1582,16 @@ pub fn execute_with_adapter<Adapter: ExecutionAdapter>(
             }
         }
         let (mut result, error) = adapter.run_step(&step, &plan);
+        if result.runtime_report_reader_attempted {
+            append_limitation_once(
+                &mut report.cannot_claim,
+                RUNTIME_READER_PREFLIGHT_LIMITATION,
+            );
+            append_limitation_once(
+                &mut report.cannot_claim,
+                RUNTIME_READER_FINAL_READ_LIMITATION,
+            );
+        }
         if result.connected_network_attempted
             && !report
                 .cannot_claim
@@ -2144,6 +2178,8 @@ fn failed_readback_cannot_claim(
         .map(str::to_owned)
         .collect::<Vec<_>>();
     for limitation in [
+        RUNTIME_READER_PREFLIGHT_LIMITATION,
+        RUNTIME_READER_FINAL_READ_LIMITATION,
         CONNECTED_ORIGIN_SAMPLE_LIMITATION,
         SOURCE_OBJECT_RESIDUE_LIMITATION,
     ] {
@@ -2152,6 +2188,12 @@ fn failed_readback_cannot_claim(
         }
     }
     claims
+}
+
+fn append_limitation_once(claims: &mut Vec<String>, limitation: &str) {
+    if !claims.iter().any(|claim| claim == limitation) {
+        claims.push(limitation.to_owned());
+    }
 }
 
 fn project_artifact_evidence(evidence: Option<&serde_json::Value>) -> serde_json::Value {
@@ -2399,5 +2441,60 @@ mod cannot_claim_contract_tests {
                 SOURCE_OBJECT_RESIDUE_LIMITATION
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod runtime_step_reader_contract_tests {
+    use super::*;
+    use crate::deploy::runtime::{
+        ArtifactOptions, ArtifactRole, ContentType, EvidenceEligibility, RunOptions, RunStatus,
+        Sensitivity,
+    };
+
+    #[test]
+    fn artifact_final_read_observes_replacement_after_artifact_validation() {
+        let fixture = tempfile::tempdir().expect("create artifact reader fixture");
+        fs::write(
+            fixture.path().join("stores-config.yaml"),
+            "meta:\n  version: 1\ndefaults:\n  sourcePath: src\n  runtimePath: .runtime/theme\n  distPath: dist\nstores:\n  - id: alpha-store\n    label: Alpha Store\n    shopifyStore: example.myshopify.com\n    enabled: true\n    golden: true\n    overlayPath: stores/alpha-store\n    rolloutStatus: baseline-imported\n",
+        )
+        .expect("write synthetic registry");
+        let mut run = Run::create(RunOptions {
+            root: fixture.path().to_path_buf(),
+            capability: "deploy-plan".to_owned(),
+            store_id: "alpha-store".to_owned(),
+            run_id: "identity-window".to_owned(),
+            source_commit: "a".repeat(40),
+            source_worktree_dirty: false,
+            source_detached: false,
+            remote_write: false,
+        })
+        .expect("create artifact runtime");
+        run.write_artifact(
+            "reports/deploy-plan.json",
+            ArtifactOptions {
+                role: ArtifactRole::Report,
+                evidence_eligibility: EvidenceEligibility::FeatureEvidence,
+                sensitivity: Sensitivity::Passed,
+                content_type: ContentType::ApplicationJson,
+            },
+            br#"{"stage":"registered"}"#,
+        )
+        .expect("write registered artifact report");
+        run.finish(RunStatus::Succeeded, Vec::new(), None)
+            .expect("finish artifact runtime");
+
+        let replacement = br#"{"unknown_after_validation":true}"#;
+        let bytes = load_artifact_runtime_report_bytes_with_hook(
+            fixture.path(),
+            "alpha-store",
+            "identity-window",
+            |path| fs::write(path, replacement).expect("replace final artifact report"),
+        )
+        .expect("plain final read observes replacement bytes");
+
+        assert_eq!(bytes, replacement);
+        assert!(super::super::artifact::decode_report(&bytes).is_err());
     }
 }

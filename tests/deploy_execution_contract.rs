@@ -297,6 +297,32 @@ fn validation_failure_uses_safe_source_projection_skips_every_step_and_reads_sou
 }
 
 #[test]
+fn source_after_error_or_empty_falls_back_to_the_unprojected_before_identity() {
+    for after in [
+        Err(ExecutionError::new("after source observation failed")),
+        Ok(String::new()),
+    ] {
+        let mut adapter = FakeAdapter {
+            events: Vec::new(),
+            source_commits: VecDeque::from([Ok(SHA_A.to_owned()), after]),
+            validation: Some(Err(ExecutionError::new("synthetic validation stop"))),
+            source_revalidations: VecDeque::new(),
+            artifact_validations: VecDeque::new(),
+            steps: VecDeque::new(),
+        };
+
+        let outcome = execute_with_adapter(plan(Vec::new()), &mut adapter);
+
+        assert_eq!(
+            adapter.events,
+            ["source-commit", "validate-execution", "source-commit"]
+        );
+        assert_eq!(outcome.report.source_commit_before, SHA_A);
+        assert_eq!(outcome.report.source_commit_after, SHA_A);
+    }
+}
+
+#[test]
 fn unresolved_target_stops_after_validation_without_the_source_after_call() {
     let mut unresolved = plan(vec![step(StepId::DeployBranchSync, false)]);
     unresolved.target = None;
@@ -884,6 +910,7 @@ fn artifact_second_governance_failure_keeps_typed_prefix_and_stops_serially() {
                 summary: "Deploy artifact governance validated".to_owned(),
                 evidence: Some(returned_evidence),
                 artifact_report: Some(report.clone()),
+                runtime_report_reader_attempted: true,
                 ..ExecutionStepResult::default()
             },
             None,
@@ -937,6 +964,13 @@ fn artifact_second_governance_failure_keeps_typed_prefix_and_stops_serially() {
         Some("validation")
     );
     assert_eq!(outcome.report.source_commit_after, SHA_B);
+    assert_eq!(
+        &outcome.report.cannot_claim[outcome.report.cannot_claim.len() - 2..],
+        [
+            "runtime manifest and artifact validation symlink preflight does not bind subsequent file reads",
+            "runtime step report final read is not identity-bound to prior artifact validation",
+        ]
+    );
     assert!(
         !encode_struct(&outcome.report)
             .expect("encode governance failure report")
@@ -1627,6 +1661,8 @@ fn late_readback_failures_preserve_passed_result_and_select_exact_cannot_claim_v
                 "Shopify connected branch is operator-declared and not independently read from Shopify",
                 "OpenSpec-native evidence finalization has not been completed",
                 "runtime path preflight does not bind subsequent directory creation or mutation to the validated root",
+                "runtime manifest and artifact validation symlink preflight does not bind subsequent file reads",
+                "runtime step report final read is not identity-bound to prior artifact validation",
             ],
         ),
         (
@@ -1640,6 +1676,8 @@ fn late_readback_failures_preserve_passed_result_and_select_exact_cannot_claim_v
                 "Shopify connected branch is operator-declared and not independently read from Shopify",
                 "OpenSpec-native evidence finalization has not been completed",
                 "runtime path preflight does not bind subsequent directory creation or mutation to the validated root",
+                "runtime manifest and artifact validation symlink preflight does not bind subsequent file reads",
+                "runtime step report final read is not identity-bound to prior artifact validation",
             ],
         ),
         (
@@ -1653,6 +1691,8 @@ fn late_readback_failures_preserve_passed_result_and_select_exact_cannot_claim_v
                 "Shopify connected branch is operator-declared and not independently read from Shopify",
                 "OpenSpec-native evidence finalization has not been completed",
                 "runtime path preflight does not bind subsequent directory creation or mutation to the validated root",
+                "runtime manifest and artifact validation symlink preflight does not bind subsequent file reads",
+                "runtime step report final read is not identity-bound to prior artifact validation",
             ],
         ),
     ];
@@ -1703,6 +1743,7 @@ fn late_readback_failures_preserve_passed_result_and_select_exact_cannot_claim_v
                         summary: "artifact child passed".to_owned(),
                         evidence: Some(artifact_evidence(&artifact)),
                         artifact_report: Some(artifact),
+                        runtime_report_reader_attempted: true,
                         ..ExecutionStepResult::default()
                     },
                     None,

@@ -157,6 +157,7 @@ fn artifact_command_nonzero_preserves_exit_but_withholds_all_child_output() {
     let error = error.expect("artifact command failure");
     assert_eq!(error.exit_code(), 23);
     assert_eq!(result.summary, "step artifact failed during command");
+    assert!(!result.runtime_report_reader_attempted);
     assert_eq!(
         result.evidence,
         Some(serde_json::json!({
@@ -195,6 +196,7 @@ fn artifact_success_loads_terminal_runtime_and_returns_exact_typed_evidence() {
 
     assert_eq!(error, None);
     assert_eq!(result.summary, "Deploy artifact governance validated");
+    assert!(result.runtime_report_reader_attempted);
     let report = result.artifact_report.expect("typed artifact report");
     assert_eq!(report.store, "alpha-store");
     assert_eq!(report.output_root, dist.to_string_lossy());
@@ -309,6 +311,7 @@ fn lineage_command_uses_same_generic_boundary_and_withholds_nonzero_output() {
         result.summary,
         "step artifact-lineage-merge failed during command"
     );
+    assert!(!result.runtime_report_reader_attempted);
     assert_eq!(
         result.evidence,
         Some(serde_json::json!({
@@ -354,6 +357,7 @@ fn lineage_success_consumes_runtime_and_revalidates_governed_commits() {
 
     assert_eq!(error, None);
     assert_eq!(result.summary, "Governed artifact lineage validated");
+    assert!(result.runtime_report_reader_attempted);
     let report = result.lineage_report.expect("typed lineage report");
     assert_eq!(report.store, "alpha-store");
     assert_eq!(report.current_branch, plan.deploy_branch);
@@ -828,6 +832,7 @@ fn assert_internal_failure(
         }))
     );
     assert!(result.artifact_report.is_none());
+    assert!(result.runtime_report_reader_attempted);
     let error = error.expect("artifact internal failure");
     assert_eq!(error.exit_code(), 1);
     let visible = format!(
@@ -858,6 +863,7 @@ fn assert_lineage_internal_failure(
         }))
     );
     assert!(result.lineage_report.is_none());
+    assert!(result.runtime_report_reader_attempted);
     let visible = format!(
         "{}\n{}",
         error.expect("lineage internal failure"),
