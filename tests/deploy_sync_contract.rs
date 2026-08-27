@@ -738,6 +738,11 @@ fn commit_availability_freezes_conditional_one_two_and_three_call_paths() {
     assert_eq!(result.evidence["failure_phase"], "commit-availability");
     assert_eq!(fetch_failure.calls.len(), 12);
     assert_eq!(arguments(&fetch_failure.calls[11])[0], "fetch");
+    assert!(fetch_failure.calls.iter().all(|call| {
+        arguments(call)
+            .first()
+            .is_none_or(|argument| argument != "ls-remote")
+    }));
     assert!(!error.to_string().contains("synthetic-probe-output"));
     assert!(!error.to_string().contains(TAINT));
 
@@ -756,6 +761,11 @@ fn commit_availability_freezes_conditional_one_two_and_three_call_paths() {
     assert!(result.commit_availability_fetch_attempted);
     assert_eq!(verify_failure.calls.len(), 13);
     assert_eq!(arguments(&verify_failure.calls[12])[0], "cat-file");
+    assert!(verify_failure.calls.iter().all(|call| {
+        arguments(call)
+            .first()
+            .is_none_or(|argument| argument != "ls-remote")
+    }));
     assert!(!error.to_string().contains(TAINT));
 }
 
@@ -836,6 +846,42 @@ fn final_remote_cas_requires_one_canonical_exact_ref_binding_and_rejects_movemen
         assert_eq!(result.evidence["failure_phase"], "final-remote-cas");
         assert!(!error.to_string().contains("not-a-sha"));
     }
+}
+
+#[test]
+fn final_remote_cas_process_failure_stops_with_source_root_stdout_family_and_no_raw_output() {
+    let source = Path::new("/synthetic/source");
+    let connected = Path::new("/synthetic/connected-with-different-origin");
+    let mut outputs = local_sync_success(L0, D0, M0);
+    outputs.extend([
+        success(Vec::new()),
+        success(D0.as_bytes()),
+        success(Vec::new()),
+        failed(23, TAINT.as_bytes()),
+    ]);
+    let mut git = runner(outputs);
+
+    let (result, error) =
+        synchronize_deploy_branch_with_runner(source, connected, BRANCH, &mut git);
+
+    let error = error.expect("final CAS process failure");
+    assert_eq!(error.exit_code(), 23);
+    assert_eq!(result.evidence["failure_phase"], "final-remote-cas");
+    assert_eq!(result.evidence["process_category"], "nonzero");
+    assert!(result.evidence.get("remote_cas_head").is_none());
+    assert_eq!(git.calls.len(), 12);
+    let call = &git.calls[11];
+    assert_eq!(call.root, source);
+    assert_eq!(call.family, SyncGitFamily::StdoutOutput);
+    assert_eq!(call.environment, SyncGitEnvironment::NonInteractive);
+    assert_eq!(call.timeout, Some(REMOTE_REF_TIMEOUT));
+    assert_eq!(call.wait_delay, Some(NETWORK_GIT_WAIT_DELAY));
+    assert!(!error.to_string().contains(TAINT));
+    assert!(
+        !serde_json::to_string(&result.evidence)
+            .expect("encode safe evidence")
+            .contains(TAINT)
+    );
 }
 
 #[test]
