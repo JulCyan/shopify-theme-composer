@@ -143,7 +143,7 @@ impl TargetProcessContext {
         *cancelled
     }
 
-    fn wait_for_cancellation(&self, completed: &std::sync::atomic::AtomicBool) -> bool {
+    pub(crate) fn wait_for_cancellation(&self, completed: &std::sync::atomic::AtomicBool) -> bool {
         use std::sync::atomic::Ordering;
 
         let (state, wake) = &*self.inner;
@@ -156,7 +156,7 @@ impl TargetProcessContext {
         *cancelled && !completed.load(Ordering::SeqCst)
     }
 
-    fn wake_waiters(&self) {
+    pub(crate) fn wake_waiters(&self) {
         self.inner.1.notify_all();
     }
 }

@@ -3,7 +3,7 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
-use std::io::{Cursor, Read};
+use std::io::{self, Cursor, Read};
 use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -22,15 +22,23 @@ use super::readback::{
     FrozenDeployBindingOptions, GovernedReadbackGitRunner, SystemGovernedReadbackGitRunner,
     git_commit_path_bytes_if_exists_with_runner, validate_frozen_deploy_binding_with_runner,
 };
+use super::target::{TargetProcessContext, deploy_shopify_command};
+use super::unicode15::trim_space_bytes;
 
 pub const THEME_CHECK_CONFIG_FILESYSTEM_CANNOT_CLAIM: &str = "Theme Check config filesystem reads are not regular-file, identity-bound, or internally bounded";
 pub const THEME_CHECK_SNAPSHOT_CLEANUP_CANNOT_CLAIM: &str =
     "Theme Check temporary snapshot cleanup outcome is not observable";
+pub const THEME_CHECK_EXECUTABLE_IDENTITY_CANNOT_CLAIM: &str =
+    "Theme Check executable identity samples do not bind intervening child executions";
+pub const THEME_CHECK_JSON_CAPTURE_CANNOT_CLAIM: &str =
+    "Theme Check JSON child capture has no internal timeout or output bound";
+pub const THEME_CHECK_TEXT_OUTPUT_LIMIT: usize = 64 << 20;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ThemeCheckError {
     category: &'static str,
     context: String,
+    exit_code: Option<i32>,
 }
 
 impl ThemeCheckError {
@@ -38,11 +46,25 @@ impl ThemeCheckError {
         Self {
             category,
             context: context.into(),
+            exit_code: None,
         }
     }
 
     pub const fn category(&self) -> &'static str {
         self.category
+    }
+
+    pub const fn exit_code(&self) -> Option<i32> {
+        self.exit_code
+    }
+
+    fn with_process_failure(mut self, failure: Option<ThemeCheckProcessFailure>) -> Self {
+        if let Some(ThemeCheckProcessFailure::Exit(Some(code))) = failure
+            && code > 0
+        {
+            self.exit_code = Some(code);
+        }
+        self
     }
 }
 
@@ -55,18 +77,775 @@ impl fmt::Display for ThemeCheckError {
 impl std::error::Error for ThemeCheckError {}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ThemeCheckProcessKind {
+    Text,
+    Json,
+    Version,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ThemeCheckProcessSpec {
+    pub program: OsString,
+    pub arguments: Vec<OsString>,
+    pub working_directory: PathBuf,
+    pub kind: ThemeCheckProcessKind,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ThemeCheckProcessFailure {
+    Start,
+    Exit(Option<i32>),
+    Cancelled,
+    Wait,
+    Capture,
+    TextOutputLimit,
+    TextRead,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ThemeCheckProcessOutput {
+    pub output: Vec<u8>,
+    pub failure: Option<ThemeCheckProcessFailure>,
+    pub started: bool,
+}
+
+impl ThemeCheckProcessOutput {
+    pub fn success(output: Vec<u8>) -> Self {
+        Self {
+            output,
+            failure: None,
+            started: true,
+        }
+    }
+
+    pub fn exited(output: Vec<u8>, code: i32) -> Self {
+        Self {
+            output,
+            failure: Some(ThemeCheckProcessFailure::Exit(Some(code))),
+            started: true,
+        }
+    }
+
+    pub fn failed(failure: ThemeCheckProcessFailure, started: bool) -> Self {
+        Self {
+            output: Vec::new(),
+            failure: Some(failure),
+            started,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ThemeCheckChildStatus {
+    success: bool,
+    code: Option<i32>,
+}
+
+impl ThemeCheckChildStatus {
+    pub const fn success() -> Self {
+        Self {
+            success: true,
+            code: Some(0),
+        }
+    }
+
+    pub const fn exit(code: i32) -> Self {
+        Self {
+            success: false,
+            code: Some(code),
+        }
+    }
+
+    pub const fn signaled() -> Self {
+        Self {
+            success: false,
+            code: None,
+        }
+    }
+
+    fn failure(self) -> Option<ThemeCheckProcessFailure> {
+        if self.success {
+            None
+        } else {
+            Some(ThemeCheckProcessFailure::Exit(
+                self.code.filter(|code| *code > 0),
+            ))
+        }
+    }
+}
+
+pub trait ThemeCheckTextPtyProcess: Read {
+    fn kill(&mut self) -> io::Result<()>;
+    fn wait(&mut self) -> Result<ThemeCheckChildStatus, ThemeCheckProcessFailure>;
+}
+
+pub trait ThemeCheckTextPtyStarter {
+    type Process: ThemeCheckTextPtyProcess;
+
+    fn start(
+        &mut self,
+        context: &TargetProcessContext,
+        spec: &ThemeCheckProcessSpec,
+    ) -> Result<Self::Process, ThemeCheckProcessFailure>;
+}
+
+pub fn run_theme_check_text_with_starter_and_limit<Starter: ThemeCheckTextPtyStarter>(
+    context: &TargetProcessContext,
+    project_root: &Path,
+    command: &[String],
+    starter: &mut Starter,
+    limit: usize,
+) -> Result<ThemeCheckProcessOutput, ThemeCheckError> {
+    if limit == usize::MAX {
+        return Err(ThemeCheckError::new(
+            "text-limit",
+            "Theme Check text capture limit cannot reserve the overflow sentinel byte",
+        ));
+    }
+    let spec = theme_check_process_spec(project_root, command, ThemeCheckProcessKind::Text)?;
+    let mut process = match starter.start(context, &spec) {
+        Ok(process) => process,
+        Err(failure) => return Ok(ThemeCheckProcessOutput::failed(failure, false)),
+    };
+    let mut output = Vec::new();
+    let read = (&mut process)
+        .take((limit + 1) as u64)
+        .read_to_end(&mut output);
+    if output.len() > limit {
+        let _ = process.kill();
+        let _ = process.wait();
+        return Ok(ThemeCheckProcessOutput::failed(
+            ThemeCheckProcessFailure::TextOutputLimit,
+            true,
+        ));
+    }
+    if let Err(error) = read
+        && error.raw_os_error() != Some(rustix::io::Errno::IO.raw_os_error())
+    {
+        let _ = process.kill();
+        let _ = process.wait();
+        return Ok(ThemeCheckProcessOutput::failed(
+            ThemeCheckProcessFailure::TextRead,
+            true,
+        ));
+    }
+    let failure = match process.wait() {
+        Ok(status) => status.failure(),
+        Err(failure) => Some(failure),
+    };
+    Ok(ThemeCheckProcessOutput {
+        output,
+        failure,
+        started: true,
+    })
+}
+
+#[derive(Default)]
+pub struct SystemThemeCheckTextPtyStarter;
+
+#[cfg(unix)]
+pub struct SystemThemeCheckTextPtyProcess {
+    child: std::process::Child,
+    terminal: fs::File,
+    context: TargetProcessContext,
+    completed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cancellation: Option<std::thread::JoinHandle<()>>,
+    waited: bool,
+}
+
+#[cfg(unix)]
+impl Read for SystemThemeCheckTextPtyProcess {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        self.terminal.read(output)
+    }
+}
+
+#[cfg(unix)]
+impl ThemeCheckTextPtyProcess for SystemThemeCheckTextPtyProcess {
+    fn kill(&mut self) -> io::Result<()> {
+        self.child.kill()
+    }
+
+    fn wait(&mut self) -> Result<ThemeCheckChildStatus, ThemeCheckProcessFailure> {
+        use std::sync::atomic::Ordering;
+
+        if self.waited {
+            return Err(ThemeCheckProcessFailure::Wait);
+        }
+        self.waited = true;
+        let status = self.child.wait();
+        self.completed.store(true, Ordering::SeqCst);
+        self.context.wake_waiters();
+        if self
+            .cancellation
+            .take()
+            .is_some_and(|waiter| waiter.join().is_err())
+        {
+            return Err(ThemeCheckProcessFailure::Wait);
+        }
+        if self.cancelled.load(Ordering::SeqCst) {
+            return Err(ThemeCheckProcessFailure::Cancelled);
+        }
+        status
+            .map(theme_check_child_status)
+            .map_err(|_| ThemeCheckProcessFailure::Wait)
+    }
+}
+
+#[cfg(unix)]
+impl ThemeCheckTextPtyStarter for SystemThemeCheckTextPtyStarter {
+    type Process = SystemThemeCheckTextPtyProcess;
+
+    fn start(
+        &mut self,
+        context: &TargetProcessContext,
+        spec: &ThemeCheckProcessSpec,
+    ) -> Result<Self::Process, ThemeCheckProcessFailure> {
+        use std::os::unix::process::CommandExt as _;
+        use std::process::Stdio;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use rustix::process::{Pid, Signal, kill_process};
+        use rustix::termios::Winsize;
+
+        if context.is_cancelled() {
+            return Err(ThemeCheckProcessFailure::Cancelled);
+        }
+        let terminal = rustix_openpty::openpty(
+            None,
+            Some(&Winsize {
+                ws_row: 40,
+                ws_col: 240,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            }),
+        )
+        .map_err(|_| ThemeCheckProcessFailure::Start)?;
+        let child_stdin =
+            rustix::io::dup(&terminal.user).map_err(|_| ThemeCheckProcessFailure::Start)?;
+        let child_stdout =
+            rustix::io::dup(&terminal.user).map_err(|_| ThemeCheckProcessFailure::Start)?;
+        let child_stderr =
+            rustix::io::dup(&terminal.user).map_err(|_| ThemeCheckProcessFailure::Start)?;
+        let controlling_terminal =
+            rustix::io::dup(&terminal.user).map_err(|_| ThemeCheckProcessFailure::Start)?;
+        let mut command = theme_check_system_command(spec);
+        command
+            .stdin(Stdio::from(child_stdin))
+            .stdout(Stdio::from(child_stdout))
+            .stderr(Stdio::from(child_stderr));
+        // SAFETY: after fork the closure only invokes async-signal-safe session/ioctl
+        // syscalls through rustix and constructs no shared process state.
+        unsafe {
+            command.pre_exec(move || {
+                rustix::process::setsid().map_err(rustix_process_io_error)?;
+                rustix::process::ioctl_tiocsctty(&controlling_terminal)
+                    .map_err(rustix_process_io_error)?;
+                Ok(())
+            });
+        }
+        let mut child = command
+            .spawn()
+            .map_err(|_| ThemeCheckProcessFailure::Start)?;
+        let Some(pid) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(ThemeCheckProcessFailure::Start);
+        };
+        let completed = std::sync::Arc::new(AtomicBool::new(false));
+        let cancelled = std::sync::Arc::new(AtomicBool::new(false));
+        let cancellation_completed = std::sync::Arc::clone(&completed);
+        let cancellation_cancelled = std::sync::Arc::clone(&cancelled);
+        let cancellation_context = context.clone();
+        let cancellation = std::thread::spawn(move || {
+            if cancellation_context.wait_for_cancellation(&cancellation_completed) {
+                cancellation_cancelled.store(true, Ordering::SeqCst);
+                let _ = kill_process(pid, Signal::KILL);
+            }
+        });
+        Ok(SystemThemeCheckTextPtyProcess {
+            child,
+            terminal: fs::File::from(terminal.controller),
+            context: context.clone(),
+            completed,
+            cancelled,
+            cancellation: Some(cancellation),
+            waited: false,
+        })
+    }
+}
+
+#[cfg(not(unix))]
+pub struct SystemThemeCheckTextPtyProcess;
+
+#[cfg(not(unix))]
+impl Read for SystemThemeCheckTextPtyProcess {
+    fn read(&mut self, _output: &mut [u8]) -> io::Result<usize> {
+        Ok(0)
+    }
+}
+
+#[cfg(not(unix))]
+impl ThemeCheckTextPtyProcess for SystemThemeCheckTextPtyProcess {
+    fn kill(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn wait(&mut self) -> Result<ThemeCheckChildStatus, ThemeCheckProcessFailure> {
+        Err(ThemeCheckProcessFailure::Wait)
+    }
+}
+
+#[cfg(not(unix))]
+impl ThemeCheckTextPtyStarter for SystemThemeCheckTextPtyStarter {
+    type Process = SystemThemeCheckTextPtyProcess;
+
+    fn start(
+        &mut self,
+        _context: &TargetProcessContext,
+        _spec: &ThemeCheckProcessSpec,
+    ) -> Result<Self::Process, ThemeCheckProcessFailure> {
+        Err(ThemeCheckProcessFailure::Start)
+    }
+}
+
+pub fn run_theme_check_text(
+    context: &TargetProcessContext,
+    project_root: &Path,
+    command: &[String],
+) -> Result<ThemeCheckProcessOutput, ThemeCheckError> {
+    run_theme_check_text_with_starter_and_limit(
+        context,
+        project_root,
+        command,
+        &mut SystemThemeCheckTextPtyStarter,
+        THEME_CHECK_TEXT_OUTPUT_LIMIT,
+    )
+}
+
+pub trait ThemeCheckCombinedRunner {
+    fn run(
+        &mut self,
+        context: &TargetProcessContext,
+        spec: &ThemeCheckProcessSpec,
+    ) -> ThemeCheckProcessOutput;
+}
+
+#[derive(Default)]
+pub struct SystemThemeCheckCombinedRunner;
+
+impl ThemeCheckCombinedRunner for SystemThemeCheckCombinedRunner {
+    fn run(
+        &mut self,
+        context: &TargetProcessContext,
+        spec: &ThemeCheckProcessSpec,
+    ) -> ThemeCheckProcessOutput {
+        run_system_theme_check_combined(context, spec)
+    }
+}
+
+pub fn run_theme_check_json_with_runner<Runner: ThemeCheckCombinedRunner>(
+    context: &TargetProcessContext,
+    project_root: &Path,
+    command: &[String],
+    runner: &mut Runner,
+) -> Result<ThemeCheckProcessOutput, ThemeCheckError> {
+    let spec = theme_check_process_spec(project_root, command, ThemeCheckProcessKind::Json)?;
+    Ok(runner.run(context, &spec))
+}
+
+pub fn run_theme_check_json(
+    context: &TargetProcessContext,
+    project_root: &Path,
+    command: &[String],
+) -> Result<ThemeCheckProcessOutput, ThemeCheckError> {
+    run_theme_check_json_with_runner(
+        context,
+        project_root,
+        command,
+        &mut SystemThemeCheckCombinedRunner,
+    )
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ThemeCheckOutput {
     Text,
     Json,
 }
 
 impl ThemeCheckOutput {
-    const fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Text => "text",
             Self::Json => "json",
         }
     }
+}
+
+pub trait FrozenThemeCheckRunRuntime<Snapshot> {
+    type TextSummary;
+    type JsonSnapshot;
+
+    fn build_command(
+        &mut self,
+        canonical_command: &[String],
+        snapshot: &Snapshot,
+        output: ThemeCheckOutput,
+    ) -> Result<Vec<String>, ThemeCheckError>;
+
+    fn run_text(
+        &mut self,
+        context: &TargetProcessContext,
+        project_root: &Path,
+        command: &[String],
+    ) -> Result<ThemeCheckProcessOutput, ThemeCheckError>;
+
+    fn run_json(
+        &mut self,
+        context: &TargetProcessContext,
+        project_root: &Path,
+        command: &[String],
+    ) -> Result<ThemeCheckProcessOutput, ThemeCheckError>;
+
+    fn verify_snapshot(&mut self, snapshot: &mut Snapshot) -> Result<(), ThemeCheckError>;
+
+    fn parse_text(&mut self, body: &[u8]) -> Result<Self::TextSummary, ThemeCheckError>;
+
+    fn parse_json(&mut self, body: &[u8]) -> Result<Self::JsonSnapshot, ThemeCheckError>;
+
+    fn verify_consistency(
+        &mut self,
+        text: &Self::TextSummary,
+        text_failure: Option<ThemeCheckProcessFailure>,
+        json: &Self::JsonSnapshot,
+        json_failure: Option<ThemeCheckProcessFailure>,
+    ) -> Result<(), ThemeCheckError>;
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ThemeCheckRunResult<TextSummary, JsonSnapshot> {
+    pub text_summary: TextSummary,
+    pub json_snapshot: JsonSnapshot,
+    pub text_failure: Option<ThemeCheckProcessFailure>,
+    pub json_failure: Option<ThemeCheckProcessFailure>,
+    pub json_child_started: bool,
+}
+
+impl<TextSummary, JsonSnapshot> ThemeCheckRunResult<TextSummary, JsonSnapshot> {
+    pub fn cannot_claim(&self) -> Vec<&'static str> {
+        if self.json_child_started {
+            vec![THEME_CHECK_JSON_CAPTURE_CANNOT_CLAIM]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ThemeCheckRunError {
+    pub error: ThemeCheckError,
+    pub json_child_started: bool,
+}
+
+impl ThemeCheckRunError {
+    pub fn cannot_claim(&self) -> Vec<&'static str> {
+        if self.json_child_started {
+            vec![THEME_CHECK_JSON_CAPTURE_CANNOT_CLAIM]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+impl fmt::Display for ThemeCheckRunError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error.fmt(formatter)
+    }
+}
+
+impl std::error::Error for ThemeCheckRunError {}
+
+pub fn run_frozen_theme_check_with_runtime<Snapshot, Runtime>(
+    context: &TargetProcessContext,
+    project_root: &Path,
+    canonical_command: &[String],
+    snapshot: &mut Snapshot,
+    runtime: &mut Runtime,
+) -> Result<ThemeCheckRunResult<Runtime::TextSummary, Runtime::JsonSnapshot>, ThemeCheckRunError>
+where
+    Runtime: FrozenThemeCheckRunRuntime<Snapshot>,
+{
+    let early = |error| ThemeCheckRunError {
+        error,
+        json_child_started: false,
+    };
+    let text_command = runtime
+        .build_command(canonical_command, snapshot, ThemeCheckOutput::Text)
+        .map_err(early)?;
+    let text = runtime
+        .run_text(context, project_root, &text_command)
+        .map_err(early)?;
+    if !theme_check_parser_eligible(text.failure) {
+        return Err(early(
+            ThemeCheckError::new(
+                "text-process",
+                "Theme Check text child failed; inspect Shopify CLI locally and retry",
+            )
+            .with_process_failure(text.failure),
+        ));
+    }
+    runtime.verify_snapshot(snapshot).map_err(early)?;
+    let text_summary = runtime.parse_text(&text.output).map_err(early)?;
+    let json_command = runtime
+        .build_command(canonical_command, snapshot, ThemeCheckOutput::Json)
+        .map_err(early)?;
+    let json = runtime
+        .run_json(context, project_root, &json_command)
+        .map_err(early)?;
+    let json_started = json.started;
+    let late = |error| ThemeCheckRunError {
+        error,
+        json_child_started: json_started,
+    };
+    if !theme_check_parser_eligible(json.failure) {
+        return Err(late(
+            ThemeCheckError::new(
+                "json-process",
+                "Theme Check JSON child failed; inspect Shopify CLI locally and retry",
+            )
+            .with_process_failure(json.failure),
+        ));
+    }
+    runtime.verify_snapshot(snapshot).map_err(late)?;
+    let json_snapshot = runtime.parse_json(&json.output).map_err(late)?;
+    runtime
+        .verify_consistency(&text_summary, text.failure, &json_snapshot, json.failure)
+        .map_err(late)?;
+    Ok(ThemeCheckRunResult {
+        text_summary,
+        json_snapshot,
+        text_failure: text.failure,
+        json_failure: json.failure,
+        json_child_started: json_started,
+    })
+}
+
+fn theme_check_parser_eligible(failure: Option<ThemeCheckProcessFailure>) -> bool {
+    matches!(
+        failure,
+        None | Some(ThemeCheckProcessFailure::Exit(Some(1)))
+    )
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub struct ThemeCheckCliIdentity {
+    pub executable_path: PathBuf,
+    pub executable_sha256: String,
+    version: Vec<u8>,
+}
+
+impl ThemeCheckCliIdentity {
+    pub fn new(
+        executable_path: PathBuf,
+        executable_sha256: String,
+        version: Vec<u8>,
+    ) -> Result<Self, ThemeCheckError> {
+        if executable_path.as_os_str().is_empty()
+            || executable_sha256.len() != 64
+            || !executable_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(ThemeCheckError::new(
+                "identity-value",
+                "Theme Check executable identity is incomplete",
+            ));
+        }
+        let version = trim_space_bytes(&version).to_vec();
+        if version.is_empty() {
+            return Err(ThemeCheckError::new(
+                "identity-version-empty",
+                "Shopify CLI version output is empty",
+            ));
+        }
+        Ok(Self {
+            executable_path,
+            executable_sha256,
+            version,
+        })
+    }
+
+    pub const fn version_identity(&self) -> &'static str {
+        "captured-in-memory"
+    }
+}
+
+impl fmt::Debug for ThemeCheckCliIdentity {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ThemeCheckCliIdentity")
+            .field("identity", &"captured-in-memory")
+            .finish_non_exhaustive()
+    }
+}
+
+pub trait ThemeCheckIdentityRuntime {
+    fn look_path(&mut self, executable: &str) -> Result<PathBuf, ThemeCheckError>;
+    fn eval_symlinks(&mut self, path: &Path) -> Result<PathBuf, ThemeCheckError>;
+    fn read_executable(&mut self, path: &Path) -> Result<Vec<u8>, ThemeCheckError>;
+    fn run_version(
+        &mut self,
+        context: &TargetProcessContext,
+        project_root: &Path,
+    ) -> Result<ThemeCheckProcessOutput, ThemeCheckError>;
+}
+
+#[derive(Default)]
+pub struct SystemThemeCheckIdentityRuntime {
+    combined: SystemThemeCheckCombinedRunner,
+}
+
+impl ThemeCheckIdentityRuntime for SystemThemeCheckIdentityRuntime {
+    fn look_path(&mut self, executable: &str) -> Result<PathBuf, ThemeCheckError> {
+        which::which(executable).map_err(|_| {
+            ThemeCheckError::new(
+                "identity-look-path",
+                "locate Shopify CLI executable for Theme Check",
+            )
+        })
+    }
+
+    fn eval_symlinks(&mut self, path: &Path) -> Result<PathBuf, ThemeCheckError> {
+        fs::canonicalize(path).map_err(|_| {
+            ThemeCheckError::new(
+                "identity-resolve",
+                "resolve Shopify CLI executable for Theme Check",
+            )
+        })
+    }
+
+    fn read_executable(&mut self, path: &Path) -> Result<Vec<u8>, ThemeCheckError> {
+        fs::read(path).map_err(|_| {
+            ThemeCheckError::new(
+                "identity-read",
+                "read Shopify CLI executable for Theme Check",
+            )
+        })
+    }
+
+    fn run_version(
+        &mut self,
+        context: &TargetProcessContext,
+        project_root: &Path,
+    ) -> Result<ThemeCheckProcessOutput, ThemeCheckError> {
+        let command = ["shopify".to_owned(), "version".to_owned()];
+        let spec =
+            theme_check_process_spec(project_root, &command, ThemeCheckProcessKind::Version)?;
+        Ok(self.combined.run(context, &spec))
+    }
+}
+
+pub fn sample_theme_check_cli_identity(
+    context: &TargetProcessContext,
+    project_root: &Path,
+) -> Result<ThemeCheckCliIdentity, ThemeCheckError> {
+    sample_theme_check_cli_identity_with_runtime(
+        context,
+        project_root,
+        &mut SystemThemeCheckIdentityRuntime::default(),
+    )
+}
+
+pub fn sample_theme_check_cli_identity_with_runtime<Runtime: ThemeCheckIdentityRuntime>(
+    context: &TargetProcessContext,
+    project_root: &Path,
+    runtime: &mut Runtime,
+) -> Result<ThemeCheckCliIdentity, ThemeCheckError> {
+    let executable = runtime.look_path("shopify")?;
+    let resolved = runtime.eval_symlinks(&executable)?;
+    let body = runtime.read_executable(&resolved)?;
+    let version = runtime.run_version(context, project_root)?;
+    if let Some(failure) = version.failure {
+        return Err(ThemeCheckError::new(
+            "identity-version-process",
+            "Shopify CLI version child failed; inspect Shopify CLI locally and retry",
+        )
+        .with_process_failure(Some(failure)));
+    }
+    ThemeCheckCliIdentity::new(resolved, sha256_hex(&body), version.output)
+}
+
+pub trait ThemeCheckIdentityWorkflowRuntime {
+    type CandidateRun;
+    type Baseline;
+    type BaselineRun;
+
+    fn sample_identity(&mut self) -> Result<ThemeCheckCliIdentity, ThemeCheckError>;
+    fn run_candidate(&mut self) -> Result<Self::CandidateRun, ThemeCheckError>;
+    fn candidate_error_count(&self, candidate: &Self::CandidateRun) -> usize;
+    fn prepare_baseline(&mut self) -> Result<Self::Baseline, ThemeCheckError>;
+    fn run_baseline(
+        &mut self,
+        baseline: &mut Self::Baseline,
+    ) -> Result<Self::BaselineRun, ThemeCheckError>;
+    fn verify_inputs_stable(&mut self) -> Result<(), ThemeCheckError>;
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ThemeCheckIdentityWorkflowResult<CandidateRun, BaselineRun> {
+    AbsoluteZero {
+        candidate: CandidateRun,
+        identity: ThemeCheckCliIdentity,
+    },
+    Ratchet {
+        candidate: CandidateRun,
+        baseline: BaselineRun,
+        identity: ThemeCheckCliIdentity,
+    },
+}
+
+pub fn run_theme_check_identity_workflow_with_runtime<Runtime>(
+    runtime: &mut Runtime,
+) -> Result<
+    ThemeCheckIdentityWorkflowResult<Runtime::CandidateRun, Runtime::BaselineRun>,
+    ThemeCheckError,
+>
+where
+    Runtime: ThemeCheckIdentityWorkflowRuntime,
+{
+    let identity_before = runtime.sample_identity()?;
+    let candidate = runtime.run_candidate()?;
+    if runtime.candidate_error_count(&candidate) == 0 {
+        let identity_after = runtime.sample_identity()?;
+        if identity_after != identity_before {
+            return Err(ThemeCheckError::new(
+                "identity-mismatch",
+                "Shopify CLI identity changed during Theme Check",
+            ));
+        }
+        runtime.verify_inputs_stable()?;
+        return Ok(ThemeCheckIdentityWorkflowResult::AbsoluteZero {
+            candidate,
+            identity: identity_before,
+        });
+    }
+
+    let mut baseline = runtime.prepare_baseline()?;
+    let baseline = runtime.run_baseline(&mut baseline)?;
+    let identity_after = runtime.sample_identity()?;
+    if identity_after != identity_before {
+        return Err(ThemeCheckError::new(
+            "identity-mismatch",
+            "Shopify CLI identity changed during Theme Check",
+        ));
+    }
+    runtime.verify_inputs_stable()?;
+    Ok(ThemeCheckIdentityWorkflowResult::Ratchet {
+        candidate,
+        baseline,
+        identity: identity_before,
+    })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -980,6 +1759,213 @@ pub fn rewrite_theme_check_command(
     rewritten[6] = path_string(config_path);
     rewritten[11] = output.as_str().to_owned();
     Ok(rewritten)
+}
+
+pub fn theme_check_process_spec(
+    project_root: &Path,
+    command: &[String],
+    kind: ThemeCheckProcessKind,
+) -> Result<ThemeCheckProcessSpec, ThemeCheckError> {
+    let valid = match kind {
+        ThemeCheckProcessKind::Version => command == ["shopify", "version"],
+        ThemeCheckProcessKind::Text | ThemeCheckProcessKind::Json => {
+            let output = match kind {
+                ThemeCheckProcessKind::Text => "text",
+                ThemeCheckProcessKind::Json => "json",
+                ThemeCheckProcessKind::Version => unreachable!(),
+            };
+            command.len() == 12
+                && command[0] == "shopify"
+                && command[1] == "theme"
+                && command[2] == "check"
+                && command[3] == "--path"
+                && command[5] == "--config"
+                && command[7] == "--fail-level"
+                && command[8] == "error"
+                && command[9] == "--no-color"
+                && command[10] == "--output"
+                && command[11] == output
+        }
+    };
+    if !valid {
+        return Err(ThemeCheckError::new(
+            "process-command",
+            "Theme Check child command does not match its frozen process family",
+        ));
+    }
+    Ok(ThemeCheckProcessSpec {
+        program: OsString::from("shopify"),
+        arguments: command[1..].iter().map(OsString::from).collect(),
+        working_directory: project_root.to_path_buf(),
+        kind,
+    })
+}
+
+fn theme_check_system_command(spec: &ThemeCheckProcessSpec) -> std::process::Command {
+    let mut command = deploy_shopify_command();
+    command
+        .args(&spec.arguments)
+        .current_dir(&spec.working_directory);
+    command
+}
+
+#[cfg(unix)]
+fn run_system_theme_check_combined(
+    context: &TargetProcessContext,
+    spec: &ThemeCheckProcessSpec,
+) -> ThemeCheckProcessOutput {
+    use std::io::Read as _;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::process::{ExitStatus, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, mpsc};
+
+    use rustix::process::{Pid, Signal, kill_process};
+
+    if context.is_cancelled() {
+        return ThemeCheckProcessOutput::failed(ThemeCheckProcessFailure::Cancelled, false);
+    }
+    let (mut reader, stdout_writer) = match UnixStream::pair() {
+        Ok(pair) => pair,
+        Err(_) => {
+            return ThemeCheckProcessOutput::failed(ThemeCheckProcessFailure::Capture, false);
+        }
+    };
+    let stderr_writer = match stdout_writer.try_clone() {
+        Ok(writer) => writer,
+        Err(_) => {
+            return ThemeCheckProcessOutput::failed(ThemeCheckProcessFailure::Capture, false);
+        }
+    };
+    let mut command = theme_check_system_command(spec);
+    command
+        .stdout(Stdio::from(OwnedFd::from(stdout_writer)))
+        .stderr(Stdio::from(OwnedFd::from(stderr_writer)));
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(_) => return ThemeCheckProcessOutput::failed(ThemeCheckProcessFailure::Start, false),
+    };
+    drop(command);
+    let Some(pid) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return ThemeCheckProcessOutput::failed(ThemeCheckProcessFailure::Start, true);
+    };
+
+    let reader = std::thread::spawn(move || {
+        let mut captured = Vec::new();
+        reader.read_to_end(&mut captured).map(|_| captured)
+    });
+    enum Event {
+        Completed(io::Result<ExitStatus>),
+        Cancelled,
+    }
+    let (events, selected) = mpsc::channel();
+    let wait_events = events.clone();
+    let waiter = std::thread::spawn(move || {
+        let _ = wait_events.send(Event::Completed(child.wait()));
+    });
+    let completed = Arc::new(AtomicBool::new(false));
+    let cancellation_completed = Arc::clone(&completed);
+    let cancellation_context = context.clone();
+    let cancellation = std::thread::spawn(move || {
+        if cancellation_context.wait_for_cancellation(&cancellation_completed) {
+            let _ = events.send(Event::Cancelled);
+        }
+    });
+
+    let first = match selected.recv() {
+        Ok(event) => event,
+        Err(_) => return ThemeCheckProcessOutput::failed(ThemeCheckProcessFailure::Wait, true),
+    };
+    let (status, cancelled) = match first {
+        Event::Completed(status) => (status, false),
+        Event::Cancelled => {
+            let _ = kill_process(pid, Signal::KILL);
+            let status = loop {
+                match selected.recv() {
+                    Ok(Event::Completed(status)) => break status,
+                    Ok(Event::Cancelled) => {}
+                    Err(_) => {
+                        return ThemeCheckProcessOutput::failed(
+                            ThemeCheckProcessFailure::Wait,
+                            true,
+                        );
+                    }
+                }
+            };
+            (status, true)
+        }
+    };
+    completed.store(true, Ordering::SeqCst);
+    context.wake_waiters();
+    if waiter.join().is_err() || cancellation.join().is_err() {
+        return ThemeCheckProcessOutput::failed(ThemeCheckProcessFailure::Wait, true);
+    }
+    let output = match reader.join() {
+        Ok(Ok(output)) => output,
+        Ok(Err(_)) | Err(_) => {
+            return ThemeCheckProcessOutput::failed(ThemeCheckProcessFailure::Capture, true);
+        }
+    };
+    if cancelled {
+        return ThemeCheckProcessOutput {
+            output,
+            failure: Some(ThemeCheckProcessFailure::Cancelled),
+            started: true,
+        };
+    }
+    match status {
+        Ok(status) => ThemeCheckProcessOutput {
+            output,
+            failure: theme_check_child_status(status).failure(),
+            started: true,
+        },
+        Err(_) => ThemeCheckProcessOutput {
+            output,
+            failure: Some(ThemeCheckProcessFailure::Wait),
+            started: true,
+        },
+    }
+}
+
+#[cfg(not(unix))]
+fn run_system_theme_check_combined(
+    context: &TargetProcessContext,
+    spec: &ThemeCheckProcessSpec,
+) -> ThemeCheckProcessOutput {
+    if context.is_cancelled() {
+        return ThemeCheckProcessOutput::failed(ThemeCheckProcessFailure::Cancelled, false);
+    }
+    match theme_check_system_command(spec).output() {
+        Ok(output) => {
+            let mut captured = output.stdout;
+            captured.extend_from_slice(&output.stderr);
+            ThemeCheckProcessOutput {
+                output: captured,
+                failure: theme_check_child_status(output.status).failure(),
+                started: true,
+            }
+        }
+        Err(_) => ThemeCheckProcessOutput::failed(ThemeCheckProcessFailure::Start, false),
+    }
+}
+
+fn theme_check_child_status(status: std::process::ExitStatus) -> ThemeCheckChildStatus {
+    if status.success() {
+        ThemeCheckChildStatus::success()
+    } else {
+        ThemeCheckChildStatus {
+            success: false,
+            code: status.code().filter(|code| *code > 0),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn rustix_process_io_error(error: rustix::io::Errno) -> io::Error {
+    io::Error::from_raw_os_error(error.raw_os_error())
 }
 
 pub fn validate_canonical_theme_check_command(
