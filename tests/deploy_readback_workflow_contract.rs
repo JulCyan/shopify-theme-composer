@@ -1,7 +1,8 @@
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use shopify_theme_composer::deploy::artifact::DeployArtifactReport;
@@ -12,11 +13,16 @@ use shopify_theme_composer::deploy::execution::{
 };
 use shopify_theme_composer::deploy::lineage::{LineageOutcome, LineageReport};
 use shopify_theme_composer::deploy::plan::{Plan, Step, StepId, StepStatus, ThemeCheckMode};
-use shopify_theme_composer::deploy::push::PushProcessContext;
+use shopify_theme_composer::deploy::push::{
+    PushGitCall, PushGitOutput, PushGitRunner, PushProcessContext, PushProcessError,
+};
 use shopify_theme_composer::deploy::readback::{
-    FrozenDeployBindingOptions, FrozenReadbackAuthority, GovernedReadbackOptions,
-    ReadbackDeliveryError, ReadbackDeliveryOptions, ReadbackDeliveryResult, ReadbackResult,
-    ReadbackStatus,
+    FrozenDeployBindingOptions, FrozenReadbackAuthority, GovernedGitKind, GovernedReadbackGitCall,
+    GovernedReadbackGitRunner, GovernedReadbackOptions, ReadbackDeliveryError,
+    ReadbackDeliveryOptions, ReadbackDeliveryResult, ReadbackFilesystem, ReadbackMetadata,
+    ReadbackPollTimer, ReadbackPollWake, ReadbackResult, ReadbackStatus, ShopifyProcessError,
+    ThemePullCommand, ThemePullRunner, freeze_governed_readback_with_runner,
+    run_readback_delivery_with, validate_frozen_deploy_binding_with_runner,
 };
 use shopify_theme_composer::deploy::target::{
     RequestedTarget, Resolution, ResolutionStatus, Target, TargetProcessContext,
@@ -26,6 +32,7 @@ const PARENT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const DEPLOY: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const LINEAGE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const ARTIFACT: &str = "cccccccccccccccccccccccccccccccccccccccc";
+const BLOB_OID: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 const ROOT_HASH: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -182,6 +189,289 @@ impl ReadbackStepRuntime for FakeReadbackRuntime {
             },
             None,
         )
+    }
+}
+
+struct LoggedGovernedGitRunner {
+    log: Rc<RefCell<Vec<String>>>,
+    calls: Vec<GovernedReadbackGitCall>,
+    outputs: VecDeque<PushGitOutput>,
+}
+
+impl GovernedReadbackGitRunner for LoggedGovernedGitRunner {
+    fn run(&mut self, call: GovernedReadbackGitCall) -> PushGitOutput {
+        let label = match call.kind {
+            GovernedGitKind::CommitParents => "git:commit-parents",
+            GovernedGitKind::FirstParentHistory => "git:first-parent-history",
+            GovernedGitKind::ListBlob => "git:list-blob",
+            GovernedGitKind::ReadBlob => "git:read-blob",
+        };
+        self.log.borrow_mut().push(label.to_owned());
+        self.calls.push(call);
+        self.outputs.pop_front().expect("fake governed Git output")
+    }
+}
+
+struct LoggedPullRunner {
+    log: Rc<RefCell<Vec<String>>>,
+}
+
+impl ThemePullRunner for LoggedPullRunner {
+    fn run_theme_pull(
+        &mut self,
+        _context: &TargetProcessContext,
+        _command: &ThemePullCommand,
+    ) -> Result<Vec<u8>, ShopifyProcessError> {
+        self.log.borrow_mut().push("pull".to_owned());
+        Err(ShopifyProcessError::Start)
+    }
+}
+
+struct LoggedFilesystem {
+    log: Rc<RefCell<Vec<String>>>,
+}
+
+impl ReadbackFilesystem for LoggedFilesystem {
+    fn create_temp_root(&mut self) -> io::Result<PathBuf> {
+        self.log.borrow_mut().push("temp:create".to_owned());
+        Ok(PathBuf::from("/synthetic/readback-temp"))
+    }
+
+    fn remove_temp_root(&mut self, _path: &Path) -> io::Result<()> {
+        self.log.borrow_mut().push("temp:cleanup".to_owned());
+        Ok(())
+    }
+
+    fn metadata(&mut self, _path: &Path) -> io::Result<ReadbackMetadata> {
+        self.log.borrow_mut().push("temp:metadata".to_owned());
+        Ok(ReadbackMetadata::non_directory())
+    }
+
+    fn read(&mut self, _path: &Path) -> io::Result<Vec<u8>> {
+        self.log.borrow_mut().push("temp:read".to_owned());
+        Ok(Vec::new())
+    }
+}
+
+struct StopAfterFirstFailureTimer {
+    log: Rc<RefCell<Vec<String>>>,
+}
+
+impl ReadbackPollTimer for StopAfterFirstFailureTimer {
+    fn start_window(&mut self, _timeout_nanos: i64) {
+        self.log.borrow_mut().push("timer:start".to_owned());
+    }
+
+    fn wait_after_failure(
+        &mut self,
+        _context: &TargetProcessContext,
+        _interval_nanos: i64,
+    ) -> ReadbackPollWake {
+        self.log.borrow_mut().push("timer:wait".to_owned());
+        ReadbackPollWake::Done
+    }
+}
+
+struct LoggedFinalGitRunner {
+    log: Rc<RefCell<Vec<String>>>,
+}
+
+impl PushGitRunner for LoggedFinalGitRunner {
+    fn run(&mut self, _call: PushGitCall) -> PushGitOutput {
+        self.log.borrow_mut().push("git:final-cas".to_owned());
+        PushGitOutput::failed(PushProcessError::Start, Vec::new())
+    }
+}
+
+struct DuplicateReadbackRuntime {
+    log: Rc<RefCell<Vec<String>>>,
+    governed_git: LoggedGovernedGitRunner,
+    pull: LoggedPullRunner,
+    filesystem: LoggedFilesystem,
+    timer: StopAfterFirstFailureTimer,
+    final_git: LoggedFinalGitRunner,
+}
+
+impl DuplicateReadbackRuntime {
+    fn new(log: Rc<RefCell<Vec<String>>>, outputs: Vec<PushGitOutput>) -> Self {
+        Self {
+            governed_git: LoggedGovernedGitRunner {
+                log: Rc::clone(&log),
+                calls: Vec::new(),
+                outputs: outputs.into(),
+            },
+            pull: LoggedPullRunner {
+                log: Rc::clone(&log),
+            },
+            filesystem: LoggedFilesystem {
+                log: Rc::clone(&log),
+            },
+            timer: StopAfterFirstFailureTimer {
+                log: Rc::clone(&log),
+            },
+            final_git: LoggedFinalGitRunner {
+                log: Rc::clone(&log),
+            },
+            log,
+        }
+    }
+}
+
+impl ReadbackStepRuntime for DuplicateReadbackRuntime {
+    fn validate_artifact_governance(
+        &mut self,
+        _plan: &Plan,
+        _report: &DeployArtifactReport,
+    ) -> Result<(), ExecutionError> {
+        self.log
+            .borrow_mut()
+            .push("runtime:artifact-validate".to_owned());
+        Ok(())
+    }
+
+    fn inspect_artifact(
+        &mut self,
+        _plan: &Plan,
+        _report: &DeployArtifactReport,
+    ) -> Result<ReadbackArtifactInspection, ExecutionError> {
+        self.log
+            .borrow_mut()
+            .push("runtime:artifact-inspect".to_owned());
+        Ok(ReadbackArtifactInspection {
+            root_sha256: ROOT_HASH.to_owned(),
+            files: BTreeMap::new(),
+        })
+    }
+
+    fn validate_remote_binding(
+        &mut self,
+        options: &FrozenDeployBindingOptions,
+    ) -> Result<(), ExecutionError> {
+        self.log.borrow_mut().push("binding:start".to_owned());
+        validate_frozen_deploy_binding_with_runner(options, &mut self.governed_git)
+            .map_err(|error| ExecutionError::new(error.to_string()))?;
+        self.log.borrow_mut().push("binding:passed".to_owned());
+        Ok(())
+    }
+
+    fn freeze_remote_authority(
+        &mut self,
+        options: &GovernedReadbackOptions,
+        paths: &[String],
+    ) -> Result<FrozenReadbackAuthority, ExecutionError> {
+        self.log.borrow_mut().push("freeze:start".to_owned());
+        let authority =
+            freeze_governed_readback_with_runner(options, paths, &mut self.governed_git)
+                .map_err(|error| ExecutionError::new(error.to_string()))?;
+        self.log.borrow_mut().push("freeze:passed".to_owned());
+        Ok(authority)
+    }
+
+    fn deliver(
+        &mut self,
+        options: ReadbackDeliveryOptions,
+        target_context: &TargetProcessContext,
+        push_context: &PushProcessContext,
+    ) -> (ReadbackDeliveryResult, Option<ReadbackDeliveryError>) {
+        self.log.borrow_mut().push("deliver:start".to_owned());
+        run_readback_delivery_with(
+            options,
+            target_context,
+            push_context,
+            &mut self.pull,
+            &mut self.filesystem,
+            &mut self.timer,
+            &mut self.final_git,
+        )
+    }
+}
+
+struct DuplicateWorkflowAdapter {
+    artifact: DeployArtifactReport,
+    lineage: LineageReport,
+    runtime: DuplicateReadbackRuntime,
+    log: Rc<RefCell<Vec<String>>>,
+    source_calls: usize,
+    artifact_validations: usize,
+}
+
+impl ExecutionAdapter for DuplicateWorkflowAdapter {
+    fn source_commit(&mut self) -> Result<String, ExecutionError> {
+        self.source_calls += 1;
+        self.log.borrow_mut().push(
+            if self.source_calls == 1 {
+                "source:before"
+            } else {
+                "source:after"
+            }
+            .to_owned(),
+        );
+        Ok(PARENT.to_owned())
+    }
+
+    fn validate_execution(&mut self, _plan: &Plan) -> Result<(), ExecutionError> {
+        self.log.borrow_mut().push("validate-execution".to_owned());
+        Ok(())
+    }
+
+    fn revalidate_source_branch_gate(&mut self, _plan: &Plan) -> Result<(), ExecutionError> {
+        self.log.borrow_mut().push("source-revalidation".to_owned());
+        Ok(())
+    }
+
+    fn validate_artifact_report(
+        &mut self,
+        _plan: &Plan,
+        _report: &DeployArtifactReport,
+    ) -> Result<(), ExecutionError> {
+        self.artifact_validations += 1;
+        self.log
+            .borrow_mut()
+            .push(format!("artifact-validate:{}", self.artifact_validations));
+        Ok(())
+    }
+
+    fn run_step(
+        &mut self,
+        step: &Step,
+        plan: &Plan,
+    ) -> (ExecutionStepResult, Option<ExecutionError>) {
+        match step.id {
+            StepId::Artifact => {
+                self.log.borrow_mut().push("step:artifact".to_owned());
+                (
+                    ExecutionStepResult {
+                        summary: "artifact child passed".to_owned(),
+                        artifact_report: Some(self.artifact.clone()),
+                        ..ExecutionStepResult::default()
+                    },
+                    None,
+                )
+            }
+            StepId::ArtifactLineageMerge => {
+                self.log.borrow_mut().push("step:lineage".to_owned());
+                (
+                    ExecutionStepResult {
+                        summary: "lineage child passed".to_owned(),
+                        lineage_report: Some(self.lineage.clone()),
+                        ..ExecutionStepResult::default()
+                    },
+                    None,
+                )
+            }
+            StepId::Readback => {
+                self.log.borrow_mut().push("step:readback".to_owned());
+                run_readback_step_with_runtime(
+                    &mut self.runtime,
+                    plan,
+                    Some(&self.artifact),
+                    Some(&self.lineage),
+                    &TargetProcessContext::background(),
+                    &PushProcessContext::background(),
+                )
+            }
+            _ => panic!("unexpected duplicate workflow step"),
+        }
     }
 }
 
@@ -390,6 +680,212 @@ fn run_scenario(
     };
     let outcome = execute_with_adapter(plan(), &mut adapter);
     (outcome, adapter)
+}
+
+fn governed_success(output: impl Into<Vec<u8>>) -> PushGitOutput {
+    PushGitOutput::success(output)
+}
+
+fn governed_missing() -> PushGitOutput {
+    governed_success(Vec::new())
+}
+
+fn governed_tree(path: &str) -> PushGitOutput {
+    governed_success(format!("100644 blob {BLOB_OID}\t{path}\0").into_bytes())
+}
+
+fn governed_parents(parents: &[&str]) -> PushGitOutput {
+    governed_success(format!("{}\n", parents.join(" ")).into_bytes())
+}
+
+fn governed_missing_with_boundary(path: &str) -> Vec<PushGitOutput> {
+    vec![
+        governed_missing(),
+        governed_parents(&[PARENT, ARTIFACT]),
+        governed_parents(&[]),
+        governed_tree(path),
+        governed_success(b"historical boundary bytes".to_vec()),
+    ]
+}
+
+fn run_duplicate_lineage_workflow(
+    path: &str,
+    governed_outputs: Vec<PushGitOutput>,
+) -> (
+    shopify_theme_composer::deploy::execution::ExecutionOutcome,
+    DuplicateWorkflowAdapter,
+) {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut lineage = lineage_report();
+    lineage.readback_paths = Some(vec![path.to_owned(), path.to_owned()]);
+    let mut configured = plan();
+    configured.steps = vec![
+        step(StepId::Artifact),
+        step(StepId::ArtifactLineageMerge),
+        step(StepId::Readback),
+    ];
+    let mut adapter = DuplicateWorkflowAdapter {
+        artifact: artifact_report(),
+        lineage,
+        runtime: DuplicateReadbackRuntime::new(Rc::clone(&log), governed_outputs),
+        log,
+        source_calls: 0,
+        artifact_validations: 0,
+    };
+    let outcome = execute_with_adapter(configured, &mut adapter);
+    (outcome, adapter)
+}
+
+fn duplicate_workflow_prefix() -> Vec<String> {
+    [
+        "source:before",
+        "validate-execution",
+        "step:artifact",
+        "artifact-validate:1",
+        "source-revalidation",
+        "artifact-validate:2",
+        "step:lineage",
+        "artifact-validate:3",
+        "step:readback",
+        "runtime:artifact-validate",
+        "runtime:artifact-inspect",
+        "binding:start",
+        "git:commit-parents",
+        "binding:passed",
+        "freeze:start",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
+
+#[test]
+fn co_mutated_present_duplicate_stops_after_two_authority_git_calls_in_serial_workflow() {
+    let path = "assets/theme.js";
+    let outputs = vec![
+        governed_parents(&[PARENT, ARTIFACT]),
+        governed_tree(path),
+        governed_success(b"governed present bytes".to_vec()),
+    ];
+    let (outcome, adapter) = run_duplicate_lineage_workflow(path, outputs);
+
+    let mut expected_log = duplicate_workflow_prefix();
+    expected_log.extend(
+        ["git:list-blob", "git:read-blob", "source:after"]
+            .into_iter()
+            .map(str::to_owned),
+    );
+    assert_eq!(adapter.log.borrow().as_slice(), expected_log.as_slice());
+    assert_eq!(adapter.runtime.governed_git.calls.len(), 3);
+    assert_eq!(
+        adapter
+            .runtime
+            .governed_git
+            .calls
+            .iter()
+            .map(|call| call.kind)
+            .collect::<Vec<_>>(),
+        [
+            GovernedGitKind::CommitParents,
+            GovernedGitKind::ListBlob,
+            GovernedGitKind::ReadBlob,
+        ]
+    );
+    assert!(adapter.runtime.governed_git.outputs.is_empty());
+    assert_eq!(
+        outcome.report.plan.readback_paths,
+        [path.to_owned(), path.to_owned()]
+    );
+    assert_eq!(outcome.report.steps[0].status, Some(StepStatus::Passed));
+    assert_eq!(outcome.report.steps[1].status, Some(StepStatus::Passed));
+    assert_eq!(outcome.report.steps[2].status, Some(StepStatus::Failed));
+    assert_eq!(
+        outcome.report.steps[2].evidence,
+        Some(serde_json::json!({
+            "failure_phase": "expected-freeze",
+            "process_category": "validation",
+        }))
+    );
+}
+
+#[test]
+fn co_mutated_missing_duplicate_runs_ten_authority_git_calls_then_fails_before_temp() {
+    let path = "blocks/retired.liquid";
+    let mut outputs = vec![governed_parents(&[PARENT, ARTIFACT])];
+    outputs.extend(governed_missing_with_boundary(path));
+    outputs.extend(governed_missing_with_boundary(path));
+    let (outcome, adapter) = run_duplicate_lineage_workflow(path, outputs);
+
+    let authority_kinds = [
+        GovernedGitKind::ListBlob,
+        GovernedGitKind::CommitParents,
+        GovernedGitKind::CommitParents,
+        GovernedGitKind::ListBlob,
+        GovernedGitKind::ReadBlob,
+        GovernedGitKind::ListBlob,
+        GovernedGitKind::CommitParents,
+        GovernedGitKind::CommitParents,
+        GovernedGitKind::ListBlob,
+        GovernedGitKind::ReadBlob,
+    ];
+    assert_eq!(adapter.runtime.governed_git.calls.len(), 11);
+    assert_eq!(
+        adapter.runtime.governed_git.calls[0].kind,
+        GovernedGitKind::CommitParents
+    );
+    assert_eq!(
+        adapter.runtime.governed_git.calls[1..]
+            .iter()
+            .map(|call| call.kind)
+            .collect::<Vec<_>>(),
+        authority_kinds
+    );
+    assert!(adapter.runtime.governed_git.outputs.is_empty());
+
+    let mut expected_log = duplicate_workflow_prefix();
+    expected_log.extend(
+        [
+            "git:list-blob",
+            "git:commit-parents",
+            "git:commit-parents",
+            "git:list-blob",
+            "git:read-blob",
+            "git:list-blob",
+            "git:commit-parents",
+            "git:commit-parents",
+            "git:list-blob",
+            "git:read-blob",
+            "freeze:passed",
+            "deliver:start",
+            "timer:start",
+            "timer:wait",
+            "source:after",
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    );
+    assert_eq!(adapter.log.borrow().as_slice(), expected_log.as_slice());
+    assert!(
+        !adapter
+            .log
+            .borrow()
+            .iter()
+            .any(|event| event.starts_with("temp:") || event == "pull")
+    );
+    assert_eq!(
+        outcome.report.plan.readback_paths,
+        [path.to_owned(), path.to_owned()]
+    );
+    assert_eq!(outcome.report.steps[0].status, Some(StepStatus::Passed));
+    assert_eq!(outcome.report.steps[1].status, Some(StepStatus::Passed));
+    assert_eq!(outcome.report.steps[2].status, Some(StepStatus::Failed));
+    assert_eq!(
+        outcome.report.steps[2].evidence,
+        Some(serde_json::json!({
+            "failure_phase": "pull-polling",
+            "process_category": "validation",
+        }))
+    );
 }
 
 #[test]

@@ -90,7 +90,7 @@
 - [x] 7.6a Ambiguous direct ExitError readback加入dual-root RED：独立15秒WithoutCancel outer context中仍exact运行connected-root remote-ref helper，source/connected roots不同response时只接受connected；wrong source/adapter/project root、caller cancelled context复用或去掉outer context mutants必须RED。
 - [x] 7.7 Mutation覆盖force、mutable branch refspec、缺pre/post CAS、push nonzero假定未写、remote failure降为failed、乱序/并行step；全部RED后full Cargo/Python/local-Git/differential/OpenSpec/leak gates、review并提交。
 
-- [ ] 7.8 补齐Task7.4 runtime consumer调用边界：每个显式Load先走fresh registry/output/manifest prefix且自身rehash 0；step loader随后按status/clean/attached→ValidateArtifacts all→first metadata→plain final ReadFile，不调用ValidateManifestParity/final rehash。Artifact/lineage report在ValidateArtifacts后替换仍由新bytes进入strict semantic gate并保留reader Cannot Claim。另将co-mutated lineage present/missing duplicate的不同Git次数与pre-temp failure纳入serial workflow call log，杀死Load内rehash、cached registry、consumer dedupe与统一RAII gate。
+- [x] 7.8 补齐Task7.4 runtime consumer调用边界：每个显式Load先走fresh registry/output/manifest prefix且自身rehash 0；step loader随后按status/clean/attached→ValidateArtifacts all→first metadata→plain final ReadFile，不调用ValidateManifestParity/final rehash。Artifact/lineage report在ValidateArtifacts后替换仍由新bytes进入strict semantic gate并保留reader Cannot Claim。另将co-mutated lineage present/missing duplicate的不同Git次数与pre-temp failure纳入serial workflow call log，杀死Load内rehash、cached registry、consumer dedupe与统一RAII gate。
 
 ## 8. Frozen Theme Check ratchet
 
