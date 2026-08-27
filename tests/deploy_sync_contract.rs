@@ -490,10 +490,16 @@ fn full_sync_fetches_exact_source_refspec_makes_m0_visible_and_revalidates_remot
     assert_eq!(git.calls[8].family, SyncGitFamily::CombinedOutput);
     assert_eq!(git.calls[8].environment, SyncGitEnvironment::NonInteractive);
     assert_eq!(git.calls[8].timeout, Some(NETWORK_GIT_TIMEOUT));
+    assert_eq!(git.calls[8].wait_delay, Some(NETWORK_GIT_WAIT_DELAY));
+    assert_eq!(git.calls[9].root, source);
     assert_eq!(
         arguments(&git.calls[9]),
         ["rev-parse", &format!("origin/{BRANCH}")]
     );
+    assert_eq!(git.calls[9].family, SyncGitFamily::CombinedOutput);
+    assert_eq!(git.calls[9].environment, SyncGitEnvironment::Parent);
+    assert_eq!(git.calls[9].timeout, None);
+    assert_eq!(git.calls[9].wait_delay, None);
     assert_eq!(
         arguments(&git.calls[10]),
         ["cat-file", "-e", &format!("{M0}^{{commit}}")]
@@ -603,6 +609,59 @@ fn connected_and_source_d0_mismatch_stops_before_commit_transfer_and_cas() {
     );
     assert_eq!(result.evidence["failure_phase"], "source-remote-head");
     assert_eq!(git.calls.len(), 10);
+}
+
+#[test]
+fn source_tracking_lookup_uses_unicode15_trim_but_combined_stderr_pollution_stops_availability() {
+    let mut padded_outputs = local_sync_success(L0, D0, M0);
+    padded_outputs.extend([
+        success(Vec::new()),
+        success(format!("\u{3000}{D0}\u{205f}").into_bytes()),
+        success(Vec::new()),
+        success(format!("{D0}\trefs/heads/{BRANCH}\n").into_bytes()),
+    ]);
+    let mut padded = runner(padded_outputs);
+    let (result, error) = synchronize_deploy_branch_with_runner(
+        Path::new("/synthetic/source"),
+        Path::new("/synthetic/connected"),
+        BRANCH,
+        &mut padded,
+    );
+    assert!(error.is_none(), "{error:?}");
+    assert_eq!(result.evidence["source_remote_head"], D0);
+
+    for polluted in [
+        format!("{D0}{TAINT}"),
+        format!("{D0}\n{TAINT}"),
+        format!("{D0}\r{TAINT}"),
+        format!("{D0}\0{TAINT}"),
+    ] {
+        let mut outputs = local_sync_success(L0, D0, M0);
+        outputs.extend([success(Vec::new()), success(polluted.into_bytes())]);
+        let mut git = runner(outputs);
+
+        let (result, error) = synchronize_deploy_branch_with_runner(
+            Path::new("/synthetic/source"),
+            Path::new("/synthetic/connected"),
+            BRANCH,
+            &mut git,
+        );
+
+        let error = error.expect("combined lookup pollution must stop before availability");
+        assert_eq!(result.evidence["failure_phase"], "source-remote-head");
+        assert_eq!(
+            result.evidence["source_remote_head"],
+            "<unavailable-or-noncanonical>"
+        );
+        assert_eq!(git.calls.len(), 10);
+        assert_eq!(git.calls[9].family, SyncGitFamily::CombinedOutput);
+        assert!(!error.to_string().contains(TAINT));
+        assert!(
+            !serde_json::to_string(&result.evidence)
+                .expect("encode safe evidence")
+                .contains(TAINT)
+        );
+    }
 }
 
 #[test]

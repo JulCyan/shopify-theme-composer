@@ -106,10 +106,10 @@ fn system_sync_runner_probe() {
     } else {
         SyncGitFamily::CombinedOutput
     };
-    let environment = if scenario == "parent" {
-        SyncGitEnvironment::Parent
-    } else {
-        SyncGitEnvironment::NonInteractiveMerge
+    let environment = match scenario.as_str() {
+        "parent" => SyncGitEnvironment::Parent,
+        "noninteractive" | "stdout-only" => SyncGitEnvironment::NonInteractive,
+        _ => SyncGitEnvironment::NonInteractiveMerge,
     };
     let timeout = (scenario == "timeout").then_some(Duration::from_millis(50));
     let wait_delay = matches!(scenario.as_str(), "cancel" | "timeout" | "wait-delay")
@@ -194,6 +194,20 @@ fn system_runner_stdout_family_discards_stderr() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn system_runner_plain_noninteractive_profile_preserves_inherited_editor_keys() {
+    let (recorded, output) = run_probe("noninteractive");
+    assert!(
+        output.status.success(),
+        "probe failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(recorded.ends_with(
+        "ENV\t0\tnever\t/synthetic/git-askpass\t/synthetic/ssh-askpass\tforce\tssh -F /synthetic/ssh-config -o BatchMode = no\tinherited\tinherited\tinherited\n"
+    ));
 }
 
 #[test]
