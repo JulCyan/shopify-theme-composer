@@ -14,8 +14,9 @@ use crate::composition::tree::{TreeKind, freeze_tree_contained};
 
 use super::artifact::{DeployArtifactReport, validate_report as validate_deploy_artifact_report};
 use super::connected::{
-    ConnectedGitCall, ConnectedGitFamily, ConnectedGitRunner, ConnectedProcessError,
-    ConnectedRemoteIdentity, SystemConnectedGitRunner, validate_connected_execution_with_runner,
+    ConnectedGitCall, ConnectedGitFamily, ConnectedGitRunner, ConnectedProcessContext,
+    ConnectedProcessError, ConnectedRemoteIdentity, SystemConnectedGitRunner,
+    validate_connected_execution_with_runner,
 };
 use super::lineage::{
     LineageConsumerFailurePhase, LineageConsumerOptions, LineageOutcome, LineageReport,
@@ -234,6 +235,7 @@ impl ExecutionProcessRunner for SystemExecutionProcessRunner {
 
 #[derive(Clone)]
 pub struct ExecutionProcessContext {
+    source: ConnectedProcessContext,
     target: TargetProcessContext,
     push: PushProcessContext,
     sync: SyncProcessContext,
@@ -242,6 +244,7 @@ pub struct ExecutionProcessContext {
 impl ExecutionProcessContext {
     pub fn background() -> Self {
         Self {
+            source: ConnectedProcessContext::caller(),
             target: TargetProcessContext::background(),
             push: PushProcessContext::background(),
             sync: SyncProcessContext::background(),
@@ -249,6 +252,7 @@ impl ExecutionProcessContext {
     }
 
     pub fn cancel(&self) {
+        self.source.cancel();
         self.target.cancel();
         self.push.cancel();
         self.sync.cancel();
@@ -539,6 +543,7 @@ where
                     .map(OsString::from)
                     .collect(),
                 family: ConnectedGitFamily::StdoutOutput,
+                context: self.context.source.clone(),
             },
         )
         .map_err(source_process_error)?;
@@ -1495,6 +1500,9 @@ pub fn execute_with_adapter<Adapter: ExecutionAdapter>(
 
     for index in 0..plan.steps.len() {
         let step = plan.steps[index].clone();
+        if step.id == StepId::Push && report.deploy_commit.is_none() {
+            return missing_push_commit_outcome(report, index);
+        }
         if plan.remote_write
             && matches!(step.id, StepId::ArtifactLineageMerge | StepId::Push)
             && let Err(error) = adapter.revalidate_source_branch_gate(&plan)
@@ -2247,6 +2255,23 @@ fn incomplete_sync_outcome(mut report: ExecutionReport, index: usize) -> Executi
         "step deploy-branch-sync failed during result-identity".to_owned();
     report.steps[index].evidence = Some(serde_json::json!({
         "failure_phase": "result-identity",
+        "process_category": "validation"
+    }));
+    mark_all(&mut report.steps[index + 1..], StepStatus::Skipped);
+    ExecutionOutcome {
+        report,
+        error: Some(error),
+    }
+}
+
+fn missing_push_commit_outcome(mut report: ExecutionReport, index: usize) -> ExecutionOutcome {
+    let error = ExecutionError::new("push requires the governed deploy branch commit");
+    report.status = ExecutionStatus::Failed;
+    report.stop_reason = Some(error.to_string());
+    report.steps[index].status = Some(StepStatus::Failed);
+    report.steps[index].summary = "step push failed during command-binding".to_owned();
+    report.steps[index].evidence = Some(serde_json::json!({
+        "failure_phase": "command-binding",
         "process_category": "validation"
     }));
     mark_all(&mut report.steps[index + 1..], StepStatus::Skipped);

@@ -326,6 +326,41 @@ fn unresolved_target_stops_after_validation_without_the_source_after_call() {
 }
 
 #[test]
+fn push_without_governed_commit_stops_before_prechecks_step_child_and_source_after() {
+    let mut adapter = FakeAdapter {
+        events: Vec::new(),
+        source_commits: VecDeque::from([Ok(SHA_A.to_owned())]),
+        validation: Some(Ok(())),
+        source_revalidations: VecDeque::new(),
+        artifact_validations: VecDeque::new(),
+        steps: VecDeque::new(),
+    };
+
+    let outcome = execute_with_adapter(plan(vec![step(StepId::Push, true)]), &mut adapter);
+
+    assert_eq!(adapter.events, ["source-commit", "validate-execution"]);
+    assert_eq!(outcome.report.status, ExecutionStatus::Failed);
+    assert_eq!(
+        outcome.report.deployment_status,
+        DeploymentStatus::NotStarted
+    );
+    assert_eq!(outcome.report.source_commit_before, SHA_A);
+    assert_eq!(outcome.report.source_commit_after, SHA_A);
+    assert_eq!(outcome.report.steps[0].status, Some(StepStatus::Failed));
+    assert_eq!(
+        outcome.report.steps[0].summary,
+        "step push failed during command-binding"
+    );
+    assert_eq!(
+        outcome.report.steps[0].evidence,
+        Some(serde_json::json!({
+            "failure_phase": "command-binding",
+            "process_category": "validation",
+        }))
+    );
+}
+
+#[test]
 fn ordinary_step_failure_preserves_result_evidence_summary_exit_and_serial_stop_order() {
     let mut adapter = FakeAdapter {
         events: Vec::new(),
@@ -519,6 +554,67 @@ fn successful_steps_without_commit_push_readback_evidence_remain_incomplete() {
         Some("deploy execution completed without full commit/push/readback evidence")
     );
     assert!(outcome.error.is_some());
+}
+
+#[test]
+fn empty_m0_ignores_untrusted_l0_d0_and_continues_to_the_next_step() {
+    let configured = plan(vec![
+        step(StepId::DeployBranchSync, false),
+        step(StepId::Artifact, false),
+    ]);
+    let frozen_l0 = configured.connected_head_before.clone();
+    let frozen_d0 = configured.remote_deploy_ref.clone();
+    let frozen_m0 = configured.deploy_ref.clone();
+    let mut adapter = FakeAdapter {
+        events: Vec::new(),
+        source_commits: VecDeque::from([Ok(SHA_A.to_owned()), Ok(SHA_B.to_owned())]),
+        validation: Some(Ok(())),
+        source_revalidations: VecDeque::new(),
+        artifact_validations: VecDeque::new(),
+        steps: VecDeque::from([
+            (
+                ExecutionStepResult {
+                    summary: "Connected deploy branch synchronization completed (local-ahead)"
+                        .to_owned(),
+                    connected_head_before: Some("untrusted-l0".to_owned()),
+                    remote_deploy_ref: Some("untrusted-d0".to_owned()),
+                    deploy_ref: None,
+                    ..ExecutionStepResult::default()
+                },
+                None,
+            ),
+            (
+                ExecutionStepResult {
+                    summary: "step artifact failed during command".to_owned(),
+                    evidence: Some(serde_json::json!({
+                        "failure_phase": "command",
+                        "process_category": "start",
+                    })),
+                    ..ExecutionStepResult::default()
+                },
+                Some(ExecutionError::new("synthetic artifact stop")),
+            ),
+        ]),
+    };
+
+    let outcome = execute_with_adapter(configured, &mut adapter);
+
+    assert_eq!(
+        adapter.events,
+        [
+            "source-commit",
+            "validate-execution",
+            "step:deploy-branch-sync",
+            "step:artifact",
+            "source-commit",
+        ]
+    );
+    assert_eq!(outcome.report.steps[0].status, Some(StepStatus::Passed));
+    assert_eq!(outcome.report.steps[1].status, Some(StepStatus::Failed));
+    assert_eq!(outcome.report.plan.connected_head_before, frozen_l0);
+    assert_eq!(outcome.report.plan.remote_deploy_ref, frozen_d0);
+    assert_eq!(outcome.report.plan.deploy_ref, frozen_m0);
+    assert_eq!(outcome.report.source_commit_after, SHA_B);
 }
 
 #[test]
@@ -1334,6 +1430,9 @@ fn system_execution_adapter_runs_connected_sync_then_stops_on_artifact_start_fai
     assert_eq!(calls.len(), 6);
     assert_eq!(calls[0].root, project);
     assert_eq!(calls[0].family, ConnectedGitFamily::StdoutOutput);
+    assert!(calls[0].context.is_cancelled());
+    assert!(calls[1..5].iter().all(|call| !call.context.is_cancelled()));
+    assert!(calls[5].context.is_cancelled());
     assert_eq!(
         calls[0]
             .arguments

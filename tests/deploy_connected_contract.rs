@@ -3,8 +3,8 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use shopify_theme_composer::deploy::connected::{
-    ConnectedGitCall, ConnectedGitFamily, ConnectedGitRunner, ConnectedProcessError,
-    ConnectedRemoteIdentity, inspect_initial_connected_with_runner,
+    ConnectedGitCall, ConnectedGitFamily, ConnectedGitRunner, ConnectedProcessContext,
+    ConnectedProcessError, ConnectedRemoteIdentity, inspect_initial_connected_with_runner,
     validate_connected_execution_with_runner,
 };
 
@@ -44,6 +44,7 @@ fn expected_call(root: &Path, family: ConnectedGitFamily, arguments: &[&str]) ->
         root: root.to_path_buf(),
         arguments: arguments.iter().map(OsString::from).collect(),
         family,
+        context: ConnectedProcessContext::background(),
     }
 }
 

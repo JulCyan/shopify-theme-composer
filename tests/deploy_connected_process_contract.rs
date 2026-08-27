@@ -8,7 +8,10 @@ use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use shopify_theme_composer::deploy::connected::inspect_initial_connected;
+use shopify_theme_composer::deploy::connected::{
+    ConnectedGitCall, ConnectedGitFamily, ConnectedGitRunner, ConnectedProcessContext,
+    SystemConnectedGitRunner, inspect_initial_connected,
+};
 
 const CHILD_MODE: &str = "SHOPIFY_THEME_COMPOSER_CONNECTED_PROCESS_CHILD";
 const CHILD_MODE_VALUE: &str = "deploy-connected-initial-v1";
@@ -56,6 +59,9 @@ if [ "$FAKE_CONNECTED_SCENARIO" = nonzero ]; then
   printf 'tainted-child-output' >&1
   printf 'tainted-child-output' >&2
   exit 23
+fi
+if [ "$FAKE_CONNECTED_SCENARIO" = source-cancelled-after ]; then
+  while :; do :; done
 fi
 case "$3:$4:$5:$6:$7" in
   remote:get-url:origin::)
@@ -194,6 +200,43 @@ fn connected_process_child_entry() {
     }
     let project_root =
         PathBuf::from(std::env::var_os("FAKE_CONNECTED_PROJECT_ROOT").expect("project root"));
+    let scenario = std::env::var("FAKE_CONNECTED_SCENARIO").expect("connected scenario");
+    if scenario == "source-cancelled-before" || scenario == "source-cancelled-after" {
+        let context = ConnectedProcessContext::caller();
+        if scenario == "source-cancelled-before" {
+            context.cancel();
+        }
+        let cancellation = (scenario == "source-cancelled-after").then(|| {
+            let context = context.clone();
+            let log =
+                PathBuf::from(std::env::var_os("FAKE_CONNECTED_LOG").expect("connected log path"));
+            thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < deadline {
+                    if fs::read(&log).is_ok_and(|body| contains(&body, b"BEGIN\n")) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                context.cancel();
+            })
+        });
+        let result = SystemConnectedGitRunner.run(ConnectedGitCall {
+            root: project_root.clone(),
+            arguments: ["rev-parse", "HEAD"].map(Into::into).to_vec(),
+            family: ConnectedGitFamily::StdoutOutput,
+            context,
+        });
+        if let Some(cancellation) = cancellation {
+            cancellation.join().expect("join source cancellation");
+        }
+        fs::write(
+            std::env::var_os("FAKE_CONNECTED_RESULT").expect("connected result path"),
+            format!("{:?}\n", result.expect_err("source command cancellation")),
+        )
+        .expect("write source cancellation result");
+        return;
+    }
     let result = inspect_initial_connected(&project_root, Path::new("connected root"), BRANCH);
     let rendered = match result {
         Ok(inspection) => format!(
@@ -216,6 +259,26 @@ fn connected_process_child_entry() {
         rendered,
     )
     .expect("write connected process result");
+}
+
+#[test]
+fn executor_source_context_stops_before_spawn_and_reaps_started_child() {
+    for (scenario, expected, expected_calls) in [
+        ("source-cancelled-before", "CancelledBeforeSpawn", 0usize),
+        ("source-cancelled-after", "Cancelled", 1usize),
+    ] {
+        let fixture = Fixture::new();
+        let output = fixture.run(scenario);
+        assert_child_success(&output);
+        assert_eq!(
+            fs::read_to_string(&fixture.result).expect("read source cancellation result"),
+            format!("{expected}\n")
+        );
+        let calls = fs::read_to_string(&fixture.log)
+            .map(|record| record.matches("BEGIN\n").count())
+            .unwrap_or_default();
+        assert_eq!(calls, expected_calls, "{scenario}");
+    }
 }
 
 #[test]

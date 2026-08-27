@@ -5,6 +5,10 @@ use std::fmt;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use super::unicode15::{trim_space, trim_space_bytes};
 
@@ -17,11 +21,69 @@ pub enum ConnectedGitFamily {
     StdoutOutput,
 }
 
+#[derive(Clone)]
+pub struct ConnectedProcessContext {
+    cancelled: Option<Arc<AtomicBool>>,
+}
+
+impl ConnectedProcessContext {
+    pub fn background() -> Self {
+        Self { cancelled: None }
+    }
+
+    pub fn caller() -> Self {
+        Self {
+            cancelled: Some(Arc::new(AtomicBool::new(false))),
+        }
+    }
+
+    pub fn cancel(&self) {
+        if let Some(cancelled) = self.cancelled.as_ref() {
+            cancelled.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled
+            .as_ref()
+            .is_some_and(|cancelled| cancelled.load(Ordering::Acquire))
+    }
+}
+
+impl fmt::Debug for ConnectedProcessContext {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ConnectedProcessContext")
+            .field("caller_owned", &self.cancelled.is_some())
+            .field("cancelled", &self.is_cancelled())
+            .finish()
+    }
+}
+
+impl PartialEq for ConnectedProcessContext {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.cancelled, &other.cancelled) {
+            (None, None) => true,
+            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ConnectedProcessContext {}
+
+impl Default for ConnectedProcessContext {
+    fn default() -> Self {
+        Self::background()
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConnectedGitCall {
     pub root: PathBuf,
     pub arguments: Vec<OsString>,
     pub family: ConnectedGitFamily,
+    pub context: ConnectedProcessContext,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -485,6 +547,7 @@ fn run_trimmed_bytes<Runner: ConnectedGitRunner>(
         root: root.to_path_buf(),
         arguments: arguments.iter().map(OsString::from).collect(),
         family,
+        context: ConnectedProcessContext::background(),
     };
     let output = runner
         .run(call)
@@ -537,6 +600,10 @@ fn run_system_git(call: ConnectedGitCall) -> Result<Vec<u8>, ConnectedProcessErr
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
 
+    if call.context.is_cancelled() {
+        return Err(ConnectedProcessError::CancelledBeforeSpawn);
+    }
+
     match call.family {
         ConnectedGitFamily::CombinedOutput => {
             let (mut reader, stdout_writer) =
@@ -554,11 +621,14 @@ fn run_system_git(call: ConnectedGitCall) -> Result<Vec<u8>, ConnectedProcessErr
                 let mut captured = Vec::new();
                 reader.read_to_end(&mut captured).map(|_| captured)
             });
-            let status = child.wait().map_err(|_| ConnectedProcessError::Wait)?;
+            let (status, cancelled) = wait_for_connected_child(&mut child, &call.context)?;
             let captured = capture
                 .join()
                 .map_err(|_| ConnectedProcessError::Capture)?
                 .map_err(|_| ConnectedProcessError::Capture)?;
+            if cancelled {
+                return Err(ConnectedProcessError::Cancelled);
+            }
             if status.success() {
                 Ok(captured)
             } else {
@@ -577,11 +647,14 @@ fn run_system_git(call: ConnectedGitCall) -> Result<Vec<u8>, ConnectedProcessErr
                 let mut captured = Vec::new();
                 stdout.read_to_end(&mut captured).map(|_| captured)
             });
-            let status = child.wait().map_err(|_| ConnectedProcessError::Wait)?;
+            let (status, cancelled) = wait_for_connected_child(&mut child, &call.context)?;
             let captured = capture
                 .join()
                 .map_err(|_| ConnectedProcessError::Capture)?
                 .map_err(|_| ConnectedProcessError::Capture)?;
+            if cancelled {
+                return Err(ConnectedProcessError::Cancelled);
+            }
             if status.success() {
                 Ok(captured)
             } else {
@@ -593,8 +666,48 @@ fn run_system_git(call: ConnectedGitCall) -> Result<Vec<u8>, ConnectedProcessErr
     }
 }
 
+#[cfg(unix)]
+fn wait_for_connected_child(
+    child: &mut std::process::Child,
+    context: &ConnectedProcessContext,
+) -> Result<(std::process::ExitStatus, bool), ConnectedProcessError> {
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::time::Duration;
+
+    use rustix::process::{Pid, Signal, kill_process};
+
+    let Some(pid) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(ConnectedProcessError::Start);
+    };
+    let (completed, watchdog) = mpsc::channel();
+    let context = context.clone();
+    let cancellation = std::thread::spawn(move || {
+        loop {
+            if context.is_cancelled() {
+                let _ = kill_process(pid, Signal::KILL);
+                return true;
+            }
+            match watchdog.recv_timeout(Duration::from_millis(10)) {
+                Ok(()) | Err(RecvTimeoutError::Disconnected) => return false,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+    });
+    let status = child.wait().map_err(|_| ConnectedProcessError::Wait);
+    let _ = completed.send(());
+    let cancelled = cancellation
+        .join()
+        .map_err(|_| ConnectedProcessError::Wait)?;
+    status.map(|status| (status, cancelled))
+}
+
 #[cfg(not(unix))]
 fn run_system_git(call: ConnectedGitCall) -> Result<Vec<u8>, ConnectedProcessError> {
+    if call.context.is_cancelled() {
+        return Err(ConnectedProcessError::CancelledBeforeSpawn);
+    }
     let family = call.family;
     let mut command = git_command(&call);
     let output = match family {
