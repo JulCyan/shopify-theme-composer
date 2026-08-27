@@ -1088,6 +1088,11 @@ Evidence语义 MUST保持下列层级独立：
 - **WHEN** Go oracle与Rust CLI分别完成parser failure projection、report与runtime finalization
 - **THEN** 两案都保持overall=`incomplete`、deployment=`readback_verified`、Readback=`passed`、Theme Check=`failed`，push/pull各一次且after-version0。Case A exact 134 children（Git129/Shopify5）、Theme Check child1、evidence=`text-parse/validation`且post-failure vector不含JSON capture；case B exact 135 children（Git129/Shopify6）、Theme Check child2、evidence=`json-parse/validation`且vector末尾追加actual JSON capture限制。两案raw payload在Rust stdout/report/manifest count0、Publish/Live claim均为0。回写readback、改成failed/not_started或passed、泄漏raw payload、case A eager追加/case B遗漏JSON限制的mutants失败
 
+#### Scenario: post Theme Check text/JSON consistency failure保留verified readback
+- **GIVEN** push与scoped readback已passed，post text child以exit1返回可解析的一项error统计，JSON child以exit0返回可解析的zero-offense array，且两者severity totals不一致
+- **WHEN** Go oracle与Rust CLI在两次snapshot verify及parser成功后执行consistency gate、report projection与runtime finalization
+- **THEN** exact 135 children（Git129/Shopify6）、top-level1、overall=`incomplete`、deployment=`readback_verified`、Readback=`passed`且Theme Check=`failed`；text/JSON各attempt一次、before-version1、after-version0、push/pull各一次。Rust evidence为`consistency/validation`且不把child exit1误投影为step exit status，post-failure vector按actual JSON attempt追加JSON capture限制；synthetic raw preamble在stdout/report/manifest count0，Publish/Live claim均为0。提前在parser前判断、继续after identity、回写readback、投影child exit1、遗漏JSON限制或泄漏raw output的mutants失败
+
 #### Scenario: no-content与post Theme Check failure限制同时保留
 - **GIVEN** governed push/readback已passed且push evidence证明theme tree无内容变化，随后post Theme Check text child以positive exit失败
 - **WHEN** final report与runtime manifest应用closed reducer

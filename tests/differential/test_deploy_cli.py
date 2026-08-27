@@ -38,6 +38,9 @@ MAIN_SOURCE_SHA256 = (
 RUNARTIFACT_SOURCE_SHA256 = (
     "03acae848ea6dbca1a39ea03b78fa7ce7795837570de616444c549cc5f4dc8f1"
 )
+THEME_CHECK_SOURCE_SHA256 = (
+    "139558ef9cbf3494c37c8e0dff96f2e66d62aa04049329c01a142b448051a40b"
+)
 
 NEUTRAL_FIXED_STORE_CLAIM = "all configured store rollouts have not been completed"
 TAINTED_IDENTITY = "synthetic-tainted-identity"
@@ -219,6 +222,10 @@ POST_THEME_CHECK_JSON_PARSE_FAILURE_SUMMARIES = [
     *EXECUTION_SUMMARIES,
     "step theme-check failed during json-parse",
 ]
+POST_THEME_CHECK_CONSISTENCY_FAILURE_SUMMARIES = [
+    *EXECUTION_SUMMARIES,
+    "step theme-check failed during consistency",
+]
 PRE_THEME_CHECK_FAILURE_SUMMARIES = [
     *EXECUTION_SUMMARIES[:3],
     "step theme-check failed during text-process",
@@ -309,6 +316,12 @@ PRE_THEME_CHECK_JSON_PARSE_ERROR = (
 PRE_THEME_CHECK_JSON_PARSE_STOP_REASON = (
     "theme-check failed: " + PRE_THEME_CHECK_JSON_PARSE_ERROR
 )
+THEME_CHECK_CONSISTENCY_ERROR = (
+    "Theme Check text and JSON severity totals do not match"
+)
+THEME_CHECK_CONSISTENCY_STOP_REASON = (
+    "theme-check failed: " + THEME_CHECK_CONSISTENCY_ERROR
+)
 SYNC_FAILURE_SUMMARIES = [
     "step deploy-branch-sync failed during pull",
     *STEP_SUMMARIES[1:],
@@ -359,6 +372,10 @@ class DeployCliDifferentialTests(unittest.TestCase):
         audited_source_file(
             self.source / "internal" / "runartifact" / "runartifact.go",
             RUNARTIFACT_SOURCE_SHA256,
+        )
+        audited_source_file(
+            self.source / "internal" / "deployworkflow" / "themecheck.go",
+            THEME_CHECK_SOURCE_SHA256,
         )
         if (self.source / ".git").exists():
             head = subprocess.run(
@@ -1627,7 +1644,7 @@ class DeployCliDifferentialTests(unittest.TestCase):
         )
 
     def test_post_theme_check_text_parse_failure_preserves_readback_in_both(self) -> None:
-        self._assert_post_theme_check_parse_failure_in_both(
+        self._assert_post_theme_check_validation_failure_in_both(
             scenario="text-parse-failure",
             run_id="deploy-cli-post-theme-check-text-parse-failure-differential",
             failure_phase="text-parse",
@@ -1641,7 +1658,7 @@ class DeployCliDifferentialTests(unittest.TestCase):
         )
 
     def test_post_theme_check_json_parse_failure_preserves_readback_in_both(self) -> None:
-        self._assert_post_theme_check_parse_failure_in_both(
+        self._assert_post_theme_check_validation_failure_in_both(
             scenario="json-parse-failure",
             run_id="deploy-cli-post-theme-check-json-parse-failure-differential",
             failure_phase="json-parse",
@@ -1654,7 +1671,21 @@ class DeployCliDifferentialTests(unittest.TestCase):
             raw_payload=b"synthetic invalid Theme Check JSON payload",
         )
 
-    def _assert_post_theme_check_parse_failure_in_both(
+    def test_post_theme_check_consistency_failure_preserves_readback_in_both(self) -> None:
+        self._assert_post_theme_check_validation_failure_in_both(
+            scenario="consistency-severity-failure",
+            run_id="deploy-cli-post-theme-check-consistency-failure-differential",
+            failure_phase="consistency",
+            expected_children=135,
+            expected_theme_check_children=2,
+            neutral_claims=NEUTRAL_POST_THEME_CHECK_JSON_FAILURE_CLAIMS,
+            expected_summaries=POST_THEME_CHECK_CONSISTENCY_FAILURE_SUMMARIES,
+            expected_error=THEME_CHECK_CONSISTENCY_ERROR,
+            expected_stop_reason=THEME_CHECK_CONSISTENCY_STOP_REASON,
+            raw_payload=b"synthetic Theme Check consistency raw sentinel",
+        )
+
+    def _assert_post_theme_check_validation_failure_in_both(
         self,
         *,
         scenario: str,

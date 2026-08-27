@@ -936,7 +936,7 @@ class DeployBlackBoxTests(unittest.TestCase):
         )
 
     def test_post_theme_check_text_parse_failure_preserves_verified_readback(self) -> None:
-        self._assert_post_theme_check_parse_failure(
+        self._assert_post_theme_check_validation_failure(
             scenario="text-parse-failure",
             run_id="python-post-theme-check-text-parse-failure",
             failure_phase="text-parse",
@@ -949,7 +949,7 @@ class DeployBlackBoxTests(unittest.TestCase):
         )
 
     def test_post_theme_check_json_parse_failure_preserves_verified_readback(self) -> None:
-        self._assert_post_theme_check_parse_failure(
+        self._assert_post_theme_check_validation_failure(
             scenario="json-parse-failure",
             run_id="python-post-theme-check-json-parse-failure",
             failure_phase="json-parse",
@@ -963,7 +963,20 @@ class DeployBlackBoxTests(unittest.TestCase):
             ),
         )
 
-    def _assert_post_theme_check_parse_failure(
+    def test_post_theme_check_consistency_failure_preserves_verified_readback(self) -> None:
+        self._assert_post_theme_check_validation_failure(
+            scenario="consistency-severity-failure",
+            run_id="python-post-theme-check-consistency-failure",
+            failure_phase="consistency",
+            expected_children=135,
+            expected_shopify_children=6,
+            expected_outputs=["text", "json"],
+            expected_claims=POST_THEME_CHECK_JSON_FAILURE_CLAIMS,
+            raw_payload=b"synthetic Theme Check consistency raw sentinel",
+            expected_error="Theme Check text and JSON severity totals do not match",
+        )
+
+    def _assert_post_theme_check_validation_failure(
         self,
         *,
         scenario: str,

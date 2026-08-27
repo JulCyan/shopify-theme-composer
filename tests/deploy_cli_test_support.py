@@ -550,6 +550,14 @@ if arguments[:2] == ["theme", "check"]:
         if os.environ.get("COMPOSER_DEPLOY_THEME_CHECK_SCENARIO") == "text-parse-failure":
             sys.stdout.write("synthetic Theme Check text without a summary marker\n")
             raise SystemExit(0)
+        if os.environ.get("COMPOSER_DEPLOY_THEME_CHECK_SCENARIO") == "consistency-severity-failure":
+            sys.stdout.write(
+                "synthetic Theme Check consistency raw sentinel\n"
+                "Theme Check Summary.\n1 file inspected\n"
+                "with 1 total offenses found across 1 files.\n"
+                "1 errors.\n"
+            )
+            raise SystemExit(1)
         theme_root = Path(arguments[arguments.index("--path") + 1])
         inspected = sum(1 for path in theme_root.rglob("*") if path.is_file())
         noun = "file" if inspected == 1 else "files"
