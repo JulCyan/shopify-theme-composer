@@ -20,6 +20,14 @@ from deploy_cli_test_support import (
     SYNTHETIC_REMOTE_CREDENTIAL_SENTINEL,
 )
 
+RUNTIME_SOURCE_FALLBACK_CLAIMS = [
+    "Shopify remote state was not read back by this local run",
+    "source commit unavailable because the project root is not a Git worktree",
+    "source worktree was dirty when the runtime run began",
+    "source HEAD was detached when the runtime run began",
+    "runtime path preflight does not bind subsequent directory creation or mutation to the validated root",
+]
+
 
 class DeployBlackBoxTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -58,6 +66,87 @@ class DeployBlackBoxTests(unittest.TestCase):
         )
         self.assertFalse((self.sandbox.root / "dist" / "alpha-store").exists())
         self.sandbox.assert_no_remote_mutation_argv(self)
+
+    def test_runtime_source_inspection_failure_dry_body_and_finish_do_not_union(self) -> None:
+        self.sandbox.environment["COMPOSER_DEPLOY_GIT_FAIL_CALL"] = "1"
+
+        completed = self.sandbox.run_deploy(
+            "python-runtime-source-fallback-dry",
+            source_class="dev",
+            dry_run=True,
+            configured=False,
+            json_output=True,
+        )
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        report = self.sandbox.report("python-runtime-source-fallback-dry")
+        self.assertEqual(
+            report["cannot_claim"],
+            [
+                "deploy branch push has not been executed",
+                "Shopify Connector readback has not been executed",
+                "Shopify theme push or publish has not been executed",
+                "all configured store rollouts have not been completed",
+                "Shopify connected branch is operator-declared and not independently read from Shopify",
+                "OpenSpec-native evidence finalization has not been completed",
+                "runtime path preflight does not bind subsequent directory creation or mutation to the validated root",
+            ],
+        )
+        manifest = json.loads(
+            (self.sandbox.runtime_root("python-runtime-source-fallback-dry") / "run-manifest.json").read_bytes()
+        )
+        self.assertEqual(manifest["status"], "succeeded")
+        self.assertEqual(manifest["cannot_claim"], RUNTIME_SOURCE_FALLBACK_CLAIMS)
+        self.assertEqual(len(self.sandbox.events()), 7)
+        self.sandbox.assert_no_remote_mutation_argv(self)
+
+    def test_runtime_source_inspection_failure_then_source_gate_failure_stops(self) -> None:
+        self.sandbox.environment["COMPOSER_DEPLOY_GIT_FAIL_CALLS"] = "1,2"
+
+        completed = self.sandbox.run_deploy(
+            "python-runtime-source-fallback-early",
+            source_class="dev",
+            dry_run=True,
+            configured=False,
+            json_output=True,
+        )
+
+        self.assertEqual(completed.returncode, 23)
+        self.assertEqual(completed.stdout, "")
+        report = self.sandbox.report("python-runtime-source-fallback-early")
+        self.assertEqual(report["phase"], "source-branch-gate")
+        self.assertEqual(report["cannot_claim"], RUNTIME_SOURCE_FALLBACK_CLAIMS)
+        manifest = json.loads(
+            (self.sandbox.runtime_root("python-runtime-source-fallback-early") / "run-manifest.json").read_bytes()
+        )
+        self.assertEqual(manifest["status"], "failed")
+        self.assertEqual(manifest["cannot_claim"], report["cannot_claim"])
+        self.assertEqual(len(self.sandbox.events()), 2)
+        self.sandbox.assert_no_remote_mutation_argv(self)
+
+    def test_runtime_source_inspection_failure_executor_report_replaces_fallback(self) -> None:
+        self.sandbox.environment["COMPOSER_DEPLOY_GIT_FAIL_CALL"] = "1"
+
+        completed = self.sandbox.run_deploy(
+            "python-runtime-source-fallback-executor",
+            json_output=True,
+        )
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        report = self.sandbox.report("python-runtime-source-fallback-executor")
+        manifest = json.loads(
+            (self.sandbox.runtime_root("python-runtime-source-fallback-executor") / "run-manifest.json").read_bytes()
+        )
+        self.assertEqual(report["status"], "passed")
+        self.assertEqual(manifest["status"], "succeeded")
+        self.assertEqual(manifest["cannot_claim"], report["cannot_claim"])
+        self.assertTrue(
+            all(
+                claim not in report["cannot_claim"]
+                for claim in RUNTIME_SOURCE_FALLBACK_CLAIMS[1:4]
+            )
+        )
+        self.assertEqual(len(self.sandbox.events()), 124)
 
     def test_missing_selector_and_connected_branch_stop_at_exact_early_gates(self) -> None:
         cases = [

@@ -32,6 +32,9 @@ WORKFLOW_SOURCE_SHA256 = (
 LINEAGE_SOURCE_SHA256 = (
     "286cc7a06a73ab3cd621171ca24366ec66e9c6b534b40b67dd04b9ac87be74da"
 )
+MAIN_SOURCE_SHA256 = (
+    "bd313bfffa30a1e3606b96a4b44d42eb330682e4129c0e405f9cd44c6cf5fd12"
+)
 
 NEUTRAL_FIXED_STORE_CLAIM = "all configured store rollouts have not been completed"
 TAINTED_IDENTITY = "synthetic-tainted-identity"
@@ -46,6 +49,13 @@ NEUTRAL_INITIAL_CLAIMS = [
 ]
 RUNTIME_REMOTE_CLAIM = "Shopify remote state was not read back by this local run"
 RUNTIME_PATH_CLAIM = NEUTRAL_INITIAL_CLAIMS[-1]
+NEUTRAL_RUNTIME_SOURCE_FALLBACK_CLAIMS = [
+    RUNTIME_REMOTE_CLAIM,
+    "source commit unavailable because the project root is not a Git worktree",
+    "source worktree was dirty when the runtime run began",
+    "source HEAD was detached when the runtime run began",
+    RUNTIME_PATH_CLAIM,
+]
 ORIGIN_SAMPLE_CLAIM = (
     "connected origin identity samples do not bind subsequent Git network children"
 )
@@ -143,6 +153,7 @@ SYNC_FAILURE_MANIFEST_ERROR = (
     "native connected deploy pull failed; inspect the connected repository and retry"
 )
 PUSH_FAILURE_MANIFEST_ERROR = "governed exact-ref push failed"
+SOURCE_GATE_ERROR = "source branch gate failed during current-branch: Git exited with status 23"
 SYNC_FAILURE_SUMMARIES = [
     "step deploy-branch-sync failed during pull",
     *STEP_SUMMARIES[1:],
@@ -181,6 +192,10 @@ class DeployCliDifferentialTests(unittest.TestCase):
             self.source / "internal" / "artifactlineage" / "lineage.go",
             LINEAGE_SOURCE_SHA256,
         )
+        main_source = audited_source_file(
+            self.source / "cmd" / "shopify-theme" / "main.go",
+            MAIN_SOURCE_SHA256,
+        )
         if (self.source / ".git").exists():
             head = subprocess.run(
                 ["git", "-C", str(self.source), "rev-parse", "HEAD"],
@@ -193,6 +208,9 @@ class DeployCliDifferentialTests(unittest.TestCase):
 
         self.source_initial_claims = extract_source_initial_claims(workflow_source)
         self.source_passed_claims = extract_source_passed_claims(workflow_source)
+        self.source_runtime_fallback_claims = extract_source_runtime_fallback_claims(
+            main_source
+        )
         self.source_live_passed_claims = self.source_passed_claims[1:]
         if len(self.source_live_passed_claims) != 3:
             self.fail("audited source Live passed Cannot Claim count drifted")
@@ -591,6 +609,320 @@ class DeployCliDifferentialTests(unittest.TestCase):
             all("publish" not in event.get("argv", []) for event in rust_events)
         )
         self.assertEqual(runtime_files(rust_runtime), runtime_files(reference_runtime))
+
+    def test_runtime_source_inspection_failure_continues_and_executor_report_wins(self) -> None:
+        run_id = "deploy-cli-runtime-source-fallback-differential"
+        self.rust.environment["COMPOSER_DEPLOY_GIT_FAIL_CALL"] = "1"
+        self.reference.environment["COMPOSER_DEPLOY_GIT_FAIL_CALL"] = "1"
+
+        rust = self.rust.run_deploy(
+            run_id,
+            binary=composer_binary(),
+            json_output=True,
+        )
+        reference = self.reference.run_deploy(
+            run_id,
+            binary=self.oracle,
+            json_output=True,
+        )
+
+        self.assertEqual((rust.returncode, reference.returncode), (0, 0))
+        self.assertEqual((rust.stderr, reference.stderr), ("", ""))
+        assert_safe_equal(
+            self,
+            normalize_full_report(
+                json.loads(rust.stdout),
+                sandbox=self.rust,
+                binary=composer_binary(),
+                rust_side=True,
+                source_initial_claims=self.source_initial_claims,
+                source_passed_claims=self.source_passed_claims,
+                merged_stdout=True,
+            ),
+            normalize_full_report(
+                json.loads(reference.stdout),
+                sandbox=self.reference,
+                binary=self.oracle,
+                rust_side=False,
+                source_initial_claims=self.source_initial_claims,
+                source_passed_claims=self.source_passed_claims,
+                merged_stdout=True,
+            ),
+            "runtime source fallback execution stdout",
+        )
+
+        rust_runtime = self.rust.runtime_root(run_id)
+        reference_runtime = self.reference.runtime_root(run_id)
+        rust_report_bytes = (rust_runtime / "reports" / "deploy.json").read_bytes()
+        reference_report_bytes = (
+            reference_runtime / "reports" / "deploy.json"
+        ).read_bytes()
+        rust_report = json.loads(rust_report_bytes)
+        reference_report = json.loads(reference_report_bytes)
+        assert_safe_equal(
+            self,
+            normalize_full_report(
+                rust_report,
+                sandbox=self.rust,
+                binary=composer_binary(),
+                rust_side=True,
+                source_initial_claims=self.source_initial_claims,
+                source_passed_claims=self.source_passed_claims,
+                merged_stdout=False,
+            ),
+            normalize_full_report(
+                reference_report,
+                sandbox=self.reference,
+                binary=self.oracle,
+                rust_side=False,
+                source_initial_claims=self.source_initial_claims,
+                source_passed_claims=self.source_passed_claims,
+                merged_stdout=False,
+            ),
+            "runtime source fallback execution report",
+        )
+        fallback_tail = {
+            "source commit unavailable because the project root is not a Git worktree",
+            "source worktree was dirty when the runtime run began",
+            "source HEAD was detached when the runtime run began",
+        }
+        self.assertTrue(fallback_tail.isdisjoint(rust_report["cannot_claim"]))
+
+        assert_safe_equal(
+            self,
+            normalize_execution_manifest(
+                json.loads((rust_runtime / "run-manifest.json").read_bytes()),
+                sandbox=self.rust,
+                report_bytes=rust_report_bytes,
+                rust_side=True,
+                source_passed_claims=self.source_passed_claims,
+            ),
+            normalize_execution_manifest(
+                json.loads(
+                    (reference_runtime / "run-manifest.json").read_bytes()
+                ),
+                sandbox=self.reference,
+                report_bytes=reference_report_bytes,
+                rust_side=False,
+                source_passed_claims=self.source_passed_claims,
+            ),
+            "runtime source fallback execution manifest",
+        )
+
+        rust_events = normalize_full_events(
+            self.rust.events(), self.rust, composer_binary(), rust_side=True
+        )
+        reference_events = normalize_full_events(
+            self.reference.events(), self.reference, self.oracle, rust_side=False
+        )
+        assert_safe_equal(
+            self,
+            rust_events,
+            reference_events,
+            "runtime source fallback child order",
+        )
+        self.assertEqual(len(rust_events), 124)
+        self.assertEqual(runtime_files(rust_runtime), runtime_files(reference_runtime))
+
+    def test_runtime_source_inspection_failure_dry_and_early_vectors_match(self) -> None:
+        dry_run_id = "deploy-cli-runtime-source-fallback-dry-differential"
+        for sandbox in (self.rust, self.reference):
+            sandbox.environment["COMPOSER_DEPLOY_GIT_FAIL_CALL"] = "1"
+        rust_dry = self.rust.run_deploy(
+            dry_run_id,
+            binary=composer_binary(),
+            source_class="dev",
+            dry_run=True,
+            configured=False,
+            json_output=True,
+        )
+        reference_dry = self.reference.run_deploy(
+            dry_run_id,
+            binary=self.oracle,
+            source_class="dev",
+            dry_run=True,
+            configured=False,
+            json_output=True,
+        )
+        self.assertEqual((rust_dry.returncode, reference_dry.returncode), (0, 0))
+        assert_safe_equal(
+            self,
+            normalize_dry_plan(
+                json.loads(rust_dry.stdout),
+                sandbox=self.rust,
+                binary=composer_binary(),
+                rust_side=True,
+                source_initial_claims=self.source_initial_claims,
+                merged_stdout=True,
+            ),
+            normalize_dry_plan(
+                json.loads(reference_dry.stdout),
+                sandbox=self.reference,
+                binary=self.oracle,
+                rust_side=False,
+                source_initial_claims=self.source_initial_claims,
+                merged_stdout=True,
+            ),
+            "runtime source fallback dry stdout",
+        )
+        rust_dry_runtime = self.rust.runtime_root(dry_run_id)
+        reference_dry_runtime = self.reference.runtime_root(dry_run_id)
+        rust_dry_report = (rust_dry_runtime / "reports" / "deploy.json").read_bytes()
+        reference_dry_report = (
+            reference_dry_runtime / "reports" / "deploy.json"
+        ).read_bytes()
+        assert_safe_equal(
+            self,
+            normalize_dry_plan(
+                json.loads(rust_dry_report),
+                sandbox=self.rust,
+                binary=composer_binary(),
+                rust_side=True,
+                source_initial_claims=self.source_initial_claims,
+                merged_stdout=False,
+            ),
+            normalize_dry_plan(
+                json.loads(reference_dry_report),
+                sandbox=self.reference,
+                binary=self.oracle,
+                rust_side=False,
+                source_initial_claims=self.source_initial_claims,
+                merged_stdout=False,
+            ),
+            "runtime source fallback dry report",
+        )
+        assert_safe_equal(
+            self,
+            normalize_dry_manifest(
+                json.loads((rust_dry_runtime / "run-manifest.json").read_bytes()),
+                sandbox=self.rust,
+                report_bytes=rust_dry_report,
+                rust_side=True,
+                source_runtime_claims=self.source_runtime_fallback_claims,
+                neutral_runtime_claims=NEUTRAL_RUNTIME_SOURCE_FALLBACK_CLAIMS,
+            ),
+            normalize_dry_manifest(
+                json.loads(
+                    (reference_dry_runtime / "run-manifest.json").read_bytes()
+                ),
+                sandbox=self.reference,
+                report_bytes=reference_dry_report,
+                rust_side=False,
+                source_runtime_claims=self.source_runtime_fallback_claims,
+                neutral_runtime_claims=NEUTRAL_RUNTIME_SOURCE_FALLBACK_CLAIMS,
+            ),
+            "runtime source fallback dry manifest",
+        )
+        rust_dry_events = normalize_full_events(
+            self.rust.events(), self.rust, composer_binary(), rust_side=True
+        )
+        reference_dry_events = normalize_full_events(
+            self.reference.events(), self.reference, self.oracle, rust_side=False
+        )
+        assert_safe_equal(
+            self,
+            rust_dry_events,
+            reference_dry_events,
+            "runtime source fallback dry child order",
+        )
+        self.assertEqual(len(rust_dry_events), 7)
+
+        for sandbox in (self.rust, self.reference):
+            sandbox.reset_observations()
+            sandbox.environment.pop("COMPOSER_DEPLOY_GIT_FAIL_CALL", None)
+            sandbox.environment["COMPOSER_DEPLOY_GIT_FAIL_CALLS"] = "1,2"
+        early_run_id = "deploy-cli-runtime-source-fallback-early-differential"
+        rust_early = self.rust.run_deploy(
+            early_run_id,
+            binary=composer_binary(),
+            source_class="dev",
+            dry_run=True,
+            configured=False,
+            json_output=True,
+        )
+        reference_early = self.reference.run_deploy(
+            early_run_id,
+            binary=self.oracle,
+            source_class="dev",
+            dry_run=True,
+            configured=False,
+            json_output=True,
+        )
+        self.assertEqual((rust_early.returncode, reference_early.returncode), (23, 23))
+        self.assertEqual((rust_early.stdout, reference_early.stdout), ("", ""))
+        rust_early_runtime = self.rust.runtime_root(early_run_id)
+        reference_early_runtime = self.reference.runtime_root(early_run_id)
+        rust_early_report = (
+            rust_early_runtime / "reports" / "deploy.json"
+        ).read_bytes()
+        reference_early_report = (
+            reference_early_runtime / "reports" / "deploy.json"
+        ).read_bytes()
+        assert_safe_equal(
+            self,
+            normalize_early_failure_report(
+                json.loads(rust_early_report),
+                sandbox=self.rust,
+                binary=composer_binary(),
+                rust_side=True,
+                expected_phase="source-branch-gate",
+                expected_rust_error=SOURCE_GATE_ERROR,
+                source_runtime_claims=self.source_runtime_fallback_claims,
+                neutral_runtime_claims=NEUTRAL_RUNTIME_SOURCE_FALLBACK_CLAIMS,
+            ),
+            normalize_early_failure_report(
+                json.loads(reference_early_report),
+                sandbox=self.reference,
+                binary=self.oracle,
+                rust_side=False,
+                expected_phase="source-branch-gate",
+                expected_rust_error=SOURCE_GATE_ERROR,
+                source_runtime_claims=self.source_runtime_fallback_claims,
+                neutral_runtime_claims=NEUTRAL_RUNTIME_SOURCE_FALLBACK_CLAIMS,
+            ),
+            "runtime source fallback early report",
+        )
+        assert_safe_equal(
+            self,
+            normalize_early_failure_manifest(
+                json.loads((rust_early_runtime / "run-manifest.json").read_bytes()),
+                sandbox=self.rust,
+                report_bytes=rust_early_report,
+                rust_side=True,
+                expected_rust_error=SOURCE_GATE_ERROR,
+                source_runtime_claims=self.source_runtime_fallback_claims,
+                neutral_runtime_claims=NEUTRAL_RUNTIME_SOURCE_FALLBACK_CLAIMS,
+            ),
+            normalize_early_failure_manifest(
+                json.loads(
+                    (reference_early_runtime / "run-manifest.json").read_bytes()
+                ),
+                sandbox=self.reference,
+                report_bytes=reference_early_report,
+                rust_side=False,
+                expected_rust_error=SOURCE_GATE_ERROR,
+                source_runtime_claims=self.source_runtime_fallback_claims,
+                neutral_runtime_claims=NEUTRAL_RUNTIME_SOURCE_FALLBACK_CLAIMS,
+            ),
+            "runtime source fallback early manifest",
+        )
+        rust_early_events = normalize_full_events(
+            self.rust.events(), self.rust, composer_binary(), rust_side=True
+        )
+        reference_early_events = normalize_full_events(
+            self.reference.events(), self.reference, self.oracle, rust_side=False
+        )
+        assert_safe_equal(
+            self,
+            rust_early_events,
+            reference_early_events,
+            "runtime source fallback early child order",
+        )
+        self.assertEqual(len(rust_early_events), 2)
+        self.assertEqual(
+            runtime_files(rust_early_runtime),
+            runtime_files(reference_early_runtime),
+        )
 
     def test_target_list_failure_exit_report_and_child_stop_order_match(self) -> None:
         run_id = "deploy-cli-target-list-failure-differential"
@@ -1188,6 +1520,33 @@ def extract_source_initial_claims(source: str) -> list[str]:
     return values
 
 
+def extract_source_runtime_fallback_claims(source: str) -> list[str]:
+    function = re.search(
+        r"func beginRuntime\([^)]*\) \(\*runartifact\.Run, \[\]string, error\) \{"
+        r"(?P<body>.*?)\n\}",
+        source,
+        re.DOTALL,
+    )
+    if function is None:
+        raise AssertionError("audited source runtime provenance locator drifted")
+    body = function.group("body")
+    patterns = [
+        r"cannotClaim := \[\]string\{(?P<value>\"(?:\\.|[^\"\\])*\")\}",
+        r"sourceErr != nil \{.*?cannotClaim = append\(cannotClaim, (?P<value>\"(?:\\.|[^\"\\])*\")\)",
+        r"source\.WorktreeDirty \{\s*cannotClaim = append\(cannotClaim, (?P<value>\"(?:\\.|[^\"\\])*\")\)",
+        r"source\.Detached \{\s*cannotClaim = append\(cannotClaim, (?P<value>\"(?:\\.|[^\"\\])*\")\)",
+    ]
+    values = []
+    for pattern in patterns:
+        matched = re.search(pattern, body, re.DOTALL)
+        if matched is None:
+            raise AssertionError("audited source runtime provenance claim shape drifted")
+        values.append(decode_go_quoted(matched.group("value")))
+    if len(values) != 4 or any(not value for value in values):
+        raise AssertionError("audited source runtime provenance count drifted")
+    return values
+
+
 def extract_source_passed_claims(source: str) -> list[str]:
     passed = re.search(
         r"report\.Status = StatusPassed\s*"
@@ -1289,11 +1648,18 @@ def normalize_early_failure_report(
     expected_phase: str,
     expected_rust_error: str,
     expected_rust_target_error: str | None = None,
+    source_runtime_claims: list[str] | None = None,
+    neutral_runtime_claims: list[str] | None = None,
 ) -> dict[str, object]:
     normalized = copy.deepcopy(value)
     if normalized.get("phase") != expected_phase:
         raise AssertionError("early failure phase drifted")
-    normalize_runtime_claim_vector(normalized, rust_side=rust_side)
+    normalize_runtime_claim_vector(
+        normalized,
+        rust_side=rust_side,
+        source_runtime_claims=source_runtime_claims,
+        neutral_runtime_claims=neutral_runtime_claims,
+    )
     normalize_diagnostic_field(
         normalized,
         "error",
@@ -1310,7 +1676,34 @@ def normalize_early_failure_report(
             rust_side=rust_side,
             expected_rust=expected_rust_target_error,
         )
+    if expected_phase == "source-branch-gate":
+        gate = normalized.get("source_branch_gate")
+        if not isinstance(gate, dict):
+            raise AssertionError("failed source gate projection shape drifted")
+        normalize_failed_source_gate_projection(gate, rust_side=rust_side)
     return normalize_paths(normalized, sandbox, binary)
+
+
+def normalize_failed_source_gate_projection(
+    gate: dict[str, object],
+    *,
+    rust_side: bool,
+) -> None:
+    if rust_side:
+        if gate.pop("current_branch_matched", None) is not False:
+            raise AssertionError("Rust failed source gate branch projection drifted")
+        if gate.pop("head_identity_kind", None) != "unavailable":
+            raise AssertionError("Rust failed source gate identity projection drifted")
+        if any(field in gate for field in ("current_branch", "head", "origin_head", "main_ancestor")):
+            raise AssertionError("Rust failed source gate exposed source zero-value fields")
+    else:
+        if "current_branch_matched" in gate or "head_identity_kind" in gate:
+            raise AssertionError("source failed gate unexpectedly exposed Rust safe projection")
+        for field in ("current_branch", "head", "origin_head"):
+            if gate.pop(field, None) != "":
+                raise AssertionError("source failed gate string zero-value shape drifted")
+        if gate.pop("main_ancestor", None) is not False:
+            raise AssertionError("source failed gate boolean zero-value shape drifted")
 
 
 def normalize_early_failure_manifest(
@@ -1320,12 +1713,16 @@ def normalize_early_failure_manifest(
     report_bytes: bytes,
     rust_side: bool,
     expected_rust_error: str,
+    source_runtime_claims: list[str] | None = None,
+    neutral_runtime_claims: list[str] | None = None,
 ) -> dict[str, object]:
     normalized = normalize_dry_manifest(
         value,
         sandbox=sandbox,
         report_bytes=report_bytes,
         rust_side=rust_side,
+        source_runtime_claims=source_runtime_claims,
+        neutral_runtime_claims=neutral_runtime_claims,
     )
     if not isinstance(normalized, dict):
         raise AssertionError("early failure manifest shape drifted")
@@ -1342,14 +1739,21 @@ def normalize_runtime_claim_vector(
     value: dict[str, object],
     *,
     rust_side: bool,
+    source_runtime_claims: list[str] | None = None,
+    neutral_runtime_claims: list[str] | None = None,
 ) -> None:
     claims = value.get("cannot_claim")
+    source_expected = source_runtime_claims or [RUNTIME_REMOTE_CLAIM]
+    neutral_expected = neutral_runtime_claims or [
+        RUNTIME_REMOTE_CLAIM,
+        RUNTIME_PATH_CLAIM,
+    ]
     if rust_side:
-        if claims != [RUNTIME_REMOTE_CLAIM, RUNTIME_PATH_CLAIM]:
+        if claims != neutral_expected:
             raise AssertionError("Rust runtime Cannot Claim vector drifted")
-    elif claims != [RUNTIME_REMOTE_CLAIM]:
+    elif claims != source_expected:
         raise AssertionError("source runtime Cannot Claim vector drifted")
-    value["cannot_claim"] = [RUNTIME_REMOTE_CLAIM, RUNTIME_PATH_CLAIM]
+    value["cannot_claim"] = list(neutral_expected)
 
 
 def normalize_claim_vector(
@@ -2031,6 +2435,8 @@ def normalize_dry_manifest(
     sandbox: DeploySandbox,
     report_bytes: bytes,
     rust_side: bool,
+    source_runtime_claims: list[str] | None = None,
+    neutral_runtime_claims: list[str] | None = None,
 ) -> dict[str, object]:
     normalized = copy.deepcopy(value)
     for field in ("created_at", "completed_at"):
@@ -2045,14 +2451,18 @@ def normalize_dry_manifest(
         normalized[field] = "<runtime-timestamp>"
 
     claims = normalized.get("cannot_claim")
-    expected = [RUNTIME_REMOTE_CLAIM, NEUTRAL_INITIAL_CLAIMS[-1]]
+    source_expected = source_runtime_claims or [RUNTIME_REMOTE_CLAIM]
+    expected = neutral_runtime_claims or [
+        RUNTIME_REMOTE_CLAIM,
+        NEUTRAL_INITIAL_CLAIMS[-1],
+    ]
     if rust_side:
         if claims != expected:
             raise AssertionError("Rust dry runtime Cannot Claim vector drifted")
     else:
-        if claims != [RUNTIME_REMOTE_CLAIM]:
+        if claims != source_expected:
             raise AssertionError("source dry runtime Cannot Claim vector drifted")
-        normalized["cannot_claim"] = expected
+        normalized["cannot_claim"] = list(expected)
 
     artifacts = normalized.get("artifacts")
     if not isinstance(artifacts, list) or len(artifacts) != 1:

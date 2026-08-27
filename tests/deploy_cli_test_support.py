@@ -175,7 +175,15 @@ if taint_value:
 with Path(os.environ["COMPOSER_DEPLOY_EVENT_LOG"]).open("a", encoding="utf-8") as log:
     log.write(json.dumps(event, sort_keys=True, separators=(",", ":")) + "\n")
 
-if os.environ.get("COMPOSER_DEPLOY_GIT_FAIL_CALL") == str(call):
+fail_calls = {
+    value.strip()
+    for value in os.environ.get("COMPOSER_DEPLOY_GIT_FAIL_CALLS", "").split(",")
+    if value.strip()
+}
+single_fail_call = os.environ.get("COMPOSER_DEPLOY_GIT_FAIL_CALL")
+if single_fail_call:
+    fail_calls.add(single_fail_call)
+if str(call) in fail_calls:
     print("synthetic-credential-sentinel", end="")
     print("synthetic-credential-sentinel", end="", file=sys.stderr)
     raise SystemExit(23)
