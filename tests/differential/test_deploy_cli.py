@@ -221,6 +221,11 @@ PRE_THEME_CHECK_JSON_FAILURE_SUMMARIES = [
     "step theme-check failed during json-process",
     *STEP_SUMMARIES[3:],
 ]
+PRE_THEME_CHECK_TEXT_PARSE_FAILURE_SUMMARIES = [
+    *EXECUTION_SUMMARIES[:3],
+    "step theme-check failed during text-parse",
+    *STEP_SUMMARIES[3:],
+]
 FINAL_CAS_FAILURE_SUMMARIES = [
     *EXECUTION_SUMMARIES[:4],
     "step readback failed during final-remote-cas",
@@ -279,6 +284,12 @@ FINAL_CAS_UNAVAILABLE_STOP_REASON = (
 FINAL_CAS_UNAVAILABLE_ERROR = "read final remote deploy ref after Shopify readback"
 POST_THEME_CHECK_STOP_REASON = "theme-check failed: " + POST_THEME_CHECK_ERROR
 POST_THEME_CHECK_JSON_STOP_REASON = "theme-check failed: " + POST_THEME_CHECK_JSON_ERROR
+PRE_THEME_CHECK_TEXT_PARSE_ERROR = (
+    "Theme Check text output is missing its unique summary marker"
+)
+PRE_THEME_CHECK_TEXT_PARSE_STOP_REASON = (
+    "theme-check failed: " + PRE_THEME_CHECK_TEXT_PARSE_ERROR
+)
 SYNC_FAILURE_SUMMARIES = [
     "step deploy-branch-sync failed during pull",
     *STEP_SUMMARIES[1:],
@@ -1995,6 +2006,174 @@ class DeployCliDifferentialTests(unittest.TestCase):
                 for event in rust_events
             ),
             2,
+        )
+        self.assertEqual(
+            sum(
+                event.get("tool") == "shopify"
+                and event.get("argv", []) == ["version"]
+                for event in rust_events
+            ),
+            1,
+        )
+        self.assertFalse(any("push" in event.get("argv", []) for event in rust_events))
+        self.assertFalse(
+            any(
+                event.get("tool") == "shopify"
+                and event.get("argv", [])[:2] == ["theme", "pull"]
+                for event in rust_events
+            )
+        )
+        self.assertTrue(all("publish" not in event.get("argv", []) for event in rust_events))
+
+        rust_inventory = artifact_inventory(self.rust.root / "dist" / "alpha-store")
+        reference_inventory = artifact_inventory(
+            self.reference.root / "dist" / "alpha-store"
+        )
+        self.assertEqual(rust_inventory, reference_inventory)
+        self.assertEqual(
+            artifact_root_sha256(rust_inventory),
+            artifact_root_sha256(reference_inventory),
+        )
+
+    def test_pre_theme_check_text_parse_failure_withholds_raw_output_in_both(self) -> None:
+        run_id = "deploy-cli-pre-theme-check-text-parse-failure-differential"
+        for sandbox in (self.rust, self.reference):
+            config = sandbox.root / "config" / "theme-check.deploy.yml"
+            config.parent.mkdir(parents=True, exist_ok=True)
+            config.write_text("root: .\n", encoding="utf-8")
+            sandbox.environment["COMPOSER_DEPLOY_THEME_CHECK_SCENARIO"] = (
+                "text-parse-failure"
+            )
+
+        rust = self.rust.run_deploy(
+            run_id,
+            binary=composer_binary(),
+            json_output=True,
+            extra_arguments=["--theme-check-mode", "pre"],
+        )
+        reference = self.reference.run_deploy(
+            run_id,
+            binary=self.oracle,
+            json_output=True,
+            extra_arguments=["--theme-check-mode", "pre"],
+        )
+
+        self.assertEqual((rust.returncode, reference.returncode), (1, 1))
+        safe_evidence = {
+            "failure_phase": "text-parse",
+            "process_category": "validation",
+        }
+        assert_safe_equal(
+            self,
+            normalize_pre_theme_check_failure_report(
+                json.loads(rust.stdout),
+                sandbox=self.rust,
+                binary=composer_binary(),
+                rust_side=True,
+                source_initial_claims=self.source_initial_claims,
+                expected_evidence=safe_evidence,
+                expected_summaries=PRE_THEME_CHECK_TEXT_PARSE_FAILURE_SUMMARIES,
+                expected_stop_reason=PRE_THEME_CHECK_TEXT_PARSE_STOP_REASON,
+                merged_stdout=True,
+            ),
+            normalize_pre_theme_check_failure_report(
+                json.loads(reference.stdout),
+                sandbox=self.reference,
+                binary=self.oracle,
+                rust_side=False,
+                source_initial_claims=self.source_initial_claims,
+                expected_evidence=safe_evidence,
+                expected_summaries=PRE_THEME_CHECK_TEXT_PARSE_FAILURE_SUMMARIES,
+                expected_stop_reason=PRE_THEME_CHECK_TEXT_PARSE_STOP_REASON,
+                merged_stdout=True,
+            ),
+            "pre Theme Check text parse failure merged report",
+        )
+
+        rust_runtime = self.rust.runtime_root(run_id)
+        reference_runtime = self.reference.runtime_root(run_id)
+        rust_report = (rust_runtime / "reports" / "deploy.json").read_bytes()
+        reference_report = (
+            reference_runtime / "reports" / "deploy.json"
+        ).read_bytes()
+        assert_safe_equal(
+            self,
+            normalize_pre_theme_check_failure_report(
+                json.loads(rust_report),
+                sandbox=self.rust,
+                binary=composer_binary(),
+                rust_side=True,
+                source_initial_claims=self.source_initial_claims,
+                expected_evidence=safe_evidence,
+                expected_summaries=PRE_THEME_CHECK_TEXT_PARSE_FAILURE_SUMMARIES,
+                expected_stop_reason=PRE_THEME_CHECK_TEXT_PARSE_STOP_REASON,
+                merged_stdout=False,
+            ),
+            normalize_pre_theme_check_failure_report(
+                json.loads(reference_report),
+                sandbox=self.reference,
+                binary=self.oracle,
+                rust_side=False,
+                source_initial_claims=self.source_initial_claims,
+                expected_evidence=safe_evidence,
+                expected_summaries=PRE_THEME_CHECK_TEXT_PARSE_FAILURE_SUMMARIES,
+                expected_stop_reason=PRE_THEME_CHECK_TEXT_PARSE_STOP_REASON,
+                merged_stdout=False,
+            ),
+            "pre Theme Check text parse failure persisted report",
+        )
+        assert_safe_equal(
+            self,
+            normalize_execution_failure_manifest(
+                json.loads((rust_runtime / "run-manifest.json").read_bytes()),
+                sandbox=self.rust,
+                report_bytes=rust_report,
+                rust_side=True,
+                source_claims=self.source_initial_claims,
+                neutral_claims=NEUTRAL_PRE_THEME_CHECK_FAILURE_CLAIMS,
+                expected_rust_error=PRE_THEME_CHECK_TEXT_PARSE_ERROR,
+            ),
+            normalize_execution_failure_manifest(
+                json.loads(
+                    (reference_runtime / "run-manifest.json").read_bytes()
+                ),
+                sandbox=self.reference,
+                report_bytes=reference_report,
+                rust_side=False,
+                source_claims=self.source_initial_claims,
+                neutral_claims=NEUTRAL_PRE_THEME_CHECK_FAILURE_CLAIMS,
+                expected_rust_error=PRE_THEME_CHECK_TEXT_PARSE_ERROR,
+            ),
+            "pre Theme Check text parse failure runtime manifest",
+        )
+
+        raw_text = b"synthetic Theme Check text without a summary marker"
+        self.assertNotIn(raw_text, rust.stdout.encode() + rust_report)
+        self.assertNotIn(
+            raw_text,
+            (rust_runtime / "run-manifest.json").read_bytes(),
+        )
+        rust_events = normalize_full_events(
+            self.rust.events(), self.rust, composer_binary(), rust_side=True
+        )
+        reference_events = normalize_full_events(
+            self.reference.events(), self.reference, self.oracle, rust_side=False
+        )
+        assert_safe_equal(
+            self,
+            rust_events,
+            reference_events,
+            "pre Theme Check text parse failure child order",
+        )
+        self.assertEqual(len(rust_events), 112)
+        self.assertEqual(runtime_files(rust_runtime), runtime_files(reference_runtime))
+        self.assertEqual(
+            sum(
+                event.get("tool") == "shopify"
+                and event.get("argv", [])[:2] == ["theme", "check"]
+                for event in rust_events
+            ),
+            1,
         )
         self.assertEqual(
             sum(
@@ -4223,6 +4402,7 @@ def normalize_pre_theme_check_failure_report(
     merged_stdout: bool,
     neutral_claims: list[str] = NEUTRAL_PRE_THEME_CHECK_FAILURE_CLAIMS,
     expected_failure_phase: str = "text-process",
+    expected_evidence: dict[str, object] | None = None,
     expected_summaries: list[str] | None = None,
     expected_stop_reason: str = POST_THEME_CHECK_STOP_REASON,
 ) -> dict[str, object]:
@@ -4260,11 +4440,15 @@ def normalize_pre_theme_check_failure_report(
         raise AssertionError("pre Theme Check failure steps shape drifted")
     normalize_success_prefix_evidence(steps, rust_side=rust_side)
 
-    safe_theme_check_evidence = {
-        "exit_status": 23,
-        "failure_phase": expected_failure_phase,
-        "process_category": "nonzero",
-    }
+    safe_theme_check_evidence = (
+        {
+            "exit_status": 23,
+            "failure_phase": expected_failure_phase,
+            "process_category": "nonzero",
+        }
+        if expected_evidence is None
+        else dict(expected_evidence)
+    )
     theme_check = steps[3]
     if rust_side:
         if theme_check.get("evidence") != safe_theme_check_evidence:

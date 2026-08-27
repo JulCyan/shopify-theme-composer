@@ -547,6 +547,9 @@ if arguments == ["theme", "list", "--store", "example.myshopify.com", "--json"]:
 if arguments[:2] == ["theme", "check"]:
     output_kind = arguments[arguments.index("--output") + 1]
     if output_kind == "text":
+        if os.environ.get("COMPOSER_DEPLOY_THEME_CHECK_SCENARIO") == "text-parse-failure":
+            sys.stdout.write("synthetic Theme Check text without a summary marker\n")
+            raise SystemExit(0)
         theme_root = Path(arguments[arguments.index("--path") + 1])
         inspected = sum(1 for path in theme_root.rglob("*") if path.is_file())
         noun = "file" if inspected == 1 else "files"
