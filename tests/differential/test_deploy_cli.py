@@ -246,6 +246,10 @@ FINAL_CAS_STOP_REASON = (
     "readback failed: deploy branch moved during Shopify Connector readback"
 )
 FINAL_CAS_ERROR = "deploy branch moved during Shopify Connector readback"
+FINAL_CAS_UNAVAILABLE_STOP_REASON = (
+    "readback failed: read final remote deploy ref after Shopify readback"
+)
+FINAL_CAS_UNAVAILABLE_ERROR = "read final remote deploy ref after Shopify readback"
 POST_THEME_CHECK_STOP_REASON = "theme-check failed: " + POST_THEME_CHECK_ERROR
 SYNC_FAILURE_SUMMARIES = [
     "step deploy-branch-sync failed during pull",
@@ -852,6 +856,135 @@ class DeployCliDifferentialTests(unittest.TestCase):
             rust_events,
             reference_events,
             "final remote CAS mismatch child order",
+        )
+        self.assertEqual(len(rust_events), 126)
+        self.assertEqual(runtime_files(rust_runtime), runtime_files(reference_runtime))
+
+        rust_inventory = artifact_inventory(self.rust.root / "dist" / "alpha-store")
+        reference_inventory = artifact_inventory(
+            self.reference.root / "dist" / "alpha-store"
+        )
+        self.assertEqual(rust_inventory, reference_inventory)
+        self.assertEqual(
+            artifact_root_sha256(rust_inventory),
+            artifact_root_sha256(reference_inventory),
+        )
+
+    def test_final_remote_cas_child_failure_preserves_readback_and_exit_in_both(
+        self,
+    ) -> None:
+        run_id = "deploy-cli-final-cas-unavailable-differential"
+        for sandbox in (self.rust, self.reference):
+            sandbox.environment["COMPOSER_DEPLOY_REMOTE_SCENARIO"] = (
+                "final-cas-unavailable"
+            )
+
+        rust = self.rust.run_deploy(
+            run_id,
+            binary=composer_binary(),
+            json_output=True,
+        )
+        reference = self.reference.run_deploy(
+            run_id,
+            binary=self.oracle,
+            json_output=True,
+        )
+
+        self.assertEqual((rust.returncode, reference.returncode), (29, 29))
+        self.assertNotIn(SYNTHETIC_CREDENTIAL_SENTINEL, rust.stderr)
+        assert_safe_equal(
+            self,
+            normalize_final_cas_failure_report(
+                json.loads(rust.stdout),
+                sandbox=self.rust,
+                binary=composer_binary(),
+                rust_side=True,
+                source_initial_claims=self.source_initial_claims,
+                source_final_cas_claims=self.source_final_cas_incomplete_claims,
+                merged_stdout=True,
+                remote_unavailable=True,
+            ),
+            normalize_final_cas_failure_report(
+                json.loads(reference.stdout),
+                sandbox=self.reference,
+                binary=self.oracle,
+                rust_side=False,
+                source_initial_claims=self.source_initial_claims,
+                source_final_cas_claims=self.source_final_cas_incomplete_claims,
+                merged_stdout=True,
+                remote_unavailable=True,
+            ),
+            "final remote CAS child failure merged report",
+        )
+
+        rust_runtime = self.rust.runtime_root(run_id)
+        reference_runtime = self.reference.runtime_root(run_id)
+        rust_report = (rust_runtime / "reports" / "deploy.json").read_bytes()
+        reference_report = (
+            reference_runtime / "reports" / "deploy.json"
+        ).read_bytes()
+        assert_safe_equal(
+            self,
+            normalize_final_cas_failure_report(
+                json.loads(rust_report),
+                sandbox=self.rust,
+                binary=composer_binary(),
+                rust_side=True,
+                source_initial_claims=self.source_initial_claims,
+                source_final_cas_claims=self.source_final_cas_incomplete_claims,
+                merged_stdout=False,
+                remote_unavailable=True,
+            ),
+            normalize_final_cas_failure_report(
+                json.loads(reference_report),
+                sandbox=self.reference,
+                binary=self.oracle,
+                rust_side=False,
+                source_initial_claims=self.source_initial_claims,
+                source_final_cas_claims=self.source_final_cas_incomplete_claims,
+                merged_stdout=False,
+                remote_unavailable=True,
+            ),
+            "final remote CAS child failure persisted report",
+        )
+        assert_safe_equal(
+            self,
+            normalize_execution_failure_manifest(
+                json.loads((rust_runtime / "run-manifest.json").read_bytes()),
+                sandbox=self.rust,
+                report_bytes=rust_report,
+                rust_side=True,
+                source_claims=self.source_final_cas_incomplete_claims,
+                neutral_claims=NEUTRAL_FINAL_CAS_INCOMPLETE_CLAIMS,
+                expected_rust_error=FINAL_CAS_UNAVAILABLE_ERROR,
+                fixed_claim_index=2,
+            ),
+            normalize_execution_failure_manifest(
+                json.loads(
+                    (reference_runtime / "run-manifest.json").read_bytes()
+                ),
+                sandbox=self.reference,
+                report_bytes=reference_report,
+                rust_side=False,
+                source_claims=self.source_final_cas_incomplete_claims,
+                neutral_claims=NEUTRAL_FINAL_CAS_INCOMPLETE_CLAIMS,
+                expected_rust_error=FINAL_CAS_UNAVAILABLE_ERROR,
+                fixed_claim_index=2,
+            ),
+            "final remote CAS child failure runtime manifest",
+        )
+
+        rust_events = normalize_full_events(
+            self.rust.events(), self.rust, composer_binary(), rust_side=True
+        )
+        reference_events = normalize_full_events(
+            self.reference.events(), self.reference, self.oracle, rust_side=False
+        )
+        assert_safe_equal(
+            self,
+            rust_events,
+            reference_events,
+            "final remote CAS child failure order",
         )
         self.assertEqual(len(rust_events), 126)
         self.assertEqual(runtime_files(rust_runtime), runtime_files(reference_runtime))
@@ -3374,6 +3507,7 @@ def normalize_final_cas_failure_report(
     source_initial_claims: list[str],
     source_final_cas_claims: list[str],
     merged_stdout: bool,
+    remote_unavailable: bool = False,
 ) -> dict[str, object]:
     normalized = normalize_execution_failure_base(
         value,
@@ -3383,7 +3517,11 @@ def normalize_final_cas_failure_report(
         neutral_claims=NEUTRAL_FINAL_CAS_INCOMPLETE_CLAIMS,
         expected_statuses=["passed", "passed", "passed", "passed", "failed"],
         expected_summaries=FINAL_CAS_FAILURE_SUMMARIES,
-        expected_stop_reason=FINAL_CAS_STOP_REASON,
+        expected_stop_reason=(
+            FINAL_CAS_UNAVAILABLE_STOP_REASON
+            if remote_unavailable
+            else FINAL_CAS_STOP_REASON
+        ),
         merged_stdout=merged_stdout,
         fixed_claim_index=2,
     )
@@ -3411,22 +3549,33 @@ def normalize_final_cas_failure_report(
         push["deploy_delta_path_count"] = 1
         push["deploy_delta_paths_withheld"] = False
 
-    safe_failure = {
+    safe_failure: dict[str, object] = {
         "failure_phase": "final-remote-cas",
-        "process_category": "validation",
+        "process_category": "nonzero" if remote_unavailable else "validation",
     }
+    if remote_unavailable:
+        safe_failure["exit_status"] = 29
     if rust_side:
+        if "final_remote_cas_error" in readback:
+            raise AssertionError("Rust final-CAS failure exposed child diagnostics")
         if any(readback.get(key) != expected for key, expected in safe_failure.items()):
             raise AssertionError("Rust final-CAS safe failure projection drifted")
     else:
         if any(key in readback for key in safe_failure):
             raise AssertionError("source final-CAS unexpectedly exposed Rust projection")
+        raw = readback.pop("final_remote_cas_error", None)
+        if remote_unavailable:
+            if not isinstance(raw, str) or not raw:
+                raise AssertionError("source final-CAS child diagnostic shape drifted")
+        elif raw is not None:
+            raise AssertionError("source final-CAS mismatch exposed child diagnostic")
         readback.update(safe_failure)
+    expected_remote_sha = "" if remote_unavailable else "f" * 40
     if (
         readback.get("readback_attempts") != 1
         or readback.get("readback_poll_interval") != "5s"
         or readback.get("readback_poll_timeout") != "2m0s"
-        or readback.get("final_remote_sha") != "f" * 40
+        or readback.get("final_remote_sha") != expected_remote_sha
         or readback.get("final_remote_cas_status") != "failed"
         or "artifact_commit" in readback
     ):

@@ -977,6 +977,39 @@ class DeployBlackBoxTests(unittest.TestCase):
             "deploy branch moved during Shopify Connector readback",
         )
 
+    def test_final_remote_cas_child_failure_preserves_readback_and_exit_code(self) -> None:
+        self.sandbox.environment["COMPOSER_DEPLOY_REMOTE_SCENARIO"] = (
+            "final-cas-unavailable"
+        )
+        completed = self.sandbox.run_deploy(
+            "python-final-cas-unavailable",
+            json_output=True,
+        )
+
+        self.assertEqual(completed.returncode, 29)
+        report = self.sandbox.report("python-final-cas-unavailable")
+        self.assertEqual(report["status"], "incomplete")
+        self.assertEqual(report["deployment_status"], "readback_verified")
+        self.assertEqual(report["readback"]["status"], "passed")
+        readback = report["steps"][4]
+        self.assertEqual(readback["status"], "failed")
+        self.assertEqual(readback["summary"], "step readback failed during final-remote-cas")
+        self.assertEqual(readback["evidence"]["readback_attempts"], 1)
+        self.assertEqual(readback["evidence"]["final_remote_sha"], "")
+        self.assertEqual(readback["evidence"]["final_remote_cas_status"], "failed")
+        self.assertEqual(readback["evidence"]["exit_status"], 29)
+        self.assertEqual(readback["evidence"]["process_category"], "nonzero")
+        self.assertNotIn("final_remote_cas_error", readback["evidence"])
+        self.assertNotIn("artifact_commit", readback["evidence"])
+        self.assertEqual(report["cannot_claim"], FINAL_CAS_FAILURE_CLAIMS)
+        self.assertEqual(len(self.sandbox.events()), 126)
+        self.sandbox.assert_sentinel_absent(
+            self,
+            "python-final-cas-unavailable",
+            completed,
+            SYNTHETIC_CREDENTIAL_SENTINEL,
+        )
+
     def test_live_confirmation_and_pre_theme_check_gates_stop_before_connected_git(self) -> None:
         self.sandbox.environment["COMPOSER_DEPLOY_THEME_ROLE"] = "main"
         cases = [

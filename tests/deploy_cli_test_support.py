@@ -355,7 +355,10 @@ elif command[:2] == ["cat-file", "-e"]:
     output = ""
 elif command[:3] == ["ls-remote", "--refs", "origin"]:
     remote_scenario = os.environ.get("COMPOSER_DEPLOY_REMOTE_SCENARIO")
-    if remote_scenario == "post-push-unavailable" and call == 117:
+    if (
+        (remote_scenario == "post-push-unavailable" and call == 117)
+        or (remote_scenario == "final-cas-unavailable" and call == 122)
+    ):
         print("synthetic-credential-sentinel", end="")
         print("synthetic-credential-sentinel", end="", file=sys.stderr)
         raise SystemExit(29)

@@ -256,10 +256,10 @@ Passed `Result` MUST包含`status=passed,theme_id,theme_name,role,connected_bran
 - **WHEN** finalize readback
 - **THEN** exact查询connected root并保留content readback事实但overall incomplete，不能声称Connector delivery fully verified；source/adapter/project root替代或按最近child推导root的mutants失败
 
-#### Scenario: high-level final CAS mismatch保留readback事实
-- **GIVEN** 完整non-Live deploy已完成governed push与一次exact scoped pull，fake connected remote只在readback后的最后一次exact-ref查询返回另一个canonical SHA
+#### Scenario: high-level final CAS mismatch或child failure保留readback事实
+- **GIVEN** 完整non-Live deploy已完成governed push与一次exact scoped pull，fake connected remote只在readback后的最后一次exact-ref查询分别返回另一个canonical SHA或以positive exit 29失败并输出synthetic credential sentinel
 - **WHEN** 通过Go oracle与Rust CLI执行同一workflow并finalize report/manifest
-- **THEN** 两边都保留passed top-level Readback与full safe readback evidence，`final_remote_sha`为observed SHA、CAS=`failed`、`artifact_commit` absent；readback step=`failed`、overall=`incomplete`、deployment=`readback_verified`、top-level nonzero且manifest failed。Closed Cannot Claim从final-CAS-incomplete base开始并只追加已实际发生的runtime/origin/readback limitations；不得降级成`pushed`、抹掉passed readback、伪造artifact reachability或把overall标为passed
+- **THEN** 两边都保留passed top-level Readback与full safe readback evidence；mismatch时`final_remote_sha`为observed SHA且top-level 1，child failure时SHA为空、Rust只投影`exit_status=29/process_category=nonzero`并top-level 29；两支CAS=`failed`、`artifact_commit` absent、readback step=`failed`、overall=`incomplete`、deployment=`readback_verified`且manifest failed。Closed Cannot Claim从final-CAS-incomplete base开始并只追加已实际发生的runtime/origin/readback limitations；synthetic child output在Rust report/runtime/stdout/stderr中count0。不得降级成`pushed`、抹掉passed readback、丢失positive exit、伪造artifact reachability或把overall标为passed
 
 #### Scenario: final remote SHA三支保留required key
 - **GIVEN** content passed后分别发生remote lookup unavailable、observed canonical SHA mismatch，以及remote exact match后artifact identity missing
