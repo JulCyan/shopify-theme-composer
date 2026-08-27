@@ -1063,6 +1063,11 @@ Evidence语义 MUST保持下列层级独立：
 - **WHEN** finalize
 - **THEN** deployment事实仍为readback_verified，overall status=`incomplete`，明确不能声称Theme Check pass/Publish/Live
 
+#### Scenario: pre Theme Check JSON child失败保持remote write未开始
+- **GIVEN** deploy artifact与lineage已passed，pre Theme Check before-version与text child成功，JSON child以positive exit失败
+- **WHEN** Go oracle与Rust CLI完成failure projection、report与runtime finalization
+- **THEN** exact 113 children（Git109/Shopify4）、top-level保留child exit，Theme Check evidence为`failure_phase="json-process",process_category="nonzero",exit_status=23`；overall=`failed`、deployment=`not_started`、Theme Check=`failed`，push与readback均skipped且child count0。Text与JSON各attempt一次，after-version count0；initial execution vector在config→executable→snapshot之后仅追加`Theme Check JSON child capture has no internal timeout or output bound`，raw child bytes、Publish与Live claim均为0。沿用text phase、遗漏/eager JSON限制、运行after sample、执行remote write或改成incomplete的mutants失败
+
 #### Scenario: post Theme Check JSON child失败只追加已attempt的capture限制
 - **GIVEN** push与scoped readback已passed，post Theme Check before-version与text child成功，JSON child以positive exit失败
 - **WHEN** Go oracle与Rust CLI完成failure projection、report与runtime finalization

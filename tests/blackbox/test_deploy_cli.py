@@ -117,6 +117,10 @@ PRE_THEME_CHECK_FAILURE_CLAIMS = [
     "Theme Check executable identity samples do not bind intervening child executions",
     "Theme Check temporary snapshot cleanup outcome is not observable",
 ]
+PRE_THEME_CHECK_JSON_FAILURE_CLAIMS = [
+    *PRE_THEME_CHECK_FAILURE_CLAIMS,
+    "Theme Check JSON child capture has no internal timeout or output bound",
+]
 FINAL_CAS_FAILURE_CLAIMS = [
     "deploy branch final remote CAS is incomplete",
     "Shopify theme publish has not been executed",
@@ -1039,6 +1043,91 @@ class DeployBlackBoxTests(unittest.TestCase):
         self.assertEqual(
             manifest["error"],
             "Theme Check text child failed; inspect Shopify CLI locally and retry",
+        )
+
+    def test_pre_theme_check_json_failure_stops_before_remote_write(self) -> None:
+        theme_check_config = self.sandbox.root / "config" / "theme-check.deploy.yml"
+        theme_check_config.parent.mkdir(parents=True, exist_ok=True)
+        theme_check_config.write_text("root: .\n", encoding="utf-8")
+        self.sandbox.environment["COMPOSER_DEPLOY_SHOPIFY_FAIL_CALLS"] = "4"
+
+        completed = self.sandbox.run_deploy(
+            "python-pre-theme-check-json-failure",
+            json_output=True,
+            extra_arguments=["--theme-check-mode", "pre"],
+        )
+
+        self.assertEqual(completed.returncode, 23)
+        report = self.sandbox.report("python-pre-theme-check-json-failure")
+        self.assertEqual(report["status"], "failed")
+        self.assertEqual(report["deployment_status"], "not_started")
+        self.assertEqual(report["theme_check_status"], "failed")
+        self.assertEqual(
+            [step["status"] for step in report["steps"]],
+            ["passed", "passed", "passed", "failed", "skipped", "skipped"],
+        )
+        theme_check = next(
+            step for step in report["steps"] if step["id"] == "theme-check"
+        )
+        self.assertEqual(
+            theme_check["evidence"],
+            {
+                "exit_status": 23,
+                "failure_phase": "json-process",
+                "process_category": "nonzero",
+            },
+        )
+        self.assertEqual(
+            report["cannot_claim"], PRE_THEME_CHECK_JSON_FAILURE_CLAIMS
+        )
+
+        events = self.sandbox.events()
+        self.assertEqual(len(events), 113)
+        self.assertEqual(sum(event["tool"] == "git" for event in events), 109)
+        self.assertEqual(sum(event["tool"] == "shopify" for event in events), 4)
+        self.assertFalse(any("push" in event["argv"] for event in events))
+        self.assertFalse(
+            any(
+                event["tool"] == "shopify"
+                and event["argv"][:2] == ["theme", "pull"]
+                for event in events
+            )
+        )
+        theme_checks = [
+            event
+            for event in events
+            if event["tool"] == "shopify"
+            and event["argv"][:2] == ["theme", "check"]
+        ]
+        self.assertEqual(
+            [
+                event["argv"][event["argv"].index("--output") + 1]
+                for event in theme_checks
+            ],
+            ["text", "json"],
+        )
+        self.assertEqual(
+            sum(
+                event["tool"] == "shopify" and event["argv"] == ["version"]
+                for event in events
+            ),
+            1,
+        )
+        self.assertTrue(all("publish" not in event["argv"] for event in events))
+
+        manifest = json.loads(
+            (
+                self.sandbox.runtime_root("python-pre-theme-check-json-failure")
+                / "run-manifest.json"
+            ).read_bytes()
+        )
+        self.assertEqual(manifest["status"], "failed")
+        self.assertEqual(
+            manifest["cannot_claim"], PRE_THEME_CHECK_JSON_FAILURE_CLAIMS
+        )
+        self.assertEqual(
+            manifest["error"],
+            "Theme Check JSON child failed; inspect Shopify CLI locally and retry",
         )
 
     def test_eventual_readback_retries_mismatch_then_completes_without_stopping(self) -> None:

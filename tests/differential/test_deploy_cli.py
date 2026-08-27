@@ -172,6 +172,10 @@ NEUTRAL_PRE_THEME_CHECK_FAILURE_CLAIMS = [
     "Theme Check executable identity samples do not bind intervening child executions",
     "Theme Check temporary snapshot cleanup outcome is not observable",
 ]
+NEUTRAL_PRE_THEME_CHECK_JSON_FAILURE_CLAIMS = [
+    *NEUTRAL_PRE_THEME_CHECK_FAILURE_CLAIMS,
+    THEME_CHECK_JSON_CAPTURE_CLAIM,
+]
 NEUTRAL_LIVE_PASSED_CLAIMS = [
     "Shopify theme publish has not been executed",
     NEUTRAL_FIXED_STORE_CLAIM,
@@ -210,6 +214,11 @@ POST_THEME_CHECK_JSON_FAILURE_SUMMARIES = [
 PRE_THEME_CHECK_FAILURE_SUMMARIES = [
     *EXECUTION_SUMMARIES[:3],
     "step theme-check failed during text-process",
+    *STEP_SUMMARIES[3:],
+]
+PRE_THEME_CHECK_JSON_FAILURE_SUMMARIES = [
+    *EXECUTION_SUMMARIES[:3],
+    "step theme-check failed during json-process",
     *STEP_SUMMARIES[3:],
 ]
 FINAL_CAS_FAILURE_SUMMARIES = [
@@ -1844,6 +1853,166 @@ class DeployCliDifferentialTests(unittest.TestCase):
                 for event in rust_events
             )
         )
+
+        rust_inventory = artifact_inventory(self.rust.root / "dist" / "alpha-store")
+        reference_inventory = artifact_inventory(
+            self.reference.root / "dist" / "alpha-store"
+        )
+        self.assertEqual(rust_inventory, reference_inventory)
+        self.assertEqual(
+            artifact_root_sha256(rust_inventory),
+            artifact_root_sha256(reference_inventory),
+        )
+
+    def test_pre_theme_check_json_failure_stops_before_remote_write_in_both(self) -> None:
+        run_id = "deploy-cli-pre-theme-check-json-failure-differential"
+        for sandbox in (self.rust, self.reference):
+            config = sandbox.root / "config" / "theme-check.deploy.yml"
+            config.parent.mkdir(parents=True, exist_ok=True)
+            config.write_text("root: .\n", encoding="utf-8")
+            sandbox.environment["COMPOSER_DEPLOY_SHOPIFY_FAIL_CALLS"] = "4"
+
+        rust = self.rust.run_deploy(
+            run_id,
+            binary=composer_binary(),
+            json_output=True,
+            extra_arguments=["--theme-check-mode", "pre"],
+        )
+        reference = self.reference.run_deploy(
+            run_id,
+            binary=self.oracle,
+            json_output=True,
+            extra_arguments=["--theme-check-mode", "pre"],
+        )
+
+        self.assertEqual((rust.returncode, reference.returncode), (23, 23))
+        assert_safe_equal(
+            self,
+            normalize_pre_theme_check_failure_report(
+                json.loads(rust.stdout),
+                sandbox=self.rust,
+                binary=composer_binary(),
+                rust_side=True,
+                source_initial_claims=self.source_initial_claims,
+                neutral_claims=NEUTRAL_PRE_THEME_CHECK_JSON_FAILURE_CLAIMS,
+                expected_failure_phase="json-process",
+                expected_summaries=PRE_THEME_CHECK_JSON_FAILURE_SUMMARIES,
+                expected_stop_reason=POST_THEME_CHECK_JSON_STOP_REASON,
+                merged_stdout=True,
+            ),
+            normalize_pre_theme_check_failure_report(
+                json.loads(reference.stdout),
+                sandbox=self.reference,
+                binary=self.oracle,
+                rust_side=False,
+                source_initial_claims=self.source_initial_claims,
+                neutral_claims=NEUTRAL_PRE_THEME_CHECK_JSON_FAILURE_CLAIMS,
+                expected_failure_phase="json-process",
+                expected_summaries=PRE_THEME_CHECK_JSON_FAILURE_SUMMARIES,
+                expected_stop_reason=POST_THEME_CHECK_JSON_STOP_REASON,
+                merged_stdout=True,
+            ),
+            "pre Theme Check JSON failure merged report",
+        )
+
+        rust_runtime = self.rust.runtime_root(run_id)
+        reference_runtime = self.reference.runtime_root(run_id)
+        rust_report = (rust_runtime / "reports" / "deploy.json").read_bytes()
+        reference_report = (
+            reference_runtime / "reports" / "deploy.json"
+        ).read_bytes()
+        assert_safe_equal(
+            self,
+            normalize_pre_theme_check_failure_report(
+                json.loads(rust_report),
+                sandbox=self.rust,
+                binary=composer_binary(),
+                rust_side=True,
+                source_initial_claims=self.source_initial_claims,
+                neutral_claims=NEUTRAL_PRE_THEME_CHECK_JSON_FAILURE_CLAIMS,
+                expected_failure_phase="json-process",
+                expected_summaries=PRE_THEME_CHECK_JSON_FAILURE_SUMMARIES,
+                expected_stop_reason=POST_THEME_CHECK_JSON_STOP_REASON,
+                merged_stdout=False,
+            ),
+            normalize_pre_theme_check_failure_report(
+                json.loads(reference_report),
+                sandbox=self.reference,
+                binary=self.oracle,
+                rust_side=False,
+                source_initial_claims=self.source_initial_claims,
+                neutral_claims=NEUTRAL_PRE_THEME_CHECK_JSON_FAILURE_CLAIMS,
+                expected_failure_phase="json-process",
+                expected_summaries=PRE_THEME_CHECK_JSON_FAILURE_SUMMARIES,
+                expected_stop_reason=POST_THEME_CHECK_JSON_STOP_REASON,
+                merged_stdout=False,
+            ),
+            "pre Theme Check JSON failure persisted report",
+        )
+        assert_safe_equal(
+            self,
+            normalize_execution_failure_manifest(
+                json.loads((rust_runtime / "run-manifest.json").read_bytes()),
+                sandbox=self.rust,
+                report_bytes=rust_report,
+                rust_side=True,
+                source_claims=self.source_initial_claims,
+                neutral_claims=NEUTRAL_PRE_THEME_CHECK_JSON_FAILURE_CLAIMS,
+                expected_rust_error=POST_THEME_CHECK_JSON_ERROR,
+            ),
+            normalize_execution_failure_manifest(
+                json.loads(
+                    (reference_runtime / "run-manifest.json").read_bytes()
+                ),
+                sandbox=self.reference,
+                report_bytes=reference_report,
+                rust_side=False,
+                source_claims=self.source_initial_claims,
+                neutral_claims=NEUTRAL_PRE_THEME_CHECK_JSON_FAILURE_CLAIMS,
+                expected_rust_error=POST_THEME_CHECK_JSON_ERROR,
+            ),
+            "pre Theme Check JSON failure runtime manifest",
+        )
+
+        rust_events = normalize_full_events(
+            self.rust.events(), self.rust, composer_binary(), rust_side=True
+        )
+        reference_events = normalize_full_events(
+            self.reference.events(), self.reference, self.oracle, rust_side=False
+        )
+        assert_safe_equal(
+            self,
+            rust_events,
+            reference_events,
+            "pre Theme Check JSON failure child order",
+        )
+        self.assertEqual(len(rust_events), 113)
+        self.assertEqual(runtime_files(rust_runtime), runtime_files(reference_runtime))
+        self.assertEqual(
+            sum(
+                event.get("tool") == "shopify"
+                and event.get("argv", [])[:2] == ["theme", "check"]
+                for event in rust_events
+            ),
+            2,
+        )
+        self.assertEqual(
+            sum(
+                event.get("tool") == "shopify"
+                and event.get("argv", []) == ["version"]
+                for event in rust_events
+            ),
+            1,
+        )
+        self.assertFalse(any("push" in event.get("argv", []) for event in rust_events))
+        self.assertFalse(
+            any(
+                event.get("tool") == "shopify"
+                and event.get("argv", [])[:2] == ["theme", "pull"]
+                for event in rust_events
+            )
+        )
+        self.assertTrue(all("publish" not in event.get("argv", []) for event in rust_events))
 
         rust_inventory = artifact_inventory(self.rust.root / "dist" / "alpha-store")
         reference_inventory = artifact_inventory(
@@ -4052,13 +4221,19 @@ def normalize_pre_theme_check_failure_report(
     rust_side: bool,
     source_initial_claims: list[str],
     merged_stdout: bool,
+    neutral_claims: list[str] = NEUTRAL_PRE_THEME_CHECK_FAILURE_CLAIMS,
+    expected_failure_phase: str = "text-process",
+    expected_summaries: list[str] | None = None,
+    expected_stop_reason: str = POST_THEME_CHECK_STOP_REASON,
 ) -> dict[str, object]:
+    if expected_summaries is None:
+        expected_summaries = PRE_THEME_CHECK_FAILURE_SUMMARIES
     normalized = normalize_execution_failure_base(
         value,
         rust_side=rust_side,
         source_initial_claims=source_initial_claims,
         source_claims=source_initial_claims,
-        neutral_claims=NEUTRAL_PRE_THEME_CHECK_FAILURE_CLAIMS,
+        neutral_claims=neutral_claims,
         expected_statuses=[
             "passed",
             "passed",
@@ -4067,8 +4242,8 @@ def normalize_pre_theme_check_failure_report(
             "skipped",
             "skipped",
         ],
-        expected_summaries=PRE_THEME_CHECK_FAILURE_SUMMARIES,
-        expected_stop_reason=POST_THEME_CHECK_STOP_REASON,
+        expected_summaries=expected_summaries,
+        expected_stop_reason=expected_stop_reason,
         merged_stdout=merged_stdout,
         expected_step_ids=[
             "deploy-branch-sync",
@@ -4087,7 +4262,7 @@ def normalize_pre_theme_check_failure_report(
 
     safe_theme_check_evidence = {
         "exit_status": 23,
-        "failure_phase": "text-process",
+        "failure_phase": expected_failure_phase,
         "process_category": "nonzero",
     }
     theme_check = steps[3]
