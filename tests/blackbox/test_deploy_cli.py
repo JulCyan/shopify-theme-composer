@@ -935,6 +935,132 @@ class DeployBlackBoxTests(unittest.TestCase):
             "Theme Check JSON child failed; inspect Shopify CLI locally and retry",
         )
 
+    def test_post_theme_check_text_parse_failure_preserves_verified_readback(self) -> None:
+        self._assert_post_theme_check_parse_failure(
+            scenario="text-parse-failure",
+            run_id="python-post-theme-check-text-parse-failure",
+            failure_phase="text-parse",
+            expected_children=134,
+            expected_shopify_children=5,
+            expected_outputs=["text"],
+            expected_claims=POST_THEME_CHECK_FAILURE_CLAIMS,
+            raw_payload=b"synthetic Theme Check text without a summary marker",
+            expected_error="Theme Check text output is missing its unique summary marker",
+        )
+
+    def test_post_theme_check_json_parse_failure_preserves_verified_readback(self) -> None:
+        self._assert_post_theme_check_parse_failure(
+            scenario="json-parse-failure",
+            run_id="python-post-theme-check-json-parse-failure",
+            failure_phase="json-parse",
+            expected_children=135,
+            expected_shopify_children=6,
+            expected_outputs=["text", "json"],
+            expected_claims=POST_THEME_CHECK_JSON_FAILURE_CLAIMS,
+            raw_payload=b"synthetic invalid Theme Check JSON payload",
+            expected_error=(
+                "Theme Check JSON could not be decoded as a single file-result array"
+            ),
+        )
+
+    def _assert_post_theme_check_parse_failure(
+        self,
+        *,
+        scenario: str,
+        run_id: str,
+        failure_phase: str,
+        expected_children: int,
+        expected_shopify_children: int,
+        expected_outputs: list[str],
+        expected_claims: list[str],
+        raw_payload: bytes,
+        expected_error: str,
+    ) -> None:
+        theme_check_config = self.sandbox.root / "config" / "theme-check.deploy.yml"
+        theme_check_config.parent.mkdir(parents=True, exist_ok=True)
+        theme_check_config.write_text("root: .\n", encoding="utf-8")
+        self.sandbox.environment["COMPOSER_DEPLOY_THEME_CHECK_SCENARIO"] = scenario
+
+        completed = self.sandbox.run_deploy(
+            run_id,
+            json_output=True,
+            extra_arguments=["--theme-check-mode", "post"],
+        )
+
+        self.assertEqual(completed.returncode, 1)
+        report = self.sandbox.report(run_id)
+        self.assertEqual(report["status"], "incomplete")
+        self.assertEqual(report["deployment_status"], "readback_verified")
+        self.assertEqual(report["theme_check_status"], "failed")
+        self.assertEqual(report["readback"]["status"], "passed")
+        self.assertEqual(
+            [step["status"] for step in report["steps"]],
+            ["passed", "passed", "passed", "passed", "passed", "failed"],
+        )
+        theme_check = next(
+            step for step in report["steps"] if step["id"] == "theme-check"
+        )
+        self.assertEqual(
+            theme_check["evidence"],
+            {
+                "failure_phase": failure_phase,
+                "process_category": "validation",
+            },
+        )
+        self.assertEqual(report["cannot_claim"], expected_claims)
+        self.assertNotIn(raw_payload, completed.stdout.encode())
+        self.assertNotIn(raw_payload, json.dumps(report).encode())
+
+        events = self.sandbox.events()
+        self.assertEqual(len(events), expected_children)
+        self.assertEqual(sum(event["tool"] == "git" for event in events), 129)
+        self.assertEqual(
+            sum(event["tool"] == "shopify" for event in events),
+            expected_shopify_children,
+        )
+        theme_checks = [
+            event
+            for event in events
+            if event["tool"] == "shopify"
+            and event["argv"][:2] == ["theme", "check"]
+        ]
+        self.assertEqual(
+            [
+                event["argv"][event["argv"].index("--output") + 1]
+                for event in theme_checks
+            ],
+            expected_outputs,
+        )
+        self.assertEqual(
+            sum(
+                event["tool"] == "shopify" and event["argv"] == ["version"]
+                for event in events
+            ),
+            1,
+        )
+        self.assertEqual(
+            sum(event["tool"] == "git" and "push" in event["argv"] for event in events),
+            1,
+        )
+        self.assertEqual(
+            sum(
+                event["tool"] == "shopify"
+                and event["argv"][:2] == ["theme", "pull"]
+                for event in events
+            ),
+            1,
+        )
+        self.assertTrue(all("publish" not in event["argv"] for event in events))
+
+        manifest_bytes = (
+            self.sandbox.runtime_root(run_id) / "run-manifest.json"
+        ).read_bytes()
+        self.assertNotIn(raw_payload, manifest_bytes)
+        manifest = json.loads(manifest_bytes)
+        self.assertEqual(manifest["status"], "failed")
+        self.assertEqual(manifest["cannot_claim"], expected_claims)
+        self.assertEqual(manifest["error"], expected_error)
+
     def test_no_content_post_theme_check_failure_preserves_both_limitations(self) -> None:
         theme_check_config = self.sandbox.root / "config" / "theme-check.deploy.yml"
         theme_check_config.parent.mkdir(parents=True, exist_ok=True)
