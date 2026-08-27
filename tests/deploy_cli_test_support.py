@@ -361,7 +361,10 @@ elif command[:3] == ["ls-remote", "--refs", "origin"]:
         raise SystemExit(29)
     remote_head = (
         "f" * 40
-        if remote_scenario == "post-push-mismatch" and call == 117
+        if (
+            (remote_scenario == "post-push-mismatch" and call == 117)
+            or (remote_scenario == "final-cas-mismatch" and call == 122)
+        )
         else connected_head
     )
     output = remote_head + "\t" + command[3] + "\n"

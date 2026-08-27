@@ -88,6 +88,19 @@ NEUTRAL_PUSH_INCOMPLETE_CLAIMS = [
     RUNTIME_SYMLINK_CLAIM,
     REPORT_READ_CLAIM,
 ]
+NEUTRAL_FINAL_CAS_INCOMPLETE_CLAIMS = [
+    "deploy branch final remote CAS is incomplete",
+    "Shopify theme publish has not been executed",
+    NEUTRAL_FIXED_STORE_CLAIM,
+    "Shopify connected branch is operator-declared and not independently read from Shopify",
+    "OpenSpec-native evidence finalization has not been completed",
+    RUNTIME_PATH_CLAIM,
+    ORIGIN_SAMPLE_CLAIM,
+    RUNTIME_SYMLINK_CLAIM,
+    REPORT_READ_CLAIM,
+    "governed readback Git blob lookup has no internal timeout or cancellation context",
+    "readback temporary-directory cleanup outcome is not observable",
+]
 STEP_SUMMARIES = [
     "Synchronize the connected deploy branch with native git pull",
     "Materialize and validate the deploy-ready Shopify theme artifact",
@@ -184,6 +197,10 @@ PRE_THEME_CHECK_FAILURE_SUMMARIES = [
     "step theme-check failed during text-process",
     *STEP_SUMMARIES[3:],
 ]
+FINAL_CAS_FAILURE_SUMMARIES = [
+    *EXECUTION_SUMMARIES[:4],
+    "step readback failed during final-remote-cas",
+]
 LIVE_STEP_SUMMARIES = [
     *STEP_SUMMARIES[:3],
     "Run Shopify Theme Check against the exact governed deploy candidate before push",
@@ -225,6 +242,10 @@ ARTIFACT_RUNTIME_REJECTION_STOP_REASON = (
 POST_THEME_CHECK_ERROR = (
     "Theme Check text child failed; inspect Shopify CLI locally and retry"
 )
+FINAL_CAS_STOP_REASON = (
+    "readback failed: deploy branch moved during Shopify Connector readback"
+)
+FINAL_CAS_ERROR = "deploy branch moved during Shopify Connector readback"
 POST_THEME_CHECK_STOP_REASON = "theme-check failed: " + POST_THEME_CHECK_ERROR
 SYNC_FAILURE_SUMMARIES = [
     "step deploy-branch-sync failed during pull",
@@ -308,6 +329,10 @@ class DeployCliDifferentialTests(unittest.TestCase):
         self.source_post_theme_check_failure_claims = extract_source_claim_function(
             workflow_source,
             "postThemeCheckFailureCannotClaim",
+        )
+        self.source_final_cas_incomplete_claims = extract_source_final_cas_claims(
+            workflow_source,
+            self.source_passed_claims,
         )
         artifact_namespace, deploy_namespace = extract_source_namespaces(lineage_source)
         self.artifact_namespace = artifact_namespace
@@ -707,6 +732,128 @@ class DeployCliDifferentialTests(unittest.TestCase):
             ]
             self.assertNotEqual(roots[0], roots[1])
             self.assertTrue(all(not root.exists() for root in roots))
+        self.assertEqual(runtime_files(rust_runtime), runtime_files(reference_runtime))
+
+        rust_inventory = artifact_inventory(self.rust.root / "dist" / "alpha-store")
+        reference_inventory = artifact_inventory(
+            self.reference.root / "dist" / "alpha-store"
+        )
+        self.assertEqual(rust_inventory, reference_inventory)
+        self.assertEqual(
+            artifact_root_sha256(rust_inventory),
+            artifact_root_sha256(reference_inventory),
+        )
+
+    def test_final_remote_cas_mismatch_preserves_readback_fact_in_both(self) -> None:
+        run_id = "deploy-cli-final-cas-mismatch-differential"
+        for sandbox in (self.rust, self.reference):
+            sandbox.environment["COMPOSER_DEPLOY_REMOTE_SCENARIO"] = (
+                "final-cas-mismatch"
+            )
+
+        rust = self.rust.run_deploy(
+            run_id,
+            binary=composer_binary(),
+            json_output=True,
+        )
+        reference = self.reference.run_deploy(
+            run_id,
+            binary=self.oracle,
+            json_output=True,
+        )
+
+        self.assertEqual((rust.returncode, reference.returncode), (1, 1))
+        assert_safe_equal(
+            self,
+            normalize_final_cas_failure_report(
+                json.loads(rust.stdout),
+                sandbox=self.rust,
+                binary=composer_binary(),
+                rust_side=True,
+                source_initial_claims=self.source_initial_claims,
+                source_final_cas_claims=self.source_final_cas_incomplete_claims,
+                merged_stdout=True,
+            ),
+            normalize_final_cas_failure_report(
+                json.loads(reference.stdout),
+                sandbox=self.reference,
+                binary=self.oracle,
+                rust_side=False,
+                source_initial_claims=self.source_initial_claims,
+                source_final_cas_claims=self.source_final_cas_incomplete_claims,
+                merged_stdout=True,
+            ),
+            "final remote CAS mismatch merged report",
+        )
+
+        rust_runtime = self.rust.runtime_root(run_id)
+        reference_runtime = self.reference.runtime_root(run_id)
+        rust_report = (rust_runtime / "reports" / "deploy.json").read_bytes()
+        reference_report = (
+            reference_runtime / "reports" / "deploy.json"
+        ).read_bytes()
+        assert_safe_equal(
+            self,
+            normalize_final_cas_failure_report(
+                json.loads(rust_report),
+                sandbox=self.rust,
+                binary=composer_binary(),
+                rust_side=True,
+                source_initial_claims=self.source_initial_claims,
+                source_final_cas_claims=self.source_final_cas_incomplete_claims,
+                merged_stdout=False,
+            ),
+            normalize_final_cas_failure_report(
+                json.loads(reference_report),
+                sandbox=self.reference,
+                binary=self.oracle,
+                rust_side=False,
+                source_initial_claims=self.source_initial_claims,
+                source_final_cas_claims=self.source_final_cas_incomplete_claims,
+                merged_stdout=False,
+            ),
+            "final remote CAS mismatch persisted report",
+        )
+        assert_safe_equal(
+            self,
+            normalize_execution_failure_manifest(
+                json.loads((rust_runtime / "run-manifest.json").read_bytes()),
+                sandbox=self.rust,
+                report_bytes=rust_report,
+                rust_side=True,
+                source_claims=self.source_final_cas_incomplete_claims,
+                neutral_claims=NEUTRAL_FINAL_CAS_INCOMPLETE_CLAIMS,
+                expected_rust_error=FINAL_CAS_ERROR,
+                fixed_claim_index=2,
+            ),
+            normalize_execution_failure_manifest(
+                json.loads(
+                    (reference_runtime / "run-manifest.json").read_bytes()
+                ),
+                sandbox=self.reference,
+                report_bytes=reference_report,
+                rust_side=False,
+                source_claims=self.source_final_cas_incomplete_claims,
+                neutral_claims=NEUTRAL_FINAL_CAS_INCOMPLETE_CLAIMS,
+                expected_rust_error=FINAL_CAS_ERROR,
+                fixed_claim_index=2,
+            ),
+            "final remote CAS mismatch runtime manifest",
+        )
+
+        rust_events = normalize_full_events(
+            self.rust.events(), self.rust, composer_binary(), rust_side=True
+        )
+        reference_events = normalize_full_events(
+            self.reference.events(), self.reference, self.oracle, rust_side=False
+        )
+        assert_safe_equal(
+            self,
+            rust_events,
+            reference_events,
+            "final remote CAS mismatch child order",
+        )
+        self.assertEqual(len(rust_events), 126)
         self.assertEqual(runtime_files(rust_runtime), runtime_files(reference_runtime))
 
         rust_inventory = artifact_inventory(self.rust.root / "dist" / "alpha-store")
@@ -2742,6 +2889,33 @@ def extract_source_passed_claims(source: str) -> list[str]:
     return values
 
 
+def extract_source_final_cas_claims(
+    source: str,
+    source_passed_claims: list[str],
+) -> list[str]:
+    function = re.search(
+        r"func failedReadbackCannotClaim\(result StepResult\) \[\]string \{"
+        r"(?P<body>.*?)\n\}",
+        source,
+        re.DOTALL,
+    )
+    if function is None or len(source_passed_claims) != 4:
+        raise AssertionError("audited source failed-readback claim locator drifted")
+    body = function.group("body")
+    failed = re.search(
+        r'case "failed":\s*reason = (?P<value>"(?:\\.|[^"\\])*")',
+        body,
+        re.DOTALL,
+    )
+    if failed is None or "operatorBindingCannotClaim" not in body:
+        raise AssertionError("audited source final-CAS claim branch drifted")
+    reason = decode_go_quoted(failed.group("value"))
+    values = [reason, *source_passed_claims[1:]]
+    if len(values) != 4 or any(not value for value in values):
+        raise AssertionError("audited source final-CAS claim vector drifted")
+    return values
+
+
 def extract_source_claim_function(source: str, function: str) -> list[str]:
     matched = re.search(
         rf"func {re.escape(function)}\(\) \[\]string \{{\s*"
@@ -3191,6 +3365,80 @@ def normalize_pre_theme_check_failure_report(
     return normalize_paths(normalized, sandbox, binary)
 
 
+def normalize_final_cas_failure_report(
+    value: dict[str, object],
+    *,
+    sandbox: DeploySandbox,
+    binary: Path,
+    rust_side: bool,
+    source_initial_claims: list[str],
+    source_final_cas_claims: list[str],
+    merged_stdout: bool,
+) -> dict[str, object]:
+    normalized = normalize_execution_failure_base(
+        value,
+        rust_side=rust_side,
+        source_initial_claims=source_initial_claims,
+        source_claims=source_final_cas_claims,
+        neutral_claims=NEUTRAL_FINAL_CAS_INCOMPLETE_CLAIMS,
+        expected_statuses=["passed", "passed", "passed", "passed", "failed"],
+        expected_summaries=FINAL_CAS_FAILURE_SUMMARIES,
+        expected_stop_reason=FINAL_CAS_STOP_REASON,
+        merged_stdout=merged_stdout,
+        fixed_claim_index=2,
+    )
+    steps = normalized.get("steps")
+    if not isinstance(steps, list):
+        raise AssertionError("final remote CAS failure steps shape drifted")
+    normalize_success_prefix_evidence(steps, rust_side=rust_side)
+
+    push = steps[3].get("evidence")
+    readback = steps[4].get("evidence")
+    if not isinstance(push, dict) or not isinstance(readback, dict):
+        raise AssertionError("final remote CAS failure evidence shape drifted")
+    if rust_side:
+        if "output" in push:
+            raise AssertionError("Rust final-CAS prefix exposed push output")
+        if (
+            push.get("deploy_delta_path_count") != 1
+            or push.get("deploy_delta_paths_withheld") is not False
+        ):
+            raise AssertionError("Rust final-CAS push projection drifted")
+    else:
+        raw = push.pop("output", None)
+        if not isinstance(raw, str):
+            raise AssertionError("source final-CAS push output shape drifted")
+        push["deploy_delta_path_count"] = 1
+        push["deploy_delta_paths_withheld"] = False
+
+    safe_failure = {
+        "failure_phase": "final-remote-cas",
+        "process_category": "validation",
+    }
+    if rust_side:
+        if any(readback.get(key) != expected for key, expected in safe_failure.items()):
+            raise AssertionError("Rust final-CAS safe failure projection drifted")
+    else:
+        if any(key in readback for key in safe_failure):
+            raise AssertionError("source final-CAS unexpectedly exposed Rust projection")
+        readback.update(safe_failure)
+    if (
+        readback.get("readback_attempts") != 1
+        or readback.get("readback_poll_interval") != "5s"
+        or readback.get("readback_poll_timeout") != "2m0s"
+        or readback.get("final_remote_sha") != "f" * 40
+        or readback.get("final_remote_cas_status") != "failed"
+        or "artifact_commit" in readback
+    ):
+        raise AssertionError("final remote CAS evidence facts drifted")
+
+    target_readback = normalized.get("readback")
+    normalize_target_urls(target_readback, rust_side=rust_side)
+    if not isinstance(target_readback, dict) or target_readback.get("status") != "passed":
+        raise AssertionError("final remote CAS lost passed readback fact")
+    return normalize_paths(normalized, sandbox, binary)
+
+
 def normalize_push_failure_report(
     value: dict[str, object],
     *,
@@ -3241,6 +3489,7 @@ def normalize_execution_failure_base(
     merged_stdout: bool,
     expected_step_ids: list[str] | None = None,
     plan_step_summaries: list[str] = STEP_SUMMARIES,
+    fixed_claim_index: int = 3,
 ) -> dict[str, object]:
     normalized = copy.deepcopy(value)
     normalize_trace_action(
@@ -3276,7 +3525,7 @@ def normalize_execution_failure_base(
         rust_side=rust_side,
         source_claims=source_claims,
         neutral_claims=neutral_claims,
-        fixed_index=3,
+        fixed_index=fixed_claim_index,
     )
 
     steps = normalized.get("steps")
@@ -3455,6 +3704,7 @@ def normalize_execution_failure_manifest(
     source_claims: list[str],
     neutral_claims: list[str],
     expected_rust_error: str,
+    fixed_claim_index: int = 3,
 ) -> dict[str, object]:
     normalized = copy.deepcopy(value)
     normalize_manifest_timestamps(normalized)
@@ -3463,7 +3713,7 @@ def normalize_execution_failure_manifest(
         rust_side=rust_side,
         source_claims=source_claims,
         neutral_claims=neutral_claims,
-        fixed_index=3,
+        fixed_index=fixed_claim_index,
     )
     normalize_registered_report(normalized, report_bytes)
     normalize_diagnostic_field(
@@ -3883,6 +4133,7 @@ def normalize_execution_failure_manifest(
     source_claims: list[str],
     neutral_claims: list[str],
     expected_rust_error: str,
+    fixed_claim_index: int = 3,
 ) -> dict[str, object]:
     normalized = copy.deepcopy(value)
     normalize_manifest_timestamps(normalized)
@@ -3891,7 +4142,7 @@ def normalize_execution_failure_manifest(
         rust_side=rust_side,
         source_claims=source_claims,
         neutral_claims=neutral_claims,
-        fixed_index=3,
+        fixed_index=fixed_claim_index,
     )
     normalize_registered_report(normalized, report_bytes)
     normalize_diagnostic_field(

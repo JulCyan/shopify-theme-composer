@@ -96,6 +96,19 @@ PRE_THEME_CHECK_FAILURE_CLAIMS = [
     "Theme Check executable identity samples do not bind intervening child executions",
     "Theme Check temporary snapshot cleanup outcome is not observable",
 ]
+FINAL_CAS_FAILURE_CLAIMS = [
+    "deploy branch final remote CAS is incomplete",
+    "Shopify theme publish has not been executed",
+    "all configured store rollouts have not been completed",
+    "Shopify connected branch is operator-declared and not independently read from Shopify",
+    "OpenSpec-native evidence finalization has not been completed",
+    RUNTIME_PATH_CLAIM,
+    "connected origin identity samples do not bind subsequent Git network children",
+    "runtime manifest and artifact validation symlink preflight does not bind subsequent file reads",
+    "runtime step report final read is not identity-bound to prior artifact validation",
+    "governed readback Git blob lookup has no internal timeout or cancellation context",
+    "readback temporary-directory cleanup outcome is not observable",
+]
 
 
 def runtime_source_state_claims(*, dirty: bool, detached: bool) -> list[str]:
@@ -904,6 +917,64 @@ class DeployBlackBoxTests(unittest.TestCase):
             "python-eventual",
             completed,
             SYNTHETIC_CLI_CREDENTIAL_SENTINEL,
+        )
+
+    def test_final_remote_cas_mismatch_preserves_verified_readback_and_stops_success(self) -> None:
+        self.sandbox.environment["COMPOSER_DEPLOY_REMOTE_SCENARIO"] = (
+            "final-cas-mismatch"
+        )
+        completed = self.sandbox.run_deploy(
+            "python-final-cas-mismatch",
+            json_output=True,
+        )
+
+        self.assertEqual(completed.returncode, 1)
+        report = self.sandbox.report("python-final-cas-mismatch")
+        self.assertEqual(report["status"], "incomplete")
+        self.assertEqual(report["deployment_status"], "readback_verified")
+        self.assertEqual(report["theme_check_status"], "not_requested")
+        self.assertEqual(
+            report["stop_reason"],
+            "readback failed: deploy branch moved during Shopify Connector readback",
+        )
+        self.assertEqual(
+            [step["status"] for step in report["steps"]],
+            ["passed", "passed", "passed", "passed", "failed"],
+        )
+        self.assertEqual(report["readback"]["status"], "passed")
+        readback = report["steps"][4]
+        self.assertEqual(readback["summary"], "step readback failed during final-remote-cas")
+        self.assertEqual(readback["evidence"]["readback_attempts"], 1)
+        self.assertEqual(readback["evidence"]["final_remote_sha"], "f" * 40)
+        self.assertEqual(readback["evidence"]["final_remote_cas_status"], "failed")
+        self.assertNotIn("artifact_commit", readback["evidence"])
+        self.assertEqual(report["cannot_claim"], FINAL_CAS_FAILURE_CLAIMS)
+
+        events = self.sandbox.events()
+        self.assertEqual(len(events), 126)
+        self.assertEqual(
+            sum(
+                event["tool"] == "shopify"
+                and event["argv"][:2] == ["theme", "pull"]
+                for event in events
+            ),
+            1,
+        )
+        self.assertEqual(
+            sum(event["tool"] == "git" and "push" in event["argv"] for event in events),
+            1,
+        )
+        manifest = json.loads(
+            (
+                self.sandbox.runtime_root("python-final-cas-mismatch")
+                / "run-manifest.json"
+            ).read_bytes()
+        )
+        self.assertEqual(manifest["status"], "failed")
+        self.assertEqual(manifest["cannot_claim"], FINAL_CAS_FAILURE_CLAIMS)
+        self.assertEqual(
+            manifest["error"],
+            "deploy branch moved during Shopify Connector readback",
         )
 
     def test_live_confirmation_and_pre_theme_check_gates_stop_before_connected_git(self) -> None:
