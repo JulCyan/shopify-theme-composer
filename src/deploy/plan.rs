@@ -19,7 +19,7 @@ pub const INITIAL_CANNOT_CLAIM: [&str; 7] = [
     "runtime path preflight does not bind subsequent directory creation or mutation to the validated root",
 ];
 
-const DEFAULT_THEME_CHECK_CONFIG: &str = "config/theme-check.deploy.yml";
+pub const DEFAULT_THEME_CHECK_CONFIG: &str = "config/theme-check.deploy.yml";
 const UNRESOLVED_THEME_ID: &str = "<resolved-target-theme-id>";
 const READBACK_PATHS_PLACEHOLDER: &str = "<deploy-merge-readback-paths>";
 

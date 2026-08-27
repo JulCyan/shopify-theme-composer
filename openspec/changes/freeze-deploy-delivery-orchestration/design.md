@@ -169,6 +169,10 @@ JIT audit在基线`6fae358a6dcecb51dbc77ae775e2bf3fa665b850`的`internal/deployw
 
 `rustix-openpty 0.2.0`的发布license expression为`Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT`，与`rustix 1.1.4`一致；`portable-pty`为MIT。这里仅记录依赖许可证元数据，不替项目选择LICENSE，也不代表第三方notice/版权审查已经完成；这些仍是public release前的独立门禁。
 
+#### Rust tar dependency decision（Task 8.2）
+
+Theme Check baseline只在memory中逐entry读取`git archive --format=tar`，不把archive解包到filesystem。采用primary crate repository/docs当前`tar 0.4.46`的streaming `Archive::entries`，exact pin并关闭只与unpack xattr相关的default feature；不引入async runtime。该版本高于修复PAX size视图差异的`0.4.45`，避免使用受影响的`<=0.4.44`。Crate metadata license为`MIT OR Apache-2.0`；这里只记录第三方依赖元数据，不代表项目LICENSE选择或public release clearance。
+
 ### 10. Runtime evidence没有mutable latest
 
 Artifact、lineage与deploy execution各使用`.runtime/<capability>/<store>/<run-id>/...`exact run path，report/evaluation必须在manifest中注册并由hash/size/role/content-type验证。Run ID是唯一定位；不读取latest alias或任意外部report path。Generated ID先产生固定regex base，collision suffix在Mkdir loop内按`-1,-2,...`选择且不重走base validator；final path/manifest使用selected suffixed ID。Runtime identity在mkdir前fresh reload registry，requested 0755受umask且不chmod existing parent；atomic write固定`CreateTemp→unconditional deferred remove→chmod0644→write→close→rename`且zero fsync，remove在success/failure均attempt且error ignored。Failure residue也按source冻结：initial manifest失败best-effort删run dir，artifact/register后manifest失败不rollback file/in-memory state，Finish write失败留下in-memory terminal与old disk且同Run不能retry。Writer只serialize in-memory manifest；disk parity/artifact rehash仅在显式validator调用点发生。`WriteArtifact`要求target absent并写新bytes，`RegisterArtifact`要求target existing/readable并登记其bytes，不能统一成existing-target rejection。Manifest Load与strict step/report readers还保留Go Unicode SimpleFold、duplicate、type-specific null与replacement semantics，区别只在unknown field是否拒绝；任一known-field type mismatch均使whole decode失败，即使另一duplicate合法。Collision、manifest field order/status transition、artifact path/enum与显式parity readback都按shared source substrate冻结；不以一句“safe runtime ID”留给实现自行解释，也不复制本change未使用的legacy capability allowlist。

@@ -16,4 +16,5 @@ pub mod source;
 pub mod source_gate;
 pub mod sync;
 pub mod target;
+pub mod theme_check;
 pub mod unicode15;

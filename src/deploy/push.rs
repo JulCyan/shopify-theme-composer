@@ -32,6 +32,8 @@ pub enum PushGitKind {
     OriginIdentity,
     ReadbackParents,
     ReadbackFirstParentHistory,
+    ThemeCheckBaselineRoots,
+    ThemeCheckBaselineArchive,
     Push,
 }
 
