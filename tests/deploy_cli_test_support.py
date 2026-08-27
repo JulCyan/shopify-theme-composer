@@ -652,6 +652,43 @@ raise SystemExit(98)
     def tool_names(self) -> list[str]:
         return [event["tool"] for event in self.events()]
 
+    def assert_live_delivery_temp_cleanup(self, test_case: Any) -> None:
+        events = self.events()
+        theme_checks = [
+            event
+            for event in events
+            if event["tool"] == "shopify"
+            and event["argv"][:2] == ["theme", "check"]
+        ]
+        test_case.assertEqual(len(theme_checks), 2)
+        theme_roots = {
+            Path(event["argv"][event["argv"].index("--path") + 1])
+            for event in theme_checks
+        }
+        config_paths = {
+            Path(event["argv"][event["argv"].index("--config") + 1])
+            for event in theme_checks
+        }
+        test_case.assertEqual(len(theme_roots), 1)
+        test_case.assertEqual(len(config_paths), 1)
+        theme_root = next(iter(theme_roots))
+        config_path = next(iter(config_paths))
+        snapshot_parent = theme_root.parent
+        test_case.assertEqual(config_path.parent, snapshot_parent)
+        test_case.assertFalse(theme_root.exists())
+        test_case.assertFalse(config_path.exists())
+        test_case.assertFalse(snapshot_parent.exists())
+
+        pulls = [
+            event
+            for event in events
+            if event["tool"] == "shopify"
+            and event["argv"][:2] == ["theme", "pull"]
+        ]
+        test_case.assertEqual(len(pulls), 1)
+        pull_root = Path(pulls[0]["argv"][pulls[0]["argv"].index("--path") + 1])
+        test_case.assertFalse(pull_root.exists())
+
     def runtime_root(self, run_id: str) -> Path:
         return self.root / ".runtime" / "deploy" / "alpha-store" / run_id
 

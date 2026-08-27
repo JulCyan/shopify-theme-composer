@@ -1810,6 +1810,8 @@ class DeployCliDifferentialTests(unittest.TestCase):
         self.assertTrue(
             all("publish" not in event.get("argv", []) for event in rust_events)
         )
+        self.rust.assert_live_delivery_temp_cleanup(self)
+        self.reference.assert_live_delivery_temp_cleanup(self)
         self.assertEqual(runtime_files(rust_runtime), runtime_files(reference_runtime))
 
     def test_runtime_source_inspection_failure_continues_and_executor_report_wins(self) -> None:

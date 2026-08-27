@@ -972,6 +972,11 @@ Theme Check persisted safe projection MUST使用下列closed schema，不能由�
 - **WHEN** Theme Check step unwind
 - **THEN** 每个已创建parent均按source顺序attempt cleanup，baseline defer先于candidate；cleanup error不改写原判定且允许残留full snapshot，report保留中性Cannot Claim而不泄漏temp bytes
 
+#### Scenario: full fake delivery成功路径完成两类temp cleanup
+- **GIVEN** Live-pre fake delivery执行candidate Theme Check text/JSON与一次scoped Shopify pull，且cleanup不注入错误
+- **WHEN** top-level process返回passed report
+- **THEN** 两个Theme Check child exact复用同一readonly theme root/config parent，pull使用独立fresh root；测试从actual structured argv取得这些路径并证明snapshot parent、theme/config及pull root均已不存在。Report仍保留两项cleanup outcome Cannot Claim，且zero真实Shopify/auth/network/Git remote/Publish调用；仅检查固定前缀、跳过filesystem absence或因本次成功而删除通用限制的mutants失败
+
 ### Requirement: structured deploy report、evidence layers 与Cannot Claim
 
 同一个exact `.runtime/deploy/<store>/<run-id>/reports/deploy.json` MUST按执行边界写入下列三态union，不得为了Rust类型统一而改写source-observable shape：

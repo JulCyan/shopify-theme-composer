@@ -1200,6 +1200,7 @@ class DeployBlackBoxTests(unittest.TestCase):
             all("publish" not in event["argv"] for event in events),
             "Live target execution must not introduce a publish command",
         )
+        self.sandbox.assert_live_delivery_temp_cleanup(self)
 
     def test_sync_pull_exit_23_is_preserved_after_remote_and_conflict_prefix(self) -> None:
         self.sandbox.environment["COMPOSER_DEPLOY_GIT_FAIL_CALL"] = "21"
