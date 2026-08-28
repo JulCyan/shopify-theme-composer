@@ -54,8 +54,8 @@
 - [x] 7.2 先写RED RuntimeJSONFile/Change/Decision/Owner/Event schema、exact enums/reasons、decision matrix、generated-header/semantic JSON、general lossy与decision backpressure。
 - [x] 7.3 先写RED initial capability capture-before-ready及after-ready ancestor/leaf race：后者error/skip tick、previous snapshot/owners、child continue。
 - [x] 7.4 先写RED capability source create/write/delete race：ancestor/leaf映射existing blocked/error reason，owner gate只比较byte SHA，zero external/replacement mutation，child continue。
-- [ ] 7.5 实现blocked bytes/authority区分、decision-derived working owners、blocked sorted recheck、recoverable retry、cleanup warning install与rollback-uncertain fatal；不得新增reason/state machine。
-- [ ] 7.6 Mutants覆盖safe scanner替代metadata signature、ready-before-capture、failed candidate install、source_mode gate、ordinary error fatal化与rollback retry。
+- [x] 7.5 实现blocked bytes/authority区分、decision-derived working owners、blocked sorted recheck、recoverable retry、cleanup warning install与rollback-uncertain fatal；不得新增reason/state machine。
+- [x] 7.6 Mutants覆盖safe scanner替代metadata signature、ready-before-capture、failed candidate install、source_mode gate、ordinary error fatal化与rollback retry。
 
 ## 8. Direct-child supervisor
 
@@ -75,4 +75,4 @@
 - [x] 10.1 Fresh运行fmt、strict Clippy、full Rust/Python、differential/metadata及dependency-license gate，记录pass/fail/skip。
 - [x] 10.2 Fresh运行OpenSpec 1.10 strict、diff-check、count-only leak scan；逐项核对8个MODIFIED composition requirements、11个dev requirements、six fixtures、two-Prepare、fatality/nonfatal continuation。
 - [x] 10.3 明确标记real Shopify/auth/network/PTY/descendants/crash durability/Git remote/deploy/readback/backfill/Connector/Publish/Live为`Cannot Claim`并取得reviewer approval。
-- [ ] 10.4 仅在1–10全部完成后native archive并validate all；archive不授权push、merge、Publish或其它remote action。
+- [x] 10.4 仅在1–10全部完成后native archive并validate all；archive不授权push、merge、Publish或其它remote action。

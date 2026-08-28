@@ -4,6 +4,17 @@
 
 Audit C 已确认 source/tests/oracle 一致，并要求 current `theme-composition` 的八个 requirements 先或同 change 原生 MODIFIED。Current spec 在 sync/archive 前仍只代表已实现行为，本 change 不直接编辑它。
 
+Task 7 watch closure只追加必要JIT locator；所有文件均来自同一baseline：
+
+| Relative source locator | SHA-256 |
+|---|---|
+| `internal/devworkflow/devworkflow.go` | `d701909072cc5da452af6ffa3a08cb2de893967b79c406cfa01d995185e00e26` |
+| `internal/devworkflow/devworkflow_test.go` | `939640f95a2b2a478646d8502b96c977387dc972ab603366cfd519e5825f2873` |
+| `internal/devsync/devsync.go` | `e986b0ef9a6718a8fd48e9ab8ca06e52e9d92af95f9f248e1d5ad4689539b651` |
+| `internal/devsync/devsync_test.go` | `c337d88e928a107b240be98c5a6ef1da43e719f1fd713d22891b91fa314006e8` |
+
+Source与直接tests确认同一顺序：successful capture后才advance snapshot；decision先更新blocked set与working owner；source signature变化触发按path排序的blocked recheck；未解决block抑制rebuild；ordinary build error保留pending并重试；`PublishedCleanupError`安装已发布owners并warning；只有`RollbackFailedError`停止watcher。Rust实现已存在但tasks 7.5/7.6状态遗漏；focused重新验证为watch unit 32/32与lifecycle integration 12/12。Mutant映射覆盖metadata-only signature、capture-before-ready、failed candidate不install、owner gate只比较byte SHA而非`source_mode`、ordinary error不fatal以及rollback uncertainty不retry，未新增reason或state machine。
+
 ## Goals / Non-Goals
 
 **Goals:**
@@ -86,3 +97,7 @@ Signal registration只发生在watch readiness和Development allocation之后。
 ## Migration Plan
 
 无legacy migration。Task先提交composition prerequisite及mutation tests，再提交dev consumer slices；所有真实remote均由fake替代。完成11-requirement traceability、strict OpenSpec、full local gates、count-only leak scan与reviewer approval后才能native archive；不自动push/merge/publish。
+
+归档前fresh closure复用同一工作树最新全量证据：fmt、strict Clippy、Python compileall与单线程Cargo全量均exit0，Cargo枚举991个父测试全部通过；Python black-box 93/93；Go/Rust differential 76项中74项通过、2项因隔离审计环境缺少lineage namespace按设计skip；offline inventory为92个第三方package且license metadata缺失0。OpenSpec 1.11/1.10/1.7 strict、`git diff --check`与count-only脱敏门均通过，本地code/spec review为C0/I0。没有执行真实Shopify/auth/network、Git remote、Connector、Preview/Editor、Publish、Live、public release、LICENSE选择或package publication。
+
+OpenSpec 1.11.0原生archive已将本change归档为`2026-08-28-freeze-dev-runtime-orchestration`，向current specs新增11条`dev-runtime-orchestration` requirements并原生更新8条`theme-composition` requirements。归档后OpenSpec 1.11/1.10/1.7 `validate --all --strict`均为4/4通过；count-only gate扫描188个普通文件且未读取`.env`，原module/公司品牌/真实store domain/非中性email/strong credential pattern仍均为0，7个文件仅含开源协议观察所需的公开Shopify bot identity。
