@@ -26,7 +26,9 @@
 
 Exit code另完成隔离executable observation以补现有tests缺口：冻结binary以offline module mode构建，neutral fake Git exit 23在source gate与lineage保留到top-level并实际exit 23；neutral fake Shopify list同样exit 23但经typed target resolution后top-level exit 1；隔离overlay test证明Theme Check PTY wait error仍可由`ExitCode` interface发现23，另证明joined 23→17采用first match。Source locators为`cmd/shopify-theme/main.go:46-50,206-235,366-395`；现有`cmd/shopify-theme/main_test.go:1384-1432`只确认显式coded report exit 2，未覆盖generic child，故Task 9.1承接完整RED矩阵。Observation只记录exit/call category，不提交raw child output或临时产物。
 
-当前Rust项目已有single Cargo package、composition/materialization、dev orchestration、external Git/Shopify process boundaries与neutral store registry。Composition已经预留`CompositionPurpose::Deploy`，但正式CLI尚未暴露deploy，也没有artifact lineage、target/readback、Theme Check或deploy report实现。
+本change启动时，Rust项目只有single Cargo package、composition/materialization、dev orchestration、external Git/Shopify process boundaries与neutral store registry，尚未暴露deploy。当前实现闭环已经由独立本地commits建立：`44a4678` runtime/typed CLI/Plan、`7ce119f` source gate/dry-run、`34f461e` artifact/evidence、`f4df2b5`与`1db142b` lineage producer/consumer、`19d45e0` target list、`20223c8` target/connected preflight、`c933bd6`/`7415a8c`/`41a8fc0` serial sync及artifact/lineage execution。对应专门Rust、Python与Go/Rust differential tests均包含在最新991项Cargo parent tests、93项black-box与76项differential全量门中；因此tasks 0–5与7.4的未勾选状态是artifact状态遗漏，不是production缺口。
+
+Task 0.3的实际fixture策略保持最小：`tests/fixtures/deploy_contract/pure_plan_dev_dry.json`是唯一需要tracked逐bytesnapshot的Plan fixture；report/list/readback/Theme Check使用typed或inline neutral expected，fake Git/Shopify/PTY均在temporary sandbox生成并记录allowlisted protocol。这样不从Rust actual回填expected，也不重复提交可由closed schema构造的多份output snapshots。Count-only gate覆盖全部tracked/untracked project files而不是只扫描该目录。
 
 ## Goals / Non-Goals
 
@@ -227,8 +229,10 @@ Direct-child teardown的JIT审计基线为`6fae358a6dcecb51dbc77ae775e2bf3fa665b
 - Signal context只覆盖Plan后executor的ctx-aware call sites；pre-Plan与明确Background例外不保证graceful cancellation。本change通过injectable context seam验证分层，不执行真实OS signal注入，故actual signal timing仍为Cannot Claim。
 - No-content deploy可能产生passed readback但没有本轮内容delta；passed与post-Theme-Check-failed reducer保留no-content Cannot Claim，但source final-CAS failure reducer会丢弃它。是否让所有failure vector统一保留该事实属于独立hardening change，不能在忠实重写中静默修复。
 
+Fresh final verification在production不变的同一HEAD完成：`cargo fmt --check`、strict Clippy、Python compileall与单线程Cargo全量均exit0，Cargo枚举991个父测试全部通过；Python black-box为93/93；Go/Rust differential共76项，其中74项通过、2项因隔离审计环境缺少lineage namespace按设计skip。Offline metadata记录92个第三方package且license metadata缺失0，locked offline dependency tree为103行；这不等于已选择项目LICENSE或完成公开版权审查。OpenSpec 1.11/1.10/1.7 strict均通过，两个delta spec精确包含8条delivery与6条target/readback requirements，`git diff --check`通过。Count-only gate扫描188个普通文件且未读取`.env`，原module/公司品牌/真实store domain/非中性email/strong credential pattern均为0；9个文件仅含开源协议观察所需的公开Shopify bot identity。
+
 ## Migration Plan
 
 无legacy migration。先提交并独立review本change artifacts；随后按tasks逐slice TDD实现。测试只使用neutral fixtures、fake executables与local bare Git repositories。每个remote-capable adapter默认由fake覆盖，开发过程不运行真实Shopify、auth、Git remote或Publish。
 
-全部requirements、fresh gates、source leak count-only scan与reviewer approval完成后才可native sync/archive。Dev change仍因独立ownerless matcher authority gap保持未archive；该缺口不阻止deploy implementation，但两者不能被合并伪装为完整产品。Archive、local commit均不授权push、merge、public repository、LICENSE选择、Package/Release、Shopify Publish或Live。
+全部requirements、fresh gates、source leak count-only scan与reviewer approval完成后才可native sync/archive。Composition、dev与backfill现已分别进入current specs；deploy是唯一active change。三个source/test/executable冲突继续只隔离对应evidence subslice，不能把其余已实现能力伪装成未完成，也不能在未裁决时archive deploy。Archive、local commit均不授权push、merge、public repository、LICENSE选择、Package/Release、Shopify Publish或Live。
