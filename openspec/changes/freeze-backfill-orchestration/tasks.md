@@ -50,12 +50,12 @@
 
 ## 6. Dev snapshot JSON backfill
 
-- [ ] 6.1 Just-in-time审计`runDevJSONBackfillPlan`、`internal/devbackfill`与必要tests，冻结flags/required precedence、snapshot containment/tree scan、owner classification差异、semantic/apply、report/runtime与zero Git remote/Shopify边界。
-- [ ] 6.2 先写RED Rust/black-box tests覆盖neutral snapshot accepted/rejected、missing/unsafe/symlink/nonregular、dry/apply/preimage drift、human/JSON/runtime与removed surface；记录exact filesystem/process副作用。
-- [ ] 6.3 核对RED source/test/oracle一致性，无法确认的snapshot或owner行为不猜测并只隔离该case。
-- [ ] 6.4 最小接入`dev-json-backfill-plan`并复用backfill owner/semantic/apply primitives，不引入第二套模型或把snapshot宣称为Shopify readback。
-- [ ] 6.5 运行focused/full Rust、Python black-box/differential转GREEN，验证zero Shopify、zero Git remote、owner bytes/modes/report hash与failure order。
-- [ ] 6.6 运行完整质量门与review后创建`feat(backfill): 接入开发快照回填`本地commit。
+- [x] 6.1 Just-in-time审计`runDevJSONBackfillPlan`、`internal/devbackfill`与必要tests，冻结flags/required precedence、snapshot containment/tree scan、owner classification差异、semantic/apply、report/runtime与zero Git remote/Shopify边界。
+- [x] 6.2 先写RED Rust/black-box tests覆盖neutral snapshot accepted/rejected、missing/unsafe/symlink/nonregular、dry/apply/preimage drift、human/JSON/runtime与removed surface；记录exact filesystem/process副作用。
+- [x] 6.3 核对RED source/test/oracle一致性，无法确认的snapshot或owner行为不猜测并只隔离该case。
+- [x] 6.4 最小接入`dev-json-backfill-plan`并复用parser/runtime/report与JSON semantic primitives，同时保留独立owner classifier和temp→rename apply；不把snapshot宣称为Shopify readback。
+- [x] 6.5 运行focused/full Rust、Python black-box/differential转GREEN，验证zero Shopify、zero Git remote、owner bytes/modes/report hash与failure order。
+- [x] 6.6 运行完整质量门与review后创建`feat(backfill): 接入开发快照回填`本地commit。
 
 ## 7. Evidence closure、teardown与完整验证
 

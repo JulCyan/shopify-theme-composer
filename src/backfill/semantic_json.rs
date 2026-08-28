@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::deploy::runtime::replace_lone_surrogate_escapes;
+use crate::deploy::unicode15::trim_space_bytes;
 
 pub(super) const COMPARISON_SEMANTIC_EQUAL: &str = "semantic_equal";
 pub(super) const COMPARISON_SEMANTIC_CHANGED: &str = "semantic_changed";
@@ -24,6 +25,60 @@ pub(super) struct ReconcileReport {
 pub(super) struct ReconcileError {
     context: String,
     pointers: Vec<String>,
+}
+
+pub(super) fn normalize_snapshot_json(input: &[u8]) -> Result<Vec<u8>, ReconcileError> {
+    let body = trim_space_bytes(strip_leading_block_comment(input));
+    let lossy = String::from_utf8_lossy(body);
+    let compatible = replace_lone_surrogate_escapes(&lossy);
+    let value = serde_json::from_str::<serde_json::Value>(&compatible)
+        .map_err(|error| ReconcileError::invalid(format!("parse json: {error}")))?;
+    let encoded = serde_json::to_vec_pretty(&value)
+        .map_err(|error| ReconcileError::invalid(format!("format json: {error}")))?;
+    let mut output = Vec::with_capacity(encoded.len() + 1);
+    for character in String::from_utf8_lossy(&encoded).chars() {
+        match character {
+            '\u{2028}' => output.extend_from_slice(b"\\u2028"),
+            '\u{2029}' => output.extend_from_slice(b"\\u2029"),
+            _ => {
+                let mut bytes = [0_u8; 4];
+                output.extend_from_slice(character.encode_utf8(&mut bytes).as_bytes());
+            }
+        }
+    }
+    output.push(b'\n');
+    Ok(output)
+}
+
+pub(super) fn snapshot_json_semantic_equal(
+    left: &[u8],
+    right: &[u8],
+) -> Result<bool, ReconcileError> {
+    let left =
+        parse_document(left).map_err(|error| ReconcileError::invalid(format!("left: {error}")))?;
+    let right = parse_document(right)
+        .map_err(|error| ReconcileError::invalid(format!("right: {error}")))?;
+    Ok(semantic_equal(&left.root, &right.root))
+}
+
+fn strip_leading_block_comment(input: &[u8]) -> &[u8] {
+    let leading = input
+        .iter()
+        .position(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+        .unwrap_or(input.len());
+    let trimmed = &input[leading..];
+    if !trimmed.starts_with(b"/*") {
+        return input;
+    }
+    let Some(end) = trimmed.windows(2).position(|window| window == b"*/") else {
+        return input;
+    };
+    let body = &trimmed[end + 2..];
+    let body_start = body
+        .iter()
+        .position(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+        .unwrap_or(body.len());
+    &body[body_start..]
 }
 
 impl ReconcileError {

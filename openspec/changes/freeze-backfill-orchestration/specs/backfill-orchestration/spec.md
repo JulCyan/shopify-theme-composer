@@ -119,8 +119,8 @@
 - **WHEN** 系统生成semantic plan
 - **THEN** summary标记blocked/error；direct locale移入rejected，任何`--apply`全批次失败且其它planned owner也不写入
 
-### Requirement: apply是全批次preflight后的local-only变更
-系统 SHALL 默认dry-run。`--apply` MUST在任何owner mutation前完成全部decision/semantic preflight、governance source stability与每个target bytes/existence/mode snapshot；执行前再次复验governance和全部preimages，再以结构化Git参数应用同一批冻结变更。Apply不得调用shell字符串、Git remote、Shopify、push、commit、PR或cursor mutation。
+### Requirement: cursor apply是全批次preflight后的local-only变更
+`backfill-plan` SHALL 默认dry-run。其`--apply` MUST在任何owner mutation前完成全部decision/semantic preflight、governance source stability与每个target bytes/existence/mode snapshot；执行前再次复验governance和全部preimages，再以结构化Git参数应用同一批冻结变更。Apply不得调用shell字符串、Git remote、Shopify、push、commit、PR或cursor mutation。
 
 #### Scenario: successful local apply只修改accepted owners
 - **GIVEN** 所有accepted writes通过preflight且preimage未漂移
@@ -138,17 +138,22 @@
 - **THEN** runtime start必须clean/attached、commit不得漂移，actual local changes必须exact等于written locale target集合；不含direct locale的deferred report不触发该写路径gate
 
 ### Requirement: dev snapshot JSON backfill保持独立本地入口
-系统 SHALL在同一binary提供`dev-json-backfill-plan`，只接收store、root、snapshot、run-id、apply与json；snapshot必须是用户显式给出的本地theme root。该入口复用owner/path/semantic/apply安全边界，但不读取cursor lineage、不访问Shopify并保持remote_write=false。
+系统 SHALL在同一binary提供`dev-json-backfill-plan`，只接收store、root、snapshot、run-id、apply与json；snapshot必须是用户显式给出的本地theme root。该入口复用同一parser/runtime/report与JSON semantic primitives，但保留经审计的独立owner classifier和temp→rename apply流程；它不读取cursor lineage、不访问Shopify并保持remote_write=false。
 
 #### Scenario: dev snapshot dry plan
 - **GIVEN** neutral local snapshot含允许JSON与不允许文件
 - **WHEN** 用户执行`dev-json-backfill-plan --store alpha-store --snapshot <root> --json`
 - **THEN** report分别列出accepted/rejected paths、apply=false、remote_write=false，并写入`.runtime/dev-json-backfill/alpha-store/<run-id>`；owner files不变且Shopify/Git remote child count0
 
-#### Scenario: snapshot path与apply安全门
-- **GIVEN** snapshot缺失、不安全、含symlink/nonregular leaf，或owner preimage在prepare后变化
+#### Scenario: snapshot path与filesystem object边界
+- **GIVEN** snapshot缺失、不安全、含symlink或nonregular leaf
 - **WHEN** dry plan或显式apply运行
-- **THEN** 系统按已冻结precedence失败或reject path，不跟随不安全对象、不产生partial owner write，也不把local snapshot说成Shopify readback
+- **THEN** 系统按已冻结precedence使全命令失败或reject单个path，不跟随已扫描到的symlink，也不把local snapshot说成Shopify readback
+
+#### Scenario: dev snapshot apply保留source的preimage与failure-residue语义
+- **GIVEN** 全部semantic preflight已完成，owner随后漂移，temp prepare失败，或顺序rename在后续target失败
+- **WHEN** `dev-json-backfill-plan --apply`执行
+- **THEN** 系统使用冻结snapshot bytes且不执行target preimage CAS；temp prepare失败时owner零rename并best-effort清理temp，后续rename失败时保留已完成的owner前缀且不伪造rollback。Runtime MUST标记failed且不得宣称remote success
 
 ### Requirement: evidence与Cannot Claim不越过本地边界
 系统 SHALL为每个成功创建的backfill runtime记录来源、window、decision、semantic result、apply事实与closed Cannot Claim vector。任何report MUST明确 automation未push/未创建PR、cursor未推进、deploy branch未更新、Live theme未改变、范围外remote变化未处理以及全部配置store rollout未完成；条件限制只按实际attempt追加并保持first occurrence order。

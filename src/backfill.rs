@@ -1,5 +1,6 @@
 //! Backfill 的所有权、游标来源与机器可读报告合同。
 
+pub mod dev_snapshot;
 mod semantic_json;
 
 use std::borrow::Borrow;

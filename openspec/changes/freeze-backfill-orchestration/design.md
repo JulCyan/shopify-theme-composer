@@ -128,6 +128,25 @@ Local apply的TDD冻结从可观失败开始：Rust contract首次因缺少`Prep
 
 Local apply fresh closure：`cargo fmt --check`、strict Clippy与`cargo test --all-targets --all-features -- --test-threads=1`均exit0，62个test-result suites合计983 passed/0 failed/0 ignored；Python black-box为84/84；全量Go/Rust differential为69项，67项实际通过、2项仅因隔离审计环境未提供lineage namespace按设计skip。OpenSpec 1.11/1.10/1.7 strict、Python compileall、`git diff --check`、92个第三方package license metadata均通过。Count-only leak gate扫描180个新项目普通文件且未读取`.env`，原module/公司品牌/真实store domain/非中性email/credential-like文件均为0；6个文件仅含开源协议观察所需的公开Shopify bot identity，已单独分类。最终本地code/spec review为C0/I0；未执行commit/push/cursor advance、Git remote、Shopify/auth/readback/Connector/Preview/Publish/Live或任何公开动作。
 
+Dev snapshot JSON backfill的JIT audit仍使用同一baseline `6fae358a6dcecb51dbc77ae775e2bf3fa665b850`。必要source locators与file SHA-256为：`internal/devbackfill/devbackfill.go` `2e4901f741d8556a98945526206ef4785b8ac0079d40f435de7eede448ce03ef`、`internal/devbackfill/devbackfill_test.go` `ffeae5ccf7c145be183eb6000bde3002ac248eeec4cfa96dbb61bd2b6d3d2e32`、`cmd/shopify-theme/main.go` `bd313bfffa30a1e3606b96a4b44d42eb330682e4129c0e405f9cd44c6cf5fd12`、`cmd/shopify-theme/main_test.go` `c19913c7d8ce88ae279eedc966999ae2ec3473679b4ac61048f36d353eb77a5c`。仅审计`runDevJSONBackfillPlan`、`internal/devbackfill`与直接tests，未扩张到其他CLI或业务内容。
+
+Dev snapshot requirement traceability为：
+
+| Contract | Source/test/oracle evidence | Frozen boundary |
+|---|---|---|
+| CLI/runtime顺序 | `runDevJSONBackfillPlan`及CLI tests | dispatch仅删除exact `--`，Go FlagSet在首个positional/lone `-`停止；parse后required顺序为`store`→`snapshot`，再begin local runtime。新产品不恢复retired `evidence-out`，该surface保持unknown。Capability为`dev-json-backfill`，report为`dev-json-backfill.json`。 |
+| Snapshot authority与tree scan | `safeSnapshotRoot`、`runtimePullRunRoot`、`snapshotFiles`及snapshot tests | snapshot必须exact为project内`.runtime/pull/<store>/<single-run-id>/theme`目录；project到root的任意symlink、snapshot tree内任意symlink都使全命令失败。目录忽略，其他non-directory按slash path排序；accepted nonregular的read error只将该path改为rejected，不使全命令失败。 |
+| Owner classification | `ClassifyPath`与classifier tests | app-owned优先preserve；`config/settings_data.json`、direct `sections/*.json`、任意`templates/**/*.json`写store overlay；`config/settings_schema.json`写`src/`；direct locale为`locale_needs_review`，nested locale为unknown；markets/assets/snippets JSON需review；`.json`大小写敏感，其他path关闭拒绝。这是dev snapshot独有classifier，不能误用cursor backfill owner模型。 |
+| Semantic/report | `summarizePath`、`shopifyjson.Normalize`/`SemanticEqual`及Create tests | source先可normalize；target missing、read failure、semantic equal/changed有固定summary。Dry保留accepted semantic error；apply使用sorted path中最后一个blocker，且在任何write前返回。Apply失败的product report为零值，runtime trace/store仍由CLI authority输出并标记failed。 |
+| Local apply | `applyWrites`与apply tests | 所有无semantic error的accepted path，包括semantic no-op，都先在各target同目录创建temp，normalize后写入、chmod `0644`、close；全部prepare成功后再按sorted path顺序rename。Prepare失败清理temp但保留已建目录；rename失败不rollback已rename owner，仅best-effort清理剩余temp。Source没有preimage freeze/final CAS/fsync，Rust不得藉Phase 5复用改变该可观流程。 |
+| External/process boundary | neutral oracle与runtime source inspection | dry与apply都仅有3个本地provenance Git child，零Git remote、零Shopify child；snapshot不是Shopify readback，不能据此宣称Connector/Preview/Publish/Live或remote success。 |
+
+Neutral oracle补充观察：dry的4个accepted path按`config/settings_data.json`、`config/settings_schema.json`、`sections/header-group.json`、`templates/index.json`排序，7个rejected亦按snapshot path排序；apply将四个target全部物化为`0644`、保留trailing newline并移除transport header。Invalid JSON apply exit1，owner未变，product `snapshot_root`/`apply`/path arrays回到零值，runtime为failed。Unix socket作为accepted `.json` nonregular时dry exit0，该path被改为无semantic的`cannot read snapshot content` rejection。上述观察使用中性store/domain/content，未执行真实pull或任何远程操作。
+
+Dev snapshot的TDD冻结同样从可观失败开始：Rust contract首次因缺少`backfill::dev_snapshot`而编译失败；5个Python black-box首次都只得到unknown command；4个初始Go/Rust differential中Go oracle正常执行而Rust仍为unknown command。接入最小CLI后，help先转绿，其余4个black-box又因runtime capability allowlist尚未登记而失败；登记exact `dev-json-backfill`后继续以normalization edge differential发现lone surrogate replacement差异，并复用现有Go-compatible replacement primitive修正。最终focused Rust为6/6、black-box为6/6、differential为5/5，覆盖classifier、required/removed surface、dry/runtime、semantic no-op rewrite、`0644` mode、invalid zero report、snapshot/target symlink、nonregular read rejection、post-prepare target drift overwrite、temp prepare零rename、后段rename partial prefix以及invalid UTF-8、lone surrogate、U+2028/U+2029、duplicate last-wins与large integer。
+
+Dev snapshot fresh closure：`cargo fmt --check`、strict Clippy与`cargo test --all-targets --all-features -- --test-threads=1`均exit0，63个test-result suites合计989 passed/0 failed/0 ignored；Python black-box为90/90；全量Go/Rust differential为74项，72项实际通过、2项仅因隔离审计环境未提供lineage namespace按设计skip。OpenSpec 1.11/1.10/1.7 strict、Python compileall、`git diff --check`以及92个第三方package license metadata均通过且缺失license metadata为0。Count-only leak gate扫描185个新项目普通文件且未读取`.env`，原module/公司品牌/真实store domain/非中性email/strong credential pattern均为0；6个文件仅含开源协议观察所需的公开Shopify bot identity，已单独分类。最终本地code/spec review为C0/I0；没有执行真实snapshot pull、Git remote、Shopify/auth/readback/Connector/Preview/Publish/Live或任何公开动作。
+
 ## Goals / Non-Goals
 
 **Goals:**
@@ -179,17 +198,19 @@ Dry plan只允许read-only Git；显式apply只允许local working-tree mutation
 
 ### 5. Plan持有owned immutable snapshots
 
-Path decision持有canonical relative path、owner bucket/target与closed reason。Semantic plan持有base/current/candidate bytes、mode、existence、materialized result和preimage identity；公开report只投影safe summary，不输出raw敏感bytes。
+Path decision持有canonical relative path、owner bucket/target与closed reason。Cursor semantic plan持有base/current/candidate bytes、mode、existence、materialized result和preimage identity；dev snapshot plan只冻结snapshot source bytes与semantic result，不取得target identity。公开report只投影safe summary，不输出raw敏感bytes。
 
-Locale current authority必须来自同一composition materialization结果，不能由store shadow或mutable dist替代。Dry plan完成后外部文件变化不得修改prepared writes。
+Locale current authority必须来自同一composition materialization结果，不能由store shadow或mutable dist替代。Dry plan完成后外部文件变化不得修改prepared source bytes；cursor apply复验target preimage，dev snapshot apply则忠实保留无target CAS的来源行为。
 
-替代方案是apply时重读并重新规划；这会改变决策时点并允许TOCTOU重分类，拒绝。
+替代方案是apply时重读snapshot source并重新规划；这会改变决策时点并允许TOCTOU重分类，拒绝。不得把cursor的target CAS移植到dev snapshot，因为这会改变已冻结的失败残留。
 
-### 6. Apply使用全批次preflight与source-compatible local Git patch
+### 6. Cursor apply使用local Git patch；dev snapshot使用temp→rename
 
-在任何mutation前先完成所有path/semantic错误汇总、governance source check和target snapshot；执行前再次验证governance与全部preimages。随后生成同一批frozen writes的binary patch并以structured `git apply --binary --whitespace=nowarn -`执行，以保留参考实现的mode/bytes与all-or-fail边界。
+Cursor apply在任何mutation前先完成所有path/semantic错误汇总、governance source check和target snapshot；执行前再次验证governance与全部preimages。随后生成同一批frozen writes的binary patch并以structured `git apply --binary --whitespace=nowarn -`执行，以保留参考实现的mode/bytes与all-or-fail边界。
 
-不自行实现新的通用patch引擎，也不复用composition replacement transaction改变source行为。Apply之后只报告actual local facts；Git status/write-path gate仍需单独冻结。
+Dev snapshot apply同样先收集全部semantic blocker，但对所有可写path先在target同目录创建`0600` temp，写入冻结的normalized bytes、chmod `0644`并close；全部temp准备成功后才按sorted path顺序rename。它不执行target CAS、fsync或rollback：temp prepare失败时零rename并best-effort清理temp，后段rename失败时保留已完成的owner前缀并清理剩余temp。
+
+Cursor不自行实现新的通用patch引擎；dev snapshot也不复用composition replacement transaction改变来源行为。Apply之后只报告actual local facts；cursor的Git status/write-path gate仍需单独冻结。
 
 ### 7. Runtime report是唯一evidence artifact
 
@@ -207,7 +228,7 @@ Fake不得枚举parent环境、调用网络或读取认证。Differential normal
 - [参考实现依赖commit author/merge identity，可能包含公司或账号数据] → 新fixture只生成中性author与Shopify-generic bot identity；report不持久化author/email，leak scan只输出count。
 - [JSON semantic merge或NUL/path排序可能存在参考缺陷] → 先冻结bytes/ordering与三层证据；发现冲突时隔离subslice，不顺手修复。
 - [plain path/preimage检查可能存在TOCTOU与symlink窗口] → 忠实记录source安全语义及Cannot Claim；只有独立hardening change可改变行为。
-- [本地apply仍会修改用户source worktree] → 仅显式`--apply`启用，默认dry-run；全批次preflight、final preimage复验、功能worktree和Git diff提供可恢复边界，绝不自动commit/push。
+- [本地apply仍会修改用户source worktree] → 仅显式`--apply`启用，默认dry-run；cursor通过全批次preflight、final preimage复验、功能worktree和Git diff提供可恢复边界。Dev snapshot只保证temp准备阶段零rename，后段rename失败可能留下已完成前缀且不得宣称rollback；两者都绝不自动commit/push。
 - [第三方依赖或源码权利不因clean-room重写自动清除] → 不复制源码；dependency metadata、版权、LICENSE、脱敏与public release继续作为独立发布前审查门。
 
 ## Migration Plan

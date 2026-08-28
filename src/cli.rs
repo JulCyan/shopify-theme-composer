@@ -7,6 +7,7 @@ use clap::{
     error::{ContextKind, ContextValue, ErrorKind},
 };
 
+use crate::backfill::dev_snapshot::{render_dev_snapshot_human, run_dev_snapshot_arguments};
 use crate::backfill::{render_backfill_human, run_backfill_arguments};
 use crate::composition::materialize::{MaterializationError, MaterializationOutcome, materialize};
 use crate::composition::plan::{
@@ -51,6 +52,8 @@ enum CompositionCommand {
     DeployLineageMerge,
     /// Plan local JSON backfill from an operational commit window.
     BackfillPlan,
+    /// Plan local JSON backfill from a development snapshot.
+    DevJsonBackfillPlan,
 }
 
 #[cfg(test)]
@@ -65,6 +68,9 @@ impl CompositionCommand {
             }
             Self::BackfillPlan => {
                 unreachable!("backfill command does not use composition CLI dispatch")
+            }
+            Self::DevJsonBackfillPlan => {
+                unreachable!("dev snapshot backfill does not use composition CLI dispatch")
             }
         }
     }
@@ -119,6 +125,13 @@ where
     {
         let backfill_arguments = arguments.iter().skip(2).cloned().collect::<Vec<_>>();
         return run_backfill(backfill_arguments, stdout, stderr);
+    }
+    if arguments
+        .get(1)
+        .is_some_and(|argument| argument == "dev-json-backfill-plan")
+    {
+        let snapshot_arguments = arguments.iter().skip(2).cloned().collect::<Vec<_>>();
+        return run_dev_snapshot(snapshot_arguments, stdout, stderr);
     }
     if arguments
         .get(1)
@@ -206,7 +219,8 @@ where
         CompositionCommand::Deploy
         | CompositionCommand::DeployPlan
         | CompositionCommand::DeployLineageMerge
-        | CompositionCommand::BackfillPlan => {
+        | CompositionCommand::BackfillPlan
+        | CompositionCommand::DevJsonBackfillPlan => {
             let _ = writeln!(
                 stderr,
                 "error: deploy-family command dispatch is unavailable"
@@ -214,6 +228,45 @@ where
             1
         }
     }
+}
+
+fn run_dev_snapshot(
+    arguments: Vec<OsString>,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> i32 {
+    match run_dev_snapshot_arguments(arguments) {
+        Ok(output) => {
+            let rendered = if output.json_requested {
+                output.machine_json.clone()
+            } else {
+                render_dev_snapshot_human(&output)
+            };
+            if let Err(error) = stdout
+                .write_all(rendered.as_bytes())
+                .and_then(|()| stdout.flush())
+            {
+                let _ = writeln!(stderr, "error: dev-snapshot-output-failed: {error}");
+                return 1;
+            }
+            if let Some(error) = output.result_error {
+                let _ = writeln!(stderr, "error: {error}");
+                return error.exit_code().filter(|code| *code > 0).unwrap_or(1);
+            }
+            0
+        }
+        Err(error) if error.to_string() == "flag: help requested" => dev_snapshot_help(stderr),
+        Err(error) => {
+            let _ = writeln!(stderr, "error: {error}");
+            error.exit_code().filter(|code| *code > 0).unwrap_or(1)
+        }
+    }
+}
+
+fn dev_snapshot_help(stderr: &mut impl Write) -> i32 {
+    let help = "error: flag: help requested\nUsage: shopify-theme-composer dev-json-backfill-plan [OPTIONS]\n\nOptions:\n  --store <STORE>\n  --root <ROOT>\n  --snapshot <SNAPSHOT>\n  --run-id <RUN_ID>\n  --apply\n  --json\n";
+    let _ = stderr.write_all(help.as_bytes());
+    1
 }
 
 fn run_backfill(arguments: Vec<OsString>, stdout: &mut impl Write, stderr: &mut impl Write) -> i32 {
