@@ -233,6 +233,67 @@ class DevSnapshotBackfillCliBlackBoxTests(unittest.TestCase):
         self.assertIn("cannot apply", failure.stderr)
         self.assertNotIn("dev JSON backfill plan", failure.stdout)
 
+    def test_product_and_runtime_claim_domains_follow_actual_source_prelude(self) -> None:
+        snapshot = self.sandbox.seed_standard_snapshot("claims")
+        unavailable = self.sandbox.run_plan(
+            composer_binary(),
+            "claims-unavailable",
+            snapshot=snapshot,
+            extra_environment={
+                "BACKFILL_FAKE_GIT_FAIL_MATCH": "rev-parse",
+                "BACKFILL_FAKE_GIT_FAIL_CODE": "23",
+            },
+        )
+        self.assertEqual(unavailable.returncode, 0, unavailable.stderr)
+        report = json.loads(unavailable.stdout)
+        self.assertEqual(
+            report["cannot_claim"],
+            [
+                "Shopify theme pull was not executed by this command",
+                "Connected deploy branch is not updated",
+                "Live theme is not changed",
+                "PageFly/app-owned JSON is not automatically backfilled",
+                "all configured store rollouts have not been completed",
+            ],
+        )
+        unavailable_manifest = json.loads(
+            (
+                self.root
+                / ".runtime/dev-json-backfill/alpha-store/claims-unavailable/run-manifest.json"
+            ).read_bytes()
+        )
+        self.assertEqual(
+            unavailable_manifest["cannot_claim"],
+            [
+                "Shopify remote state was not read back by this local run",
+                "source commit unavailable because the project root is not a Git worktree",
+                "source worktree was dirty when the runtime run began",
+                "source HEAD was detached when the runtime run began",
+            ],
+        )
+        self.assertFalse(unavailable_manifest["remote_write"])
+
+        (self.root / "neutral-untracked.txt").write_text("dirty\n", encoding="utf-8")
+        self.sandbox.git("checkout", "--detach")
+        observed = self.sandbox.run_plan(
+            composer_binary(), "claims-observed", snapshot=snapshot
+        )
+        self.assertEqual(observed.returncode, 0, observed.stderr)
+        observed_manifest = json.loads(
+            (
+                self.root
+                / ".runtime/dev-json-backfill/alpha-store/claims-observed/run-manifest.json"
+            ).read_bytes()
+        )
+        self.assertEqual(
+            observed_manifest["cannot_claim"],
+            [
+                "Shopify remote state was not read back by this local run",
+                "source worktree was dirty when the runtime run began",
+                "source HEAD was detached when the runtime run began",
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

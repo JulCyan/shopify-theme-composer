@@ -29,6 +29,8 @@
 | `internal/shopifyjson/json_test.go` | `90b077c35d4d70f86846e186bceb8353d84df46f236c41784ee2fcce185c56cf` |
 | `internal/shopifyjson/reconcile.go` | `3b29652bc58799c852d1b1face29c3d2457842beff3b910dea9d4a5a5588d47b` |
 | `internal/overlay/materialize.go` | `0d00c30f4b2f22557ef55ca6a193cd99d9ad582bca76ec850654d8ea1066a3de` |
+| `internal/runartifact/runartifact.go` | `03acae848ea6dbca1a39ea03b78fa7ce7795837570de616444c549cc5f4dc8f1` |
+| `internal/runartifact/runartifact_test.go` | `5900e5680b984d5bbc3487cf7f99fdb3f1ddf3d70561ee602760d993e175a1f6` |
 
 首个typed-model/path-owner slice的requirement traceability为：
 
@@ -146,6 +148,27 @@ Neutral oracle补充观察：dry的4个accepted path按`config/settings_data.jso
 Dev snapshot的TDD冻结同样从可观失败开始：Rust contract首次因缺少`backfill::dev_snapshot`而编译失败；5个Python black-box首次都只得到unknown command；4个初始Go/Rust differential中Go oracle正常执行而Rust仍为unknown command。接入最小CLI后，help先转绿，其余4个black-box又因runtime capability allowlist尚未登记而失败；登记exact `dev-json-backfill`后继续以normalization edge differential发现lone surrogate replacement差异，并复用现有Go-compatible replacement primitive修正。最终focused Rust为6/6、black-box为6/6、differential为5/5，覆盖classifier、required/removed surface、dry/runtime、semantic no-op rewrite、`0644` mode、invalid zero report、snapshot/target symlink、nonregular read rejection、post-prepare target drift overwrite、temp prepare零rename、后段rename partial prefix以及invalid UTF-8、lone surrogate、U+2028/U+2029、duplicate last-wins与large integer。
 
 Dev snapshot fresh closure：`cargo fmt --check`、strict Clippy与`cargo test --all-targets --all-features -- --test-threads=1`均exit0，63个test-result suites合计989 passed/0 failed/0 ignored；Python black-box为90/90；全量Go/Rust differential为74项，72项实际通过、2项仅因隔离审计环境未提供lineage namespace按设计skip。OpenSpec 1.11/1.10/1.7 strict、Python compileall、`git diff --check`以及92个第三方package license metadata均通过且缺失license metadata为0。Count-only leak gate扫描185个新项目普通文件且未读取`.env`，原module/公司品牌/真实store domain/非中性email/strong credential pattern均为0；6个文件仅含开源协议观察所需的公开Shopify bot identity，已单独分类。最终本地code/spec review为C0/I0；没有执行真实snapshot pull、Git remote、Shopify/auth/readback/Connector/Preview/Publish/Live或任何公开动作。
+
+Evidence closure的JIT audit继续复用已登记的`cmd/shopify-theme/main.go`、`internal/backfillplan/backfillplan.go`与`internal/devbackfill/devbackfill.go`，并只追加读取`internal/runartifact/runartifact.go`及直接tests；两者SHA-256已登记在首轮表中。必要范围限定为`beginRuntime`、`finishRuntime`、`Run.Finish`/`Load`/manifest parity/artifact validation、cursor detached-worktree cleanup和dev temp cleanup；未审计其它命令的evidence-finalize、业务report或远程流程。
+
+Evidence closure requirement traceability为：
+
+| Contract | Source/test/oracle evidence | Frozen boundary |
+|---|---|---|
+| 产品report与runtime manifest是两个claim域 | `backfillplan.Prepare`、`devbackfill.Create`固定report vectors；`beginRuntime`按source prelude形成runtime vector；source-unavailable neutral oracle | report不追加dirty/detached/path/cleanup claim；runtime只按remote-unreadback→source-unavailable→dirty→detached记录实际来源事实，不能把二者合并成同一vector |
+| first occurrence与consumer validation | `runartifact.Run.Finish`的`uniqueStrings`、`Load`、`ValidateManifestParity`、`ValidateArtifacts`及直接tests | runtime claim先trim、drop empty、按first occurrence去重；consumer显式重验terminal identity、manifest bytes、registered report hash/size与`remote_write=false`，不新增第二个evidence CLI |
+| normal teardown与cleanup residue | `backfillplan.buildBinaryPatch`/`closeDetachedWorktree`、`devbackfill.applyWrites`及apply tests；neutral cleanup-failure oracle | normal cursor apply reaps每个fake direct child并移除private transaction；cleanup child失败保留一个worktree residue且owner未apply。Dev temp成功/失败按Phase 6冻结语义清理；patch只经child stdin传递，不生成额外patch file |
+| raw child output hard boundary | `backfillplan.runGitBytesInput`静态source与cleanup-failure oracle确认source把失败CombinedOutput拼入error | 用户凭据边界优先：Rust保留process category、positive exit、operation context与recovery action，但不把raw stdout/stderr或其digest写入error/report/runtime/user output；differential显式断言该窄差异，不归一其它字段或残留 |
+
+本轮修正了一个pre-audit OpenSpec假设：path/preimage/cleanup失败在source中是terminal error与filesystem residue，不会追加到产品report或runtime Cannot Claim。把它们改写成新claim会改变机器JSON合同，故已从requirement/tasks移除；这与Phase 6修正dev target CAS一样，是planned assumption校正，不是source/test/oracle冲突。
+
+Evidence closure的TDD/characterization从三个独立观察面闭合：Rust consumer tests验证固定产品vector、runtime first-occurrence reducer与artifact/manifest二次校验；Python black-box证明normal cursor apply回收全部直接fake child且不留transaction/temp，并冻结cleanup failure的单一worktree残留；Go/Rust differential证明除raw child output hard boundary外，report、runtime safe fields、Git event order、exit与filesystem residue一致。Raw sentinel在冻结Go oracle的error/manifest中可观察，而Rust输出计数为0；这是用户凭据边界优先的已记录窄安全差异，不被归一成来源一致。
+
+Fresh closure全部exit0：`cargo fmt --check`、strict Clippy和单线程全量Cargo tests通过，Cargo枚举的991个父测试全部通过；Python black-box为93/93；Go/Rust differential共76项，其中74项实际通过、2项因隔离审计环境没有lineage namespace按设计skip；Python compileall通过。OpenSpec 1.11/1.10/1.7 strict均通过，offline inventory记录92个第三方package且license metadata缺失0，`git diff --check`通过。归档后的count-only gate扫描187个普通文件且未读取`.env`，原module/公司品牌/真实store domain/非中性email/strong credential pattern均为0；7个文件只含开源协议观察所需的公开Shopify bot identity并单独分类。独立本地code/spec review为C0/I0。
+
+本change没有未决backfill source/test/oracle冲突。三个与本change无依赖的deploy subslice仍隔离在各自change中：Theme Check空列表`null`/`[]`、after-identity child failure的exit/evidence投影、以及post-push remote mismatch的结构化SHA；它们不会被本次archive同步。没有执行真实Git remote、Shopify/auth/readback、Connector、Preview、Publish、Live、public repository/release、LICENSE选择或package publication，这些均保持`Cannot Claim`并继续作为独立授权门。
+
+OpenSpec 1.11.0原生archive已将本change归档为`2026-08-28-freeze-backfill-orchestration`，同步current `backfill-orchestration` spec并新增8条requirements；归档后OpenSpec 1.11/1.10/1.7 `validate --all --strict`均为4/4通过。
 
 ## Goals / Non-Goals
 

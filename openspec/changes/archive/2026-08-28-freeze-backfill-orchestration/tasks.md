@@ -59,10 +59,10 @@
 
 ## 7. Evidence closure、teardown与完整验证
 
-- [ ] 7.1 先写RED report/runtime reducer tests覆盖dry/apply/failure、Cannot Claim exact order/first occurrence、conditional Git/runtime/path/preimage/cleanup limitations、remote_write=false、no raw/digest/author/email与zero Connector/Preview/Publish/Live claims。
-- [ ] 7.2 最小实现closed evidence projection与runtime consumer validation；report writer从typed authority重建，不序列化runner memory或未验证child output。
-- [ ] 7.3 Python teardown证明fake direct children reaped、temp files/patch inputs按source cleanup语义处理、normal path无残留；cleanup failure的未证明范围写入Cannot Claim而不伪装成功。
-- [ ] 7.4 Fresh运行`cargo fmt --check`、strict Clippy、`cargo test --all-targets --all-features -- --test-threads=1`、全部Python black-box、全部Go/Rust differential、Python compileall与offline dependency/license metadata inventory，记录实际pass/fail/skip。
-- [ ] 7.5 Fresh运行OpenSpec current/1.10/1.7 strict、`git diff --check`和count-only brand/module/store/account/credential leak scan；扫描不读取`.env`且只输出计数。
-- [ ] 7.6 独立code/spec review达到C0/I0，列明未决source冲突与真实Git remote/Shopify/auth/Connector/Preview/Publish/Live/public release/LICENSE仍为`Cannot Claim`。
-- [ ] 7.7 仅在全部requirements实现验证且未决冲突不影响archive时执行OpenSpec native sync/archive/validate all并创建本地commit；不push、不merge、不创建PR/remote repository、不公开、不选择LICENSE或发布package。
+- [x] 7.1 先写RED/characterization report-runtime tests覆盖dry/apply/failure、产品固定Cannot Claim、runtime source claims exact order/first occurrence、remote_write=false、no raw child output/patch digest/author/email与zero Connector/Preview/Publish/Live claims。
+- [x] 7.2 复用现有typed report writer与`Run::load`/manifest parity/artifact hash-size/terminal identity验证闭合evidence consumer；不新增source不存在的report字段、Cannot Claim或第二个evidence命令。
+- [x] 7.3 Python teardown证明fake direct children reaped、temp files与in-memory patch input按source cleanup语义处理、normal path无残留；cleanup failure只保留safe terminal error与实际residue，不伪装rollback或追加来源没有声明的Cannot Claim。
+- [x] 7.4 Fresh运行`cargo fmt --check`、strict Clippy、`cargo test --all-targets --all-features -- --test-threads=1`、全部Python black-box、全部Go/Rust differential、Python compileall与offline dependency/license metadata inventory，记录实际pass/fail/skip。
+- [x] 7.5 Fresh运行OpenSpec current/1.10/1.7 strict、`git diff --check`和count-only brand/module/store/account/credential leak scan；扫描不读取`.env`且只输出计数。
+- [x] 7.6 独立code/spec review达到C0/I0，列明未决source冲突与真实Git remote/Shopify/auth/Connector/Preview/Publish/Live/public release/LICENSE仍为`Cannot Claim`。
+- [x] 7.7 仅在全部requirements实现验证且未决冲突不影响archive时执行OpenSpec native sync/archive/validate all并创建本地commit；不push、不merge、不创建PR/remote repository、不公开、不选择LICENSE或发布package。

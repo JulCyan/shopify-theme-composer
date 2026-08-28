@@ -63,6 +63,7 @@ class DevSnapshotSandbox(BackfillSandbox):
         snapshot: Path | None = None,
         apply: bool = False,
         json_output: bool = True,
+        extra_environment: dict[str, str] | None = None,
     ):
         snapshot = self.snapshot_root() if snapshot is None else snapshot
         arguments = [
@@ -80,4 +81,6 @@ class DevSnapshotSandbox(BackfillSandbox):
             arguments.append("--apply")
         if json_output:
             arguments.append("--json")
-        return self.run_cli(binary, *arguments)
+        return self.run_cli(
+            binary, *arguments, extra_environment=extra_environment
+        )

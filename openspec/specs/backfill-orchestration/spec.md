@@ -1,8 +1,9 @@
-## Purpose
+# backfill-orchestration Specification
 
+## Purpose
 定义 Shopify Theme Composer 如何把经过来源与范围确认的 deploy-side 或本地 snapshot JSON 变化规划回 source owners，并以默认 dry-run、local-only apply、结构化 evidence 和确定性安全门完成可审计的反向同步。
 
-## ADDED Requirements
+## Requirements
 
 ### Requirement: 唯一 backfill CLI surface 与解析顺序
 系统 SHALL 在唯一 `shopify-theme-composer` binary 中提供 `backfill-plan`；该命令只公开 `--store`、`--root`、`--deploy-ref`、`--cursor`、`--run-id`、`--apply` 与 `--json`，默认 root=`.`、apply=false、json=false。`--store`、`--deploy-ref` 与 `--cursor` 按此顺序要求 raw nonempty；retired `--evidence-out`、removed `--base-ref`、legacy alias 与第二 binary MUST NOT 存在。
@@ -156,12 +157,22 @@
 - **THEN** 系统使用冻结snapshot bytes且不执行target preimage CAS；temp prepare失败时owner零rename并best-effort清理temp，后续rename失败时保留已完成的owner前缀且不伪造rollback。Runtime MUST标记failed且不得宣称remote success
 
 ### Requirement: evidence与Cannot Claim不越过本地边界
-系统 SHALL为每个成功创建的backfill runtime记录来源、window、decision、semantic result、apply事实与closed Cannot Claim vector。任何report MUST明确 automation未push/未创建PR、cursor未推进、deploy branch未更新、Live theme未改变、范围外remote变化未处理以及全部配置store rollout未完成；条件限制只按实际attempt追加并保持first occurrence order。
+系统 SHALL为每个成功创建的backfill runtime记录来源、window、decision、semantic result、apply事实与closed evidence。产品report MUST保持固定的local/remote否定事实：automation未push/未创建PR、cursor未推进、deploy branch未更新、Live theme未改变、范围外remote变化未处理以及全部配置store rollout未完成。Runtime manifest的Cannot Claim是独立来源事实域，只记录remote未readback，以及实际观察到的source unavailable、dirty或detached，并按first occurrence去重；path/preimage/cleanup失败只进入terminal error与实际filesystem residue，不得被重写成来源没有声明的新Cannot Claim或虚构rollback。
 
 #### Scenario: dry与apply共享remote否定事实
 - **GIVEN** dry plan或successful local apply
 - **WHEN** report和manifest finalization完成
-- **THEN** 两者均保持`remote_write=false`和相同remote否定事实；apply只把本地written/no-op事实升级，不产生Connector、Preview、Publish或Live claim
+- **THEN** 产品report保持同一固定否定vector且report与runtime均为`remote_write=false`；runtime manifest另按实际source prelude记录自己的Cannot Claim。Apply只把本地written/no-op事实升级，不产生Connector、Preview、Publish或Live claim
+
+#### Scenario: runtime来源限制与产品限制不混域
+- **GIVEN** runtime在clean、dirty、detached或source unavailable项目开始，或调用者给出重复/空白的runtime claim
+- **WHEN** runtime终结并由consumer重读manifest与registered report artifact
+- **THEN** runtime claims按remote-unreadback→source-unavailable→dirty→detached的实际观察顺序出现并以trim后first occurrence去重；产品report仍保持自己的固定vector。Consumer必须重验manifest parity、artifact hash/size、terminal status、capability/store/run-id与`remote_write=false`
+
+#### Scenario: apply与cleanup失败只报告实际残留
+- **GIVEN** cursor target preimage失败、local `git apply`失败、detached worktree cleanup失败，或dev snapshot后段rename失败
+- **WHEN** runtime finalization完成
+- **THEN** report不得宣称remote success、rollback或cleanup complete；runtime标记failed并保留safe error category/action，filesystem保留来源实际残留。Raw child output、patch bytes/digest、commit author/email不得进入report、manifest error或用户输出
 
 #### Scenario: fake process不能升级真实证据
 - **GIVEN** tests通过temporary PATH fake Git或冻结Go oracle运行

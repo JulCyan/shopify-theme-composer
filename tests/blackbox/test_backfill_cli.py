@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 import unittest
@@ -320,6 +321,80 @@ class BackfillCliBlackBoxTests(unittest.TestCase):
         self.assertFalse(self.shopify_log.exists())
         for event in events:
             self.assertFalse({"fetch", "pull", "push", "remote"}.intersection(event["argv"]))
+
+    def test_successful_apply_reaps_fake_children_and_leaves_no_transaction_or_temp(self) -> None:
+        cursor, deploy = self.seed_operational_history()
+        pid_log = self.root.parent / "direct-child-pids.txt"
+        completed = self.run_apply(
+            cursor,
+            deploy,
+            "apply-teardown",
+            extra_environment={"BACKFILL_FAKE_GIT_PID_LOG": str(pid_log)},
+        )
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        pids = [int(value) for value in pid_log.read_text(encoding="utf-8").splitlines()]
+        self.assertGreater(len(pids), 0)
+        for pid in pids:
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+        self.assertEqual(
+            list(self.root.parent.glob(".project-backfill-transaction-*")), []
+        )
+        self.assertEqual(list(self.root.rglob(".*.tmp-*")), [])
+        self.assertFalse(self.shopify_log.exists())
+
+    def test_worktree_cleanup_failure_retains_only_actual_residue_and_safe_error(self) -> None:
+        cursor, deploy = self.seed_operational_history()
+        raw_sentinel = "untrusted-cleanup-output-sentinel"
+        completed = self.run_apply(
+            cursor,
+            deploy,
+            "cleanup-failure",
+            extra_environment={
+                "BACKFILL_FAKE_GIT_FAIL_MATCH": "remove",
+                "BACKFILL_FAKE_GIT_FAIL_CODE": "23",
+                "BACKFILL_FAKE_GIT_FAIL_OUTPUT": raw_sentinel,
+            },
+        )
+
+        self.assertEqual(completed.returncode, 23)
+        self.assertIn("cleanup failed", completed.stderr)
+        self.assertNotIn(raw_sentinel, completed.stderr)
+        self.assertNotIn(raw_sentinel, completed.stdout)
+        report = json.loads(completed.stdout)
+        self.assertEqual(
+            report["cannot_claim"],
+            [
+                "Backfill automation does not push or open a PR",
+                "Backfill cursor is not advanced",
+                "Deploy branch is not updated",
+                "Live theme is not changed",
+                "Remote theme changes outside the declared commit range are not processed",
+                "all configured store rollouts have not been completed",
+            ],
+        )
+        manifest = json.loads(
+            (self.root / report["run_root"] / "run-manifest.json").read_bytes()
+        )
+        self.assertEqual(manifest["status"], "failed")
+        self.assertEqual(
+            manifest["cannot_claim"],
+            ["Shopify remote state was not read back by this local run"],
+        )
+        self.assertIn("cleanup failed", manifest["error"])
+        self.assertNotIn(raw_sentinel, manifest["error"])
+        self.assertNotIn("stdin_sha256", completed.stdout)
+        self.assertNotIn("stdin_sha256", json.dumps(manifest))
+        self.assertNotIn("synthetic successful Git diagnostic", manifest["error"])
+        retained = list(self.root.parent.glob(".project-backfill-transaction-*"))
+        self.assertEqual(len(retained), 1)
+        self.assertTrue((retained[0] / "worktree").is_dir())
+        self.assertFalse(
+            (self.root / "stores/alpha-store/templates/index.json").exists()
+        )
+        self.assertFalse(any("apply" in event["argv"] for event in self.git_events()))
+        self.assertFalse(self.shopify_log.exists())
 
     def test_apply_noop_builds_and_cleans_private_trees_without_git_apply(self) -> None:
         cursor, deploy = self.sandbox.seed_noop_operational_history()

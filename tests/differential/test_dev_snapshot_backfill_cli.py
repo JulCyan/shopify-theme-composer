@@ -225,6 +225,39 @@ class DevSnapshotBackfillCliDifferentialTests(unittest.TestCase):
         self.assertEqual(normalized.count(b"\xef\xbf\xbd"), 3)
         self.assertEqual(rust_target.stat().st_mode & 0o777, 0o644)
 
+    def test_runtime_source_unavailable_claim_domains_match(self) -> None:
+        rust_snapshot = self.rust.seed_standard_snapshot("claims")
+        reference_snapshot = self.reference.seed_standard_snapshot("claims")
+        environment = {
+            "BACKFILL_FAKE_GIT_FAIL_MATCH": "rev-parse",
+            "BACKFILL_FAKE_GIT_FAIL_CODE": "23",
+        }
+        rust = self.rust.run_plan(
+            composer_binary(),
+            "claims-diff",
+            snapshot=rust_snapshot,
+            extra_environment=environment,
+        )
+        reference = self.reference.run_plan(
+            self.oracle,
+            "claims-diff",
+            snapshot=reference_snapshot,
+            extra_environment=environment,
+        )
+        self.assertEqual(rust.returncode, 0, rust.stderr)
+        self.assertEqual(reference.returncode, 0, reference.stderr)
+        self.assertEqual(
+            normalize_report(json.loads(rust.stdout), self.rust.root, rust_side=True),
+            normalize_report(
+                json.loads(reference.stdout), self.reference.root, rust_side=False
+            ),
+        )
+        _, rust_manifest = load_runtime(self, self.rust, "claims-diff")
+        _, reference_manifest = load_runtime(
+            self, self.reference, "claims-diff"
+        )
+        self.assertEqual(rust_manifest, reference_manifest)
+
 
 def normalize_report(
     report: dict[str, object], root: Path, *, rust_side: bool

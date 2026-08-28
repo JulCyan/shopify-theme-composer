@@ -560,6 +560,86 @@ class BackfillCliDifferentialTests(unittest.TestCase):
             ).read_bytes(),
         )
 
+    def test_private_worktree_cleanup_failure_residue_and_evidence_match(self) -> None:
+        run_id = "backfill-cli-cleanup-failure-differential"
+        raw_sentinel = "untrusted-cleanup-output-sentinel"
+        failure = {
+            "BACKFILL_FAKE_GIT_FAIL_MATCH": "remove",
+            "BACKFILL_FAKE_GIT_FAIL_CODE": "23",
+            "BACKFILL_FAKE_GIT_FAIL_OUTPUT": raw_sentinel,
+        }
+        rust = self.run_apply(
+            self.rust,
+            composer_binary(),
+            run_id,
+            extra_environment=failure,
+        )
+        reference = self.run_apply(
+            self.reference,
+            self.oracle,
+            run_id,
+            extra_environment=failure,
+        )
+
+        self.assertEqual(rust.returncode, 23)
+        self.assertEqual(reference.returncode, 23)
+        self.assertIn("cleanup failed", rust.stderr)
+        self.assertIn("cleanup failed", reference.stderr)
+        self.assertNotIn(raw_sentinel, rust.stderr)
+        self.assertNotIn(raw_sentinel, rust.stdout)
+        self.assertIn(raw_sentinel, reference.stderr)
+        self.assertEqual(
+            normalize_report(json.loads(rust.stdout), rust_side=True),
+            normalize_report(json.loads(reference.stdout), rust_side=False),
+        )
+        rust_report, rust_manifest = load_and_validate_runtime(
+            self,
+            self.rust,
+            run_id,
+            expected_error="cleanup failed",
+        )
+        reference_report, reference_manifest = load_and_validate_runtime(
+            self,
+            self.reference,
+            run_id,
+            expected_error="cleanup failed",
+        )
+        self.assertEqual(
+            normalize_report(rust_report, rust_side=True),
+            normalize_report(reference_report, rust_side=False),
+        )
+        self.assertEqual(rust_manifest, reference_manifest)
+        rust_manifest_raw = (
+            self.rust.root
+            / ".runtime/backfill-plan/alpha-store"
+            / run_id
+            / "run-manifest.json"
+        ).read_text(encoding="utf-8")
+        reference_manifest_raw = (
+            self.reference.root
+            / ".runtime/backfill-plan/alpha-store"
+            / run_id
+            / "run-manifest.json"
+        ).read_text(encoding="utf-8")
+        self.assertNotIn(raw_sentinel, rust_manifest_raw)
+        self.assertIn(raw_sentinel, reference_manifest_raw)
+        self.assertEqual(
+            normalize_git_events(self.rust.git_events(), self.rust.root),
+            normalize_git_events(self.reference.git_events(), self.reference.root),
+        )
+        for sandbox in (self.rust, self.reference):
+            retained = list(
+                sandbox.root.parent.glob(".project-backfill-transaction-*")
+            )
+            self.assertEqual(len(retained), 1)
+            self.assertTrue((retained[0] / "worktree").is_dir())
+            self.assertFalse(
+                (sandbox.root / "stores/alpha-store/templates/index.json").exists()
+            )
+            self.assertFalse(
+                any("apply" in event["argv"] for event in sandbox.git_events())
+            )
+
     def test_deferred_locale_skips_frozen_materialization_and_post_gate_in_both(self) -> None:
         rust = BackfillSandbox()
         reference = BackfillSandbox()
