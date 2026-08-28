@@ -22,6 +22,7 @@ use super::options::{
 use super::orchestrate::{DeployError, display_error, finalize_machine_output};
 use super::runtime::{Run, replace_lone_surrogate_escapes};
 use super::source::{BeginRunOptions, begin_runtime, with_runtime_path_limitation};
+use super::sync::SyncProcessContext;
 use super::unicode15::{equal_fold_ascii_key, is_space, trim_space};
 
 pub const STAGE: &str = "Shopify Theme Composer deploy lineage";
@@ -850,6 +851,7 @@ struct GitCall {
     environment: Vec<OsString>,
     stdin: Option<Vec<u8>>,
     family: GitFamily,
+    context: Option<SyncProcessContext>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -875,6 +877,14 @@ impl GitProcessError {
             captured_output,
         }
     }
+
+    fn cancelled() -> Self {
+        Self {
+            context: "Git process cancelled",
+            exit_code: None,
+            captured_output: Vec::new(),
+        }
+    }
 }
 
 impl fmt::Display for GitProcessError {
@@ -895,6 +905,13 @@ struct SystemGitRunner;
 
 impl GitRunner for SystemGitRunner {
     fn run(&mut self, call: GitCall) -> Result<Vec<u8>, GitProcessError> {
+        if call
+            .context
+            .as_ref()
+            .is_some_and(SyncProcessContext::is_cancelled)
+        {
+            return Err(GitProcessError::cancelled());
+        }
         let mut command = Command::new("git");
         command.arg("-C").arg(&call.root).args(&call.arguments);
         command.env_clear();
@@ -910,6 +927,9 @@ impl GitRunner for SystemGitRunner {
         }
         match call.family {
             GitFamily::Output => {
+                if let Some(context) = call.context.as_ref() {
+                    return run_system_git_output_with_context(command, call.stdin, context, false);
+                }
                 command.stdout(Stdio::piped()).stderr(Stdio::piped());
                 let mut child = command.spawn().map_err(|_| GitProcessError::start())?;
                 let stdin_writer = start_stdin_writer(&mut child, call.stdin)?;
@@ -925,7 +945,73 @@ impl GitRunner for SystemGitRunner {
                     Err(GitProcessError::exit(output.status.code(), captured))
                 }
             }
-            GitFamily::CombinedOutput => run_system_git_combined(command, call.stdin),
+            GitFamily::CombinedOutput => {
+                run_system_git_combined(command, call.stdin, call.context.as_ref())
+            }
+        }
+    }
+}
+
+fn run_system_git_output_with_context(
+    mut command: Command,
+    input: Option<Vec<u8>>,
+    context: &SyncProcessContext,
+    include_stderr_on_success: bool,
+) -> Result<Vec<u8>, GitProcessError> {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|_| GitProcessError::start())?;
+    let stdin_writer = start_stdin_writer(&mut child, input)?;
+    let mut stdout = child.stdout.take().ok_or_else(GitProcessError::start)?;
+    let mut stderr = child.stderr.take().ok_or_else(GitProcessError::start)?;
+    let stdout_reader = std::thread::spawn(move || {
+        let mut captured = Vec::new();
+        stdout.read_to_end(&mut captured).map(|_| captured)
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut captured = Vec::new();
+        stderr.read_to_end(&mut captured).map(|_| captured)
+    });
+    let status = wait_system_git_child(&mut child, context);
+    let stdin_result = finish_stdin_writer(stdin_writer);
+    let stdout = finish_capture_reader(stdout_reader);
+    let stderr = finish_capture_reader(stderr_reader);
+    let status = status?;
+    stdin_result?;
+    let mut captured = stdout?;
+    let stderr = stderr?;
+    if include_stderr_on_success || !status.success() {
+        captured.extend_from_slice(&stderr);
+    }
+    if status.success() {
+        Ok(captured)
+    } else {
+        Err(GitProcessError::exit(status.code(), captured))
+    }
+}
+
+fn finish_capture_reader(
+    reader: std::thread::JoinHandle<std::io::Result<Vec<u8>>>,
+) -> Result<Vec<u8>, GitProcessError> {
+    reader
+        .join()
+        .map_err(|_| GitProcessError::start())?
+        .map_err(|_| GitProcessError::start())
+}
+
+fn wait_system_git_child(
+    child: &mut std::process::Child,
+    context: &SyncProcessContext,
+) -> Result<std::process::ExitStatus, GitProcessError> {
+    loop {
+        if context.is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(GitProcessError::cancelled());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Err(_) => return Err(GitProcessError::start()),
         }
     }
 }
@@ -957,6 +1043,7 @@ fn finish_stdin_writer(writer: StdinWriter) -> Result<(), GitProcessError> {
 fn run_system_git_combined(
     mut command: Command,
     input: Option<Vec<u8>>,
+    context: Option<&SyncProcessContext>,
 ) -> Result<Vec<u8>, GitProcessError> {
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
@@ -977,12 +1064,17 @@ fn run_system_git_combined(
         let mut captured = Vec::new();
         reader.read_to_end(&mut captured).map(|_| captured)
     });
-    let status = child.wait().map_err(|_| GitProcessError::start())?;
-    finish_stdin_writer(stdin_writer)?;
+    let status = match context {
+        Some(context) => wait_system_git_child(&mut child, context),
+        None => child.wait().map_err(|_| GitProcessError::start()),
+    };
+    let stdin_result = finish_stdin_writer(stdin_writer);
     let captured = reader
         .join()
         .map_err(|_| GitProcessError::start())?
         .map_err(|_| GitProcessError::start())?;
+    let status = status?;
+    stdin_result?;
     if status.success() {
         Ok(captured)
     } else {
@@ -994,7 +1086,11 @@ fn run_system_git_combined(
 fn run_system_git_combined(
     mut command: Command,
     input: Option<Vec<u8>>,
+    context: Option<&SyncProcessContext>,
 ) -> Result<Vec<u8>, GitProcessError> {
+    if let Some(context) = context {
+        return run_system_git_output_with_context(command, input, context, true);
+    }
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = command.spawn().map_err(|_| GitProcessError::start())?;
     let stdin_writer = start_stdin_writer(&mut child, input)?;
@@ -1014,6 +1110,7 @@ fn run_system_git_combined(
 struct GitSession<Runner> {
     runner: Runner,
     parent_environment: Vec<OsString>,
+    context: Option<SyncProcessContext>,
 }
 
 impl<Runner> GitSession<Runner> {
@@ -1021,6 +1118,19 @@ impl<Runner> GitSession<Runner> {
         Self {
             runner,
             parent_environment,
+            context: None,
+        }
+    }
+
+    fn with_context(
+        runner: Runner,
+        parent_environment: Vec<OsString>,
+        context: &SyncProcessContext,
+    ) -> Self {
+        Self {
+            runner,
+            parent_environment,
+            context: Some(context.clone()),
         }
     }
 }
@@ -1039,6 +1149,7 @@ fn run_git_output<Runner: GitRunner>(
             environment: session.parent_environment.clone(),
             stdin: stdin.map(<[u8]>::to_vec),
             family: GitFamily::Output,
+            context: session.context.clone(),
         })
         .map_err(|error| DeployError::with_exit_code(error.to_string(), error.exit_code))
 }
@@ -1058,6 +1169,7 @@ fn run_git_output_with_environment<Runner: GitRunner>(
             environment,
             stdin: stdin.map(<[u8]>::to_vec),
             family: GitFamily::Output,
+            context: session.context.clone(),
         })
         .map_err(|error| DeployError::with_exit_code(error.to_string(), error.exit_code))
 }
@@ -1081,6 +1193,7 @@ fn run_git_combined<Runner: GitRunner>(
             environment,
             stdin: None,
             family: GitFamily::CombinedOutput,
+            context: session.context.clone(),
         })
         .map_err(|error| DeployError::with_exit_code(error.to_string(), error.exit_code))
 }
@@ -1098,6 +1211,7 @@ fn run_git_workflow_combined<Runner: GitRunner>(
             environment: session.parent_environment.clone(),
             stdin: None,
             family: GitFamily::CombinedOutput,
+            context: session.context.clone(),
         })
         .map_err(|error| DeployError::with_exit_code(error.to_string(), error.exit_code))
 }
@@ -1930,6 +2044,34 @@ struct SystemLineageGovernanceBoundary {
     session: GitSession<SystemGitRunner>,
 }
 
+pub(crate) struct WorkflowGitSession {
+    session: GitSession<SystemGitRunner>,
+}
+
+impl Default for WorkflowGitSession {
+    fn default() -> Self {
+        Self {
+            session: GitSession::new(SystemGitRunner, parent_environment()),
+        }
+    }
+}
+
+impl WorkflowGitSession {
+    pub(crate) fn with_context(context: &SyncProcessContext) -> Self {
+        Self {
+            session: GitSession::with_context(SystemGitRunner, parent_environment(), context),
+        }
+    }
+
+    pub(crate) fn run_combined(
+        &mut self,
+        root: &Path,
+        arguments: impl IntoIterator<Item = OsString>,
+    ) -> Result<Vec<u8>, DeployError> {
+        run_git_workflow_combined(&mut self.session, root, arguments)
+    }
+}
+
 impl Default for SystemLineageGovernanceBoundary {
     fn default() -> Self {
         Self {
@@ -1997,6 +2139,36 @@ struct Inspector<'session, Runner> {
     root: PathBuf,
     session: &'session mut GitSession<Runner>,
     artifacts: HashMap<String, CachedArtifact>,
+}
+
+pub(crate) struct ReusableLineageInspector {
+    root: PathBuf,
+    session: GitSession<SystemGitRunner>,
+    artifacts: HashMap<String, CachedArtifact>,
+}
+
+impl ReusableLineageInspector {
+    pub(crate) fn new_with_context(root: &Path, context: &SyncProcessContext) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            session: GitSession::with_context(SystemGitRunner, parent_environment(), context),
+            artifacts: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn inspect_deploy_merge(
+        &mut self,
+        commit: &str,
+    ) -> Result<Option<DeployMerge>, DeployError> {
+        let mut inspector = Inspector {
+            root: self.root.clone(),
+            session: &mut self.session,
+            artifacts: std::mem::take(&mut self.artifacts),
+        };
+        let result = inspector.inspect_deploy_merge(commit);
+        self.artifacts = inspector.artifacts;
+        result.map(|(lineage, _declared)| lineage)
+    }
 }
 
 impl<'session, Runner: GitRunner> Inspector<'session, Runner> {
@@ -2772,6 +2944,7 @@ fn require_connected_ready<Runner: GitRunner>(
         environment: session.parent_environment.clone(),
         stdin: None,
         family: GitFamily::Output,
+        context: session.context.clone(),
     });
     if merge_head.is_ok() {
         return Err(DeployError::new("connected worktree has an active merge"));
@@ -3555,6 +3728,7 @@ mod inspector_contract_tests {
             environment: environment.clone(),
             stdin: None,
             family,
+            context: None,
         };
         let combined = SystemGitRunner
             .run(call(GitFamily::CombinedOutput))

@@ -188,18 +188,18 @@ fn full_report_serialization_has_exact_typed_order_and_omission() {
         rejected_paths: Some(vec![rejected]),
         semantic_diff_summary: Some(vec![semantic]),
         path_provenance: vec![PathProvenance {
-            path: "templates/index.json".to_owned(),
-            first_operational_base: SHA_B.to_owned(),
-            semantic_base: SHA_B.to_owned(),
+            path: "templates/index.json".into(),
+            first_operational_base: SHA_B.into(),
+            semantic_base: SHA_B.into(),
             latest_kind: "operational".to_owned(),
             retained_operational: true,
             changes: vec![CommitChange {
-                commit: SHA_C.to_owned(),
-                parent: SHA_B.to_owned(),
+                commit: SHA_C.into(),
+                parent: SHA_B.into(),
                 kind: "operational".to_owned(),
             }],
         }],
-        artifact_excluded_paths: vec!["layout/theme.liquid".to_owned()],
+        artifact_excluded_paths: vec!["layout/theme.liquid".into()],
         cannot_claim: BACKFILL_CANNOT_CLAIM
             .into_iter()
             .map(str::to_owned)

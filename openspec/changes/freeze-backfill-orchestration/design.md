@@ -23,6 +23,8 @@
 | `internal/backfillplan/backfillplan.go` | `67eaa926dc3dae2544747d3c8e9da4c925299cc9ae707b8c23af55b1d42e161d` |
 | `internal/backfillplan/backfillplan_test.go` | `bf78f89efaaf5df42fa686a921d371750386ae32336d4e49d0b4257810891b35` |
 | `internal/backfillplan/cursor_test.go` | `8607594ee3cb794360c6c49274c5f0f8c028ae9eb7b5e020e87c976b887d0e27` |
+| `internal/artifactlineage/lineage.go` | `286cc7a06a73ab3cd621171ca24366ec66e9c6b534b40b67dd04b9ac87be74da` |
+| `internal/artifactlineage/lineage_test.go` | `b7fd4621cd60488931ee9474811f6464526d81d4b5f8a5bdeeda442162e180bb` |
 
 首个typed-model/path-owner slice的requirement traceability为：
 
@@ -35,7 +37,32 @@
 
 后续cursor、semantic、apply与dev snapshot行只在对应JIT audit完成后追加；当前表不得被用来声称这些slice已经实现。
 
+Cursor/provenance slice追加的requirement traceability为：
+
+| Contract | Source/test/oracle evidence | Neutral divergence / Cannot Claim |
+|---|---|---|
+| ancestor、first-parent membership、reverse window与per-commit child顺序 | `backfillplan.go:analyzeCursorWindow`；`cursor_test.go`七个定向来源tests；temporary fake Git exact 9-call trace | first two与deploy-lineage inspection继承caller cancellation；其它direct cursor Git calls保持短命令、无network |
+| exact operational、trusted native merge、unknown与artifact absorbed/retained reducer | `backfillplan.go:isShopifyBotCommit`、`isTrustedShopifyBotMerge`、`pathDiffersBetweenCommits`；temp Git 12类history/mutation | 公开third-party bot identity只进入exact predicate fixture，不进入report；跨store lineage结构性失败 |
+| approved window/provenance字段 | audited-source overlay probe与Rust child在同一neutral history逐字段比较 | 只把Go内部未初始化slice的`null`投影为空collection；不normalize path、commit、base、provenance或顺序，该内部shape不是正式report wire |
+| malformed output、raw byte与child failure | fake modes覆盖noncanonical/invalid-UTF-8 resolved parent、invalid-UTF-8 path、malformed identity、exit23、cancellation与raw sentinel count0 | raw path/commit bytes在Git argv与排序中保留；只在JSON/diagnostic wire边界按Go replacement语义安全投影 |
+
 首个slice的TDD记录：`cargo test --test backfill_model_contract`先以Rust `E0432`失败，唯一原因是crate尚无`backfill`模块。首次实现后，outside-path case暴露测试expected错误：来源实现用clean结果作安全判定，但在invalid decision中保留原始输入；修正测试expected后focused model/classifier tests为4/4 GREEN。后续rooted owner mutation又冻结了Go `path.Join`对根以上`..`的吸收语义。
+
+Cursor/provenance JIT audit冻结以下顺序与边界：
+
+1. 先执行context-bound `git merge-base --is-ancestor <cursor> <deploy>`，再执行`git rev-list --first-parent <deploy>`并确认cursor实际位于first-parent chain；两者任何失败均停止，未进入window。caller cancellation必须终止并reap已启动的direct child，且不泄漏captured bytes。
+2. 然后执行`git rev-list --first-parent --reverse <cursor>..<deploy>`；每个commit按正序先解析`^1`，再以同一caller context检查已治理deploy lineage，否则检查exact Shopify bot single-parent identity或可信native two-parent merge，最后读取first-parent NUL path diff。参考实现的其它direct cursor helper仍是非context短命令，Rust不得把取消点扩散到这些调用。
+3. 可信native merge只接受second-parent-only历史全部为exact single-parent Shopify bot commits，且`git merge-tree --write-tree`得到的tree与actual merge tree一致；report记录内层bot commit/parent，不把outer merge伪装成operational provenance。merge-tree失败或tree不一致降为unknown，而读取/解析必需identity失败停止window。
+4. Artifact boundary把first-parent diff与artifact-parent diff去重后排序。已有operational path只有在deploy tree相对artifact commit仍有bytes/existence/mode差异时才retained，并把semantic base切到artifact commit；已吸收path进入artifact-excluded。任意unknown change始终使该path deferred。
+5. `operational_paths`、`artifact_excluded_paths`、`deferred_paths`与最终`path_provenance`均按path排序；每个path的`changes`保留观察顺序。Source child输出是navigation evidence，Rust正式error/report不得持久化raw stdout/stderr、author或email。
+
+来源`resolveCommit`只要求`git rev-parse --verify ...^{commit}`以status0结束，然后Unicode-trim stdout；它不再次验证输出是否canonical SHA，并会把该值作为后续`git diff`的一个literal argv。Rust忠实保留“无shell解释但未二次验证”的边界，不把它升级为已证明identity；该限制在后续closed evidence中保持`Cannot Claim`，独立hardening change前不改变停止点。
+
+Git的NUL path与`resolveCommit`成功stdout不能在process boundary提前转成Rust UTF-8 `String`。Cursor path与已解析parent authority保留原始bytes，以raw byte排序并在Unix structured argv中逐字复用；只有进入JSON或safe diagnostic时才按冻结Go replacement规则投影。这样既不会因非法UTF-8查错Git对象，也不会把raw child content放入evidence。真实Git `rev-list` commit仍由Git自身提供canonical object identity；参考实现未二次验证`resolveCommit` stdout的限制继续单独记录。
+
+本slice复用已冻结的Rust deploy-lineage typed inspector与combined-output Git process实现；不新建libgit2/gix、shell拼接或第二份lineage trailer parser。公开third-party bot identity仅用于运行时exact predicate及隔离的exact-predicate Git fixture，不进入普通neutral author、report或OpenSpec原始值。
+
+Cursor TDD记录：初始contract以缺失cursor analyzer/process adapter的Rust unresolved import失败；补充caller cancellation API时再次以同类missing API失败。实现后focused temp-Git suite为16/16 GREEN；其中一个test entry在隔离child内展开parent failure、malformed identity/commit/path、invalid UTF-8、exact argv、cancellation与raw sentinel mutation modes。锁定来源SHA上的七个cursor tests通过；audited-source overlay probe与Rust child的neutral approved fields differential通过。
 
 ## Goals / Non-Goals
 

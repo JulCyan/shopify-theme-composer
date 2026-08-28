@@ -147,6 +147,10 @@ impl DeployError {
             Some(_) | None => 1,
         }
     }
+
+    pub(crate) const fn discovered_exit_code(&self) -> Option<i32> {
+        self.discovered_exit_code
+    }
 }
 
 impl fmt::Display for DeployError {

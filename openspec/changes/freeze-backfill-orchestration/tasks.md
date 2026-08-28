@@ -2,7 +2,7 @@
 
 - [x] 0.1 锁定审计基线`6fae358a6dcecb51dbc77ae775e2bf3fa665b850`、Go oracle hash、`runBackfillPlan`/`backfillplan`/CLI tests相对locator与source file SHA-256；用count-only scan验证tracked artifacts不含原module、公司/品牌、真实store/account/content或凭据。
 - [x] 0.2 建立逐requirement traceability表，分别标记source、test、oracle observation、neutral divergence与`Cannot Claim`；若三层冲突，只隔离对应subslice并继续其它任务。
-- [ ] 0.3 冻结temporary fake Git协议与neutral fixture约束：只允许`alpha-store`、synthetic commits/author/content，event log只记录allowlisted env/argv/cwd/stdin/status且禁止枚举parent env；以fixture self-test和leak count验证。
+- [x] 0.3 冻结temporary fake Git协议与neutral fixture约束：只允许`alpha-store`、neutral synthetic commits/author/content；仅exact third-party protocol predicate case可使用审计确认的公开bot identity，且不得进入report。event log只记录allowlisted env/argv/cwd/stdin/status且禁止枚举parent env；以fixture self-test和leak count验证。
 
 ## 1. Typed model 与pure path ownership
 
@@ -14,12 +14,12 @@
 
 ## 2. Cursor window 与provenance Git边界
 
-- [ ] 2.1 最小审计`analyzeCursorWindow`、commit identity/lineage helpers及cursor tests，冻结每类Git argv/cwd/stdin/output family、ancestor→first-parent membership→reverse window→per-commit provenance顺序和错误precedence。
-- [ ] 2.2 先写RED fake-Git与temp-repository tests覆盖valid operational accumulation、artifact absorbed/retained、unknown provenance、cross-store lineage、nonancestor/non-first-parent、malformed commit/path/output与child failure；记录exact child order/exit且raw sentinel count0。
-- [ ] 2.3 验证RED由missing cursor analyzer/process adapter导致，而不是fake错误；以caller-provided oracle比较approved window/provenance fields，不normalize canonical commit/path/order。
-- [ ] 2.4 最小实现structured Git cursor/ref/tree/blob/diff/lineage分析，复用现有Git executable与deploy lineage typed authority；不使用shell、libgit2/gix或network commands。
-- [ ] 2.5 运行focused/temp-Git/differential转GREEN，加入mutation覆盖跳过ancestor、全链非first-parent、host-order map、artifact一律吸收/一律保留、unknown自动接受与raw output泄漏。
-- [ ] 2.6 运行完整质量门与review后创建`feat(backfill): 冻结游标来源窗口`本地commit。
+- [x] 2.1 最小审计`analyzeCursorWindow`、commit identity/lineage helpers及cursor tests，冻结每类Git argv/cwd/stdin/output family、ancestor→first-parent membership→reverse window→per-commit provenance顺序和错误precedence。
+- [x] 2.2 先写RED fake-Git与temp-repository tests覆盖valid operational accumulation、artifact absorbed/retained、unknown provenance、cross-store lineage、nonancestor/non-first-parent、malformed commit/path/output与child failure；记录exact child order/exit且raw sentinel count0。
+- [x] 2.3 验证RED由missing cursor analyzer/process adapter导致，而不是fake错误；以caller-provided oracle比较approved window/provenance fields，不normalize canonical commit/path/order。
+- [x] 2.4 最小实现structured Git cursor/ref/tree/blob/diff/lineage分析，复用现有Git executable与deploy lineage typed authority；不使用shell、libgit2/gix或network commands。
+- [x] 2.5 运行focused/temp-Git/differential转GREEN，加入mutation覆盖跳过ancestor、全链非first-parent、host-order map、artifact一律吸收/一律保留、unknown自动接受与raw output泄漏。
+- [x] 2.6 运行完整质量门与review后创建`feat(backfill): 冻结游标来源窗口`本地commit。
 
 ## 3. Semantic dry plan
 

@@ -58,6 +58,11 @@
 - **WHEN** 系统分析window
 - **THEN** 结构性window错误停止plan；仅path级unknown provenance形成rejected/deferred decision，`--apply`不得猜测owner或继续写入
 
+#### Scenario: Git raw bytes与caller cancellation不改变对象边界
+- **GIVEN** `resolveCommit`成功stdout或NUL path含noncanonical/non-UTF-8 bytes，或caller在context-bound ancestry/lineage child运行时取消
+- **WHEN** 系统执行cursor window分析
+- **THEN** commit/path原始bytes作为单个structured argv和排序authority保留，只在machine wire安全投影；取消终止并reap已启动child、停止后续调用且不泄漏raw stdout/stderr
+
 ### Requirement: routine JSON path ownership分类保持确定
 系统 SHALL先对theme-relative path执行已冻结的slash/clean安全检查，再按exact owner优先级分类：direct `locales/*.json`属于共享`overlays/locales/...`；`config/settings_data.json`、direct `sections/*.json`与`templates/**/*.json`属于store overlay root；app-owned路径、代码、其它文件、invalid path与unknown provenance属于`no_backfill`。
 
