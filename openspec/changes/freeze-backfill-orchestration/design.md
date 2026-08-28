@@ -113,6 +113,21 @@ Oracle参数矩阵同时纠正了一条测试假设：exact `--`删除后，齐�
 
 CLI/runtime fresh closure：`cargo fmt --check`、strict Clippy与`cargo test --all-targets --all-features -- --test-threads=1`均exit0，crate unit为410/410且全部integration suites通过；Python black-box为78/78；全量Go/Rust differential运行62项，其中60项实际通过、2项只因隔离审计环境未提供lineage namespace按设计skip，backfill CLI四个场景均实际执行并通过。OpenSpec 1.11/1.10/1.7 strict、Python compileall、`git diff --check`、92个第三方package的license metadata与count-only leak gate全部通过；leak gate未读取`.env`，公司/品牌/真实店铺域名/账号邮箱/credential-like命中均为0。修正上述stdout-only差异后的本地review为C0/I0。
 
+Local apply JIT audit追加的requirement traceability为：
+
+| Contract | Source/test/oracle evidence | Frozen boundary |
+|---|---|---|
+| 全批次preflight与Prepared write authority | `internal/backfillplan/backfillplan.go:Prepare`、`ExecutePrepared`、`validatePreparedTarget`；routine JSON、locale、rename与unknown provenance tests | apply blocker在任何owner mutation、detached worktree或`git apply`前返回；dry仍保留相同report而不执行apply blocker |
+| binary patch构造与mode | `buildBinaryPatch`、`withDetachedWorktree`、`materializePreimages`、`materializeDesiredWrites`、`addPreparedPaths`、`writePrivateTarget` | 在project相邻隔离container创建detached worktree，把冻结preimage与desired分别写成Git trees，再生成`--binary --full-index --no-ext-diff` patch；不直接逐文件写source owner |
+| mutation前最终复验与apply child | `ExecutePrepared`的governance→target preimage→patch→governance→preimage→checkpoint→`git apply --binary --whitespace=nowarn -` | final child使用结构化argv、combined capture与patch stdin；positive child exit保留，失败后不虚构rollback或清理source residue |
+| post-plan locale gate | `cmd/shopify-theme/main.go:validateBackfillPlanSourceStable`、`backfillWorktreeWritePaths` | 仅report含accepted direct locale时执行；dry期望空diff，apply期望exact `written` target set；只接受` M`和`??`，deferred locale不触发该gate |
+
+冻结oracle neutral观察补足了源码未直接覆盖的执行序列：单write apply为28个Git child，最后是nonempty binary patch经stdin交给本地`git apply`；semantic no-op仍创建并清理detached worktree、执行两次`write-tree`，但不执行`diff`或最终`git apply`；unknown-provenance batch blocker保留完整accepted/rejected report且零worktree/零owner write。Direct locale apply在冻结materialization之后执行两次execute-time governance复验，apply成功后再做post-plan source identity与exact worktree-path gate；全程无Git remote或Shopify child。
+
+Local apply的TDD冻结从可观失败开始：Rust contract首次因缺少`PreparedBackfill`/prepare/execute authority而编译失败；Python apply black-box首次均停在旧的未实现apply guard，不是fixture或assertion伪红。转绿后，4个Rust apply contract覆盖bytes/existence/symlink/mode与locale governance dirty/detached/commit drift；13个backfill CLI black-box中的apply矩阵覆盖multi-write及0755 mode、no-op、全批次unknown blocker、child exit23、patch后最终preimage drift、locale unexpected residue与deferred locale gate skip。11个backfill Go/Rust differential全部实际通过，对比report/runtime terminal状态、Git event order、patch stdin digest/size、owner bytes/modes、failure residue和exit code。失败注入同时证明per-file直写、first-write-before-later-error、skip-final-check、shell argv、remote Git与false remote claim类mutant无法通过现有合同；未执行真实mutation engine，不将这些失败注入夸大为mutation score。
+
+Local apply fresh closure：`cargo fmt --check`、strict Clippy与`cargo test --all-targets --all-features -- --test-threads=1`均exit0，62个test-result suites合计983 passed/0 failed/0 ignored；Python black-box为84/84；全量Go/Rust differential为69项，67项实际通过、2项仅因隔离审计环境未提供lineage namespace按设计skip。OpenSpec 1.11/1.10/1.7 strict、Python compileall、`git diff --check`、92个第三方package license metadata均通过。Count-only leak gate扫描180个新项目普通文件且未读取`.env`，原module/公司品牌/真实store domain/非中性email/credential-like文件均为0；6个文件仅含开源协议观察所需的公开Shopify bot identity，已单独分类。最终本地code/spec review为C0/I0；未执行commit/push/cursor advance、Git remote、Shopify/auth/readback/Connector/Preview/Publish/Live或任何公开动作。
+
 ## Goals / Non-Goals
 
 **Goals:**

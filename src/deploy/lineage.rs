@@ -1216,6 +1216,25 @@ fn run_git_workflow_combined<Runner: GitRunner>(
         .map_err(|error| DeployError::with_exit_code(error.to_string(), error.exit_code))
 }
 
+fn run_git_workflow_combined_with_input<Runner: GitRunner>(
+    session: &mut GitSession<Runner>,
+    root: &Path,
+    arguments: impl IntoIterator<Item = OsString>,
+    input: &[u8],
+) -> Result<Vec<u8>, DeployError> {
+    session
+        .runner
+        .run(GitCall {
+            root: root.to_path_buf(),
+            arguments: arguments.into_iter().collect(),
+            environment: session.parent_environment.clone(),
+            stdin: Some(input.to_vec()),
+            family: GitFamily::CombinedOutput,
+            context: session.context.clone(),
+        })
+        .map_err(|error| DeployError::with_exit_code(error.to_string(), error.exit_code))
+}
+
 fn parent_environment() -> Vec<OsString> {
     std::env::vars_os()
         .map(|(key, value)| join_environment_entry(&key, &value))
@@ -2069,6 +2088,15 @@ impl WorkflowGitSession {
         arguments: impl IntoIterator<Item = OsString>,
     ) -> Result<Vec<u8>, DeployError> {
         run_git_workflow_combined(&mut self.session, root, arguments)
+    }
+
+    pub(crate) fn run_combined_with_input(
+        &mut self,
+        root: &Path,
+        arguments: impl IntoIterator<Item = OsString>,
+        input: &[u8],
+    ) -> Result<Vec<u8>, DeployError> {
+        run_git_workflow_combined_with_input(&mut self.session, root, arguments, input)
     }
 }
 

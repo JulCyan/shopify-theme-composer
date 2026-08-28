@@ -36,6 +36,31 @@ class BackfillCliBlackBoxTests(unittest.TestCase):
     def seed_operational_history(self) -> tuple[str, str]:
         return self.sandbox.seed_operational_history()
 
+    def run_apply(
+        self,
+        cursor: str,
+        deploy: str,
+        run_id: str,
+        *,
+        extra_environment: dict[str, str] | None = None,
+    ):
+        return self.run_cli(
+            "backfill-plan",
+            "--store",
+            "alpha-store",
+            "--root",
+            str(self.root),
+            "--deploy-ref",
+            deploy,
+            "--cursor",
+            cursor,
+            "--run-id",
+            run_id,
+            "--apply",
+            "--json",
+            extra_environment=extra_environment,
+        )
+
     def git_events(self) -> list[dict[str, object]]:
         return self.sandbox.git_events()
 
@@ -259,8 +284,176 @@ class BackfillCliBlackBoxTests(unittest.TestCase):
         for event in events:
             self.assertFalse({"fetch", "pull", "push", "remote"}.intersection(event["argv"]))
 
-    def test_apply_is_not_reported_as_success_before_local_apply_slice(self) -> None:
+    def test_apply_writes_multi_owner_batch_with_binary_patch_stdin_and_modes(self) -> None:
+        cursor, deploy = self.sandbox.seed_multi_write_operational_history()
+        completed = self.run_apply(cursor, deploy, "apply-multi")
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(completed.stderr, "")
+        report = json.loads(completed.stdout)
+        self.assertTrue(report["apply"])
+        self.assertFalse(report["remote_write"])
+        self.assertEqual(
+            [decision["path"] for decision in report["accepted_paths"]],
+            ["sections/header-group.json", "templates/index.json"],
+        )
+        template = self.root / "stores/alpha-store/templates/index.json"
+        section = self.root / "stores/alpha-store/sections/header-group.json"
+        self.assertIn(b"Candidate", template.read_bytes())
+        self.assertIn(b"enabled", section.read_bytes())
+        self.assertEqual(section.stat().st_mode & 0o777, 0o755)
+
+        events = self.git_events()
+        apply_events = [
+            event
+            for event in events
+            if event["argv"][-4:]
+            == ["apply", "--binary", "--whitespace=nowarn", "-"]
+        ]
+        self.assertEqual(len(apply_events), 1)
+        self.assertGreater(apply_events[0]["stdin_size"], 0)
+        self.assertEqual(len(apply_events[0]["stdin_sha256"]), 64)
+        transaction_add = next(
+            event for event in events if event["argv"][2:4] == ["worktree", "add"]
+        )
+        self.assertFalse(Path(transaction_add["argv"][-2]).parent.exists())
+        self.assertFalse(self.shopify_log.exists())
+        for event in events:
+            self.assertFalse({"fetch", "pull", "push", "remote"}.intersection(event["argv"]))
+
+    def test_apply_noop_builds_and_cleans_private_trees_without_git_apply(self) -> None:
+        cursor, deploy = self.sandbox.seed_noop_operational_history()
+        owner = self.root / "stores/alpha-store/templates/index.json"
+        before = owner.read_bytes()
+        before_mode = owner.stat().st_mode & 0o777
+        completed = self.run_apply(cursor, deploy, "apply-noop")
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        report = json.loads(completed.stdout)
+        self.assertTrue(report["apply"])
+        self.assertEqual(
+            report["accepted_paths"][0]["semantic"]["write_action"], "no-op"
+        )
+        self.assertEqual(owner.read_bytes(), before)
+        self.assertEqual(owner.stat().st_mode & 0o777, before_mode)
+        events = self.git_events()
+        self.assertEqual(sum(event["argv"][-1:] == ["write-tree"] for event in events), 2)
+        self.assertEqual(sum("worktree" in event["argv"] for event in events), 2)
+        self.assertFalse(any("diff" in event["argv"] for event in events[-4:]))
+        self.assertFalse(any("apply" in event["argv"] for event in events))
+
+    def test_apply_unknown_provenance_blocks_entire_batch_before_private_worktree(self) -> None:
+        cursor, deploy = self.sandbox.seed_mixed_unknown_history()
+        completed = self.run_apply(cursor, deploy, "apply-blocked")
+
+        self.assertEqual(completed.returncode, 1)
+        self.assertIn("unknown provenance routine JSON", completed.stderr)
+        report = json.loads(completed.stdout)
+        self.assertTrue(report["apply"])
+        self.assertEqual(len(report["accepted_paths"]), 1)
+        self.assertEqual(len(report["rejected_paths"]), 1)
+        owner = self.root / "stores/alpha-store/templates/index.json"
+        self.assertFalse(owner.exists())
+        events = self.git_events()
+        self.assertFalse(any("worktree" in event["argv"] for event in events))
+        self.assertFalse(any("apply" in event["argv"] for event in events))
+        manifest = json.loads(
+            (self.root / report["run_root"] / "run-manifest.json").read_bytes()
+        )
+        self.assertEqual(manifest["status"], "failed")
+
+    def test_git_apply_failure_preserves_exit_report_and_frozen_stdin(self) -> None:
         cursor, deploy = self.seed_operational_history()
+        completed = self.run_apply(
+            cursor,
+            deploy,
+            "apply-child-failure",
+            extra_environment={
+                "BACKFILL_FAKE_GIT_FAIL_MATCH": "--whitespace=nowarn",
+                "BACKFILL_FAKE_GIT_FAIL_CODE": "23",
+            },
+        )
+
+        self.assertEqual(completed.returncode, 23)
+        self.assertIn("status 23", completed.stderr)
+        report = json.loads(completed.stdout)
+        self.assertTrue(report["apply"])
+        self.assertFalse(
+            (self.root / "stores/alpha-store/templates/index.json").exists()
+        )
+        apply_event = next(
+            event for event in self.git_events() if "--whitespace=nowarn" in event["argv"]
+        )
+        self.assertGreater(apply_event["stdin_size"], 0)
+        manifest = json.loads(
+            (self.root / report["run_root"] / "run-manifest.json").read_bytes()
+        )
+        self.assertEqual(manifest["status"], "failed")
+
+    def test_post_patch_preimage_drift_blocks_before_git_apply_and_retains_concurrent_file(self) -> None:
+        cursor, deploy = self.seed_operational_history()
+        owner = self.root / "stores/alpha-store/templates/index.json"
+        completed = self.run_apply(
+            cursor,
+            deploy,
+            "apply-final-preimage-drift",
+            extra_environment={
+                "BACKFILL_FAKE_GIT_AFTER_SUCCESS_MATCH": "remove",
+                "BACKFILL_FAKE_GIT_MUTATE_RELATIVE": (
+                    "stores/alpha-store/templates/index.json"
+                ),
+            },
+        )
+
+        self.assertEqual(completed.returncode, 1)
+        self.assertIn("changed after backfill prepare", completed.stderr)
+        report = json.loads(completed.stdout)
+        self.assertTrue(report["apply"])
+        self.assertEqual(owner.read_bytes(), b'{"synthetic":"unexpected"}\n')
+        events = self.git_events()
+        self.assertTrue(any(event["argv"][2:4] == ["worktree", "remove"] for event in events))
+        self.assertFalse(any("apply" in event["argv"] for event in events))
+        manifest = json.loads(
+            (self.root / report["run_root"] / "run-manifest.json").read_bytes()
+        )
+        self.assertEqual(manifest["status"], "failed")
+
+    def test_locale_apply_unexpected_worktree_path_fails_after_write_and_retains_residue(self) -> None:
+        cursor, deploy = self.sandbox.seed_locale_operational_history()
+        owner = self.root / "overlays/locales/en.default.json"
+        unexpected = self.root / "stores/alpha-store/templates/unexpected.json"
+        completed = self.run_apply(
+            cursor,
+            deploy,
+            "apply-locale-residue",
+            extra_environment={
+                "BACKFILL_FAKE_GIT_AFTER_SUCCESS_MATCH": "--whitespace=nowarn",
+                "BACKFILL_FAKE_GIT_MUTATE_RELATIVE": (
+                    "stores/alpha-store/templates/unexpected.json"
+                ),
+            },
+        )
+
+        self.assertEqual(completed.returncode, 1)
+        self.assertIn("worktree changes do not match planned writes", completed.stderr)
+        report = json.loads(completed.stdout)
+        self.assertTrue(report["apply"])
+        self.assertIn(b"Candidate", owner.read_bytes())
+        self.assertTrue(unexpected.is_file())
+        manifest = json.loads(
+            (self.root / report["run_root"] / "run-manifest.json").read_bytes()
+        )
+        self.assertEqual(manifest["status"], "failed")
+        self.assertTrue(
+            any(
+                event["argv"][-5:]
+                == ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--"]
+                for event in self.git_events()
+            )
+        )
+
+    def test_deferred_locale_dry_never_runs_materialization_or_post_plan_worktree_gate(self) -> None:
+        cursor, deploy = self.sandbox.seed_deferred_locale_history()
         completed = self.run_cli(
             "backfill-plan",
             "--store",
@@ -271,16 +464,24 @@ class BackfillCliBlackBoxTests(unittest.TestCase):
             deploy,
             "--cursor",
             cursor,
-            "--apply",
+            "--run-id",
+            "deferred-locale",
             "--json",
+            extra_environment={
+                "BACKFILL_FAKE_GIT_FAIL_MATCH": "--porcelain=v1",
+                "BACKFILL_FAKE_GIT_FAIL_CODE": "23",
+            },
         )
 
-        self.assertEqual(completed.returncode, 1)
-        self.assertEqual(completed.stdout, "")
-        self.assertIn("requires the local apply capability", completed.stderr)
-        self.assertEqual(self.git_events(), [])
-        self.assertFalse(self.shopify_log.exists())
-        self.assertFalse((self.root / ".runtime").exists())
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        report = json.loads(completed.stdout)
+        self.assertIsNone(report["accepted_paths"])
+        self.assertEqual(
+            report["rejected_paths"][0]["reason"], "unknown_provenance_deferred"
+        )
+        events = self.git_events()
+        self.assertFalse(any("clone" in event["argv"] for event in events))
+        self.assertFalse(any("--porcelain=v1" in event["argv"] for event in events))
 
     def test_git_failure_after_runtime_creation_finalizes_failed_report_and_preserves_exit(self) -> None:
         cursor, deploy = self.seed_operational_history()

@@ -41,12 +41,12 @@
 
 ## 5. Local-only apply 与source stability
 
-- [ ] 5.1 审计`ExecutePrepared`、binary patch、governance/preimage复验、post-plan source/worktree gate与apply tests，冻结所有mutation前检查、final revalidation、Git apply argv/stdin/mode、actual status allowlist和failure residue。
-- [ ] 5.2 先写RED tests覆盖successful multi-write、no-op、preflight batch blocker、bytes/existence/mode/symlink drift、governance/source commit/dirty/detached drift、Git apply child failure、locale expected-vs-actual worktree paths及deferred locale不触发gate。
-- [ ] 5.3 验证RED expected来自source/tests/oracle，特别比较apply error后owner bytes/modes、runtime terminal状态、event order、exit code与raw output count0。
-- [ ] 5.4 最小实现显式`--apply`：冻结writes→全批次preflight→governance/preimage final check→structured local`git apply`→post-plan source/status gate；不commit、不push、不推进cursor、不调用Shopify。
-- [ ] 5.5 运行focused/temp-Git/black-box/differential转GREEN，mutation覆盖per-file直接写、first-write-before-later-error、skip-final-check、shell command、remote Git与false remote success claim。
-- [ ] 5.6 运行完整质量门与review后创建`feat(backfill): 实现本地安全回填`本地commit。
+- [x] 5.1 审计`ExecutePrepared`、binary patch、governance/preimage复验、post-plan source/worktree gate与apply tests，冻结所有mutation前检查、final revalidation、Git apply argv/stdin/mode、actual status allowlist和failure residue。
+- [x] 5.2 先写RED tests覆盖successful multi-write、no-op、preflight batch blocker、bytes/existence/mode/symlink drift、governance/source commit/dirty/detached drift、Git apply child failure、locale expected-vs-actual worktree paths及deferred locale不触发gate。
+- [x] 5.3 验证RED expected来自source/tests/oracle，特别比较apply error后owner bytes/modes、runtime terminal状态、event order、exit code与raw output count0。
+- [x] 5.4 最小实现显式`--apply`：冻结writes→全批次preflight→governance/preimage final check→structured local`git apply`→post-plan source/status gate；不commit、不push、不推进cursor、不调用Shopify。
+- [x] 5.5 运行focused/temp-Git/black-box/differential转GREEN，mutation覆盖per-file直接写、first-write-before-later-error、skip-final-check、shell command、remote Git与false remote success claim。
+- [x] 5.6 运行完整质量门与review后创建`feat(backfill): 实现本地安全回填`本地commit。
 
 ## 6. Dev snapshot JSON backfill
 

@@ -312,6 +312,391 @@ class BackfillCliDifferentialTests(unittest.TestCase):
             rust.close()
             reference.close()
 
+    def test_multi_write_apply_report_patch_stdin_and_modes_match(self) -> None:
+        rust = BackfillSandbox()
+        reference = BackfillSandbox()
+        try:
+            rust_history = rust.seed_multi_write_operational_history()
+            reference_history = reference.seed_multi_write_operational_history()
+            self.assertEqual(rust_history, reference_history)
+            cursor, deploy = rust_history
+            run_id = "backfill-cli-apply-multi-differential"
+            rust_result = self.run_apply(
+                rust, composer_binary(), run_id, cursor=cursor, deploy=deploy
+            )
+            reference_result = self.run_apply(
+                reference, self.oracle, run_id, cursor=cursor, deploy=deploy
+            )
+
+            self.assertEqual(rust_result.returncode, 0, rust_result.stderr)
+            self.assertEqual(reference_result.returncode, 0, reference_result.stderr)
+            self.assertEqual(
+                normalize_report(json.loads(rust_result.stdout), rust_side=True),
+                normalize_report(
+                    json.loads(reference_result.stdout), rust_side=False
+                ),
+            )
+            rust_report, rust_manifest = load_and_validate_runtime(self, rust, run_id)
+            reference_report, reference_manifest = load_and_validate_runtime(
+                self, reference, run_id
+            )
+            self.assertEqual(
+                normalize_report(rust_report, rust_side=True),
+                normalize_report(reference_report, rust_side=False),
+            )
+            self.assertEqual(rust_manifest, reference_manifest)
+            self.assertEqual(
+                normalize_git_events(rust.git_events(), rust.root),
+                normalize_git_events(reference.git_events(), reference.root),
+            )
+            for relative in (
+                "stores/alpha-store/sections/header-group.json",
+                "stores/alpha-store/templates/index.json",
+            ):
+                rust_owner = rust.root / relative
+                reference_owner = reference.root / relative
+                self.assertEqual(rust_owner.read_bytes(), reference_owner.read_bytes())
+                self.assertEqual(
+                    stat.S_IMODE(rust_owner.stat().st_mode),
+                    stat.S_IMODE(reference_owner.stat().st_mode),
+                )
+        finally:
+            rust.close()
+            reference.close()
+
+    def test_noop_apply_private_tree_sequence_matches_without_final_apply(self) -> None:
+        rust = BackfillSandbox()
+        reference = BackfillSandbox()
+        try:
+            rust_history = rust.seed_noop_operational_history()
+            reference_history = reference.seed_noop_operational_history()
+            self.assertEqual(rust_history, reference_history)
+            cursor, deploy = rust_history
+            run_id = "backfill-cli-apply-noop-differential"
+            rust_result = self.run_apply(
+                rust, composer_binary(), run_id, cursor=cursor, deploy=deploy
+            )
+            reference_result = self.run_apply(
+                reference, self.oracle, run_id, cursor=cursor, deploy=deploy
+            )
+
+            self.assertEqual(rust_result.returncode, 0, rust_result.stderr)
+            self.assertEqual(reference_result.returncode, 0, reference_result.stderr)
+            self.assertEqual(
+                normalize_report(json.loads(rust_result.stdout), rust_side=True),
+                normalize_report(
+                    json.loads(reference_result.stdout), rust_side=False
+                ),
+            )
+            self.assertEqual(
+                normalize_git_events(rust.git_events(), rust.root),
+                normalize_git_events(reference.git_events(), reference.root),
+            )
+            rust_events = rust.git_events()
+            self.assertFalse(any("apply" in event["argv"] for event in rust_events))
+            self.assertEqual(
+                (rust.root / "stores/alpha-store/templates/index.json").read_bytes(),
+                (reference.root / "stores/alpha-store/templates/index.json").read_bytes(),
+            )
+        finally:
+            rust.close()
+            reference.close()
+
+    def test_unknown_provenance_apply_blocker_and_zero_private_worktree_match(self) -> None:
+        rust = BackfillSandbox()
+        reference = BackfillSandbox()
+        try:
+            rust_history = rust.seed_mixed_unknown_history()
+            reference_history = reference.seed_mixed_unknown_history()
+            self.assertEqual(rust_history, reference_history)
+            cursor, deploy = rust_history
+            run_id = "backfill-cli-apply-blocked-differential"
+            rust_result = self.run_apply(
+                rust, composer_binary(), run_id, cursor=cursor, deploy=deploy
+            )
+            reference_result = self.run_apply(
+                reference, self.oracle, run_id, cursor=cursor, deploy=deploy
+            )
+
+            self.assertEqual(rust_result.returncode, 1)
+            self.assertEqual(reference_result.returncode, 1)
+            self.assertIn("unknown provenance routine JSON", rust_result.stderr)
+            self.assertIn("unknown provenance routine JSON", reference_result.stderr)
+            self.assertEqual(
+                normalize_report(json.loads(rust_result.stdout), rust_side=True),
+                normalize_report(
+                    json.loads(reference_result.stdout), rust_side=False
+                ),
+            )
+            rust_report, rust_manifest = load_and_validate_runtime(
+                self,
+                rust,
+                run_id,
+                expected_error="unknown provenance routine JSON",
+            )
+            reference_report, reference_manifest = load_and_validate_runtime(
+                self,
+                reference,
+                run_id,
+                expected_error="unknown provenance routine JSON",
+            )
+            self.assertEqual(
+                normalize_report(rust_report, rust_side=True),
+                normalize_report(reference_report, rust_side=False),
+            )
+            self.assertEqual(rust_manifest, reference_manifest)
+            self.assertEqual(
+                normalize_git_events(rust.git_events(), rust.root),
+                normalize_git_events(reference.git_events(), reference.root),
+            )
+            self.assertFalse(
+                any("worktree" in event["argv"] for event in rust.git_events())
+            )
+        finally:
+            rust.close()
+            reference.close()
+
+    def test_apply_child_exit_and_failed_runtime_match_with_identical_patch_stdin(self) -> None:
+        run_id = "backfill-cli-apply-failure-differential"
+        failure_environment = {
+            "BACKFILL_FAKE_GIT_FAIL_MATCH": "--whitespace=nowarn",
+            "BACKFILL_FAKE_GIT_FAIL_CODE": "23",
+        }
+        rust = self.run_apply(
+            self.rust,
+            composer_binary(),
+            run_id,
+            extra_environment=failure_environment,
+        )
+        reference = self.run_apply(
+            self.reference,
+            self.oracle,
+            run_id,
+            extra_environment=failure_environment,
+        )
+
+        self.assertEqual(rust.returncode, 23)
+        self.assertEqual(reference.returncode, 23)
+        self.assertEqual(
+            normalize_report(json.loads(rust.stdout), rust_side=True),
+            normalize_report(json.loads(reference.stdout), rust_side=False),
+        )
+        rust_report, rust_manifest = load_and_validate_runtime(
+            self,
+            self.rust,
+            run_id,
+            expected_error="status 23",
+        )
+        reference_report, reference_manifest = load_and_validate_runtime(
+            self,
+            self.reference,
+            run_id,
+            expected_error="status 23",
+        )
+        self.assertEqual(
+            normalize_report(rust_report, rust_side=True),
+            normalize_report(reference_report, rust_side=False),
+        )
+        self.assertEqual(rust_manifest, reference_manifest)
+        self.assertEqual(
+            normalize_git_events(self.rust.git_events(), self.rust.root),
+            normalize_git_events(self.reference.git_events(), self.reference.root),
+        )
+
+    def test_post_patch_preimage_drift_stops_final_apply_in_both(self) -> None:
+        run_id = "backfill-cli-final-preimage-drift-differential"
+        mutation = {
+            "BACKFILL_FAKE_GIT_AFTER_SUCCESS_MATCH": "remove",
+            "BACKFILL_FAKE_GIT_MUTATE_RELATIVE": (
+                "stores/alpha-store/templates/index.json"
+            ),
+        }
+        rust = self.run_apply(
+            self.rust,
+            composer_binary(),
+            run_id,
+            extra_environment=mutation,
+        )
+        reference = self.run_apply(
+            self.reference,
+            self.oracle,
+            run_id,
+            extra_environment=mutation,
+        )
+
+        self.assertEqual(rust.returncode, 1)
+        self.assertEqual(reference.returncode, 1)
+        self.assertIn("changed after backfill prepare", rust.stderr)
+        self.assertIn("changed after backfill prepare", reference.stderr)
+        self.assertEqual(
+            normalize_report(json.loads(rust.stdout), rust_side=True),
+            normalize_report(json.loads(reference.stdout), rust_side=False),
+        )
+        rust_report, rust_manifest = load_and_validate_runtime(
+            self,
+            self.rust,
+            run_id,
+            expected_error="changed after backfill prepare",
+        )
+        reference_report, reference_manifest = load_and_validate_runtime(
+            self,
+            self.reference,
+            run_id,
+            expected_error="changed after backfill prepare",
+        )
+        self.assertEqual(
+            normalize_report(rust_report, rust_side=True),
+            normalize_report(reference_report, rust_side=False),
+        )
+        self.assertEqual(rust_manifest, reference_manifest)
+        self.assertEqual(
+            normalize_git_events(self.rust.git_events(), self.rust.root),
+            normalize_git_events(self.reference.git_events(), self.reference.root),
+        )
+        self.assertEqual(
+            (self.rust.root / "stores/alpha-store/templates/index.json").read_bytes(),
+            (
+                self.reference.root / "stores/alpha-store/templates/index.json"
+            ).read_bytes(),
+        )
+
+    def test_deferred_locale_skips_frozen_materialization_and_post_gate_in_both(self) -> None:
+        rust = BackfillSandbox()
+        reference = BackfillSandbox()
+        try:
+            rust_history = rust.seed_deferred_locale_history()
+            reference_history = reference.seed_deferred_locale_history()
+            self.assertEqual(rust_history, reference_history)
+            cursor, deploy = rust_history
+            run_id = "backfill-cli-deferred-locale-differential"
+            failure = {
+                "BACKFILL_FAKE_GIT_FAIL_MATCH": "--porcelain=v1",
+                "BACKFILL_FAKE_GIT_FAIL_CODE": "23",
+            }
+            rust_result = self.run_dry(
+                rust,
+                composer_binary(),
+                run_id,
+                extra_environment=failure,
+                cursor=cursor,
+                deploy=deploy,
+            )
+            reference_result = self.run_dry(
+                reference,
+                self.oracle,
+                run_id,
+                extra_environment=failure,
+                cursor=cursor,
+                deploy=deploy,
+            )
+
+            self.assertEqual(rust_result.returncode, 0, rust_result.stderr)
+            self.assertEqual(reference_result.returncode, 0, reference_result.stderr)
+            self.assertEqual(
+                normalize_report(json.loads(rust_result.stdout), rust_side=True),
+                normalize_report(
+                    json.loads(reference_result.stdout), rust_side=False
+                ),
+            )
+            rust_report, rust_manifest = load_and_validate_runtime(self, rust, run_id)
+            reference_report, reference_manifest = load_and_validate_runtime(
+                self, reference, run_id
+            )
+            self.assertEqual(
+                normalize_report(rust_report, rust_side=True),
+                normalize_report(reference_report, rust_side=False),
+            )
+            self.assertEqual(rust_manifest, reference_manifest)
+            self.assertEqual(
+                normalize_git_events(rust.git_events(), rust.root),
+                normalize_git_events(reference.git_events(), reference.root),
+            )
+            self.assertFalse(any("clone" in event["argv"] for event in rust.git_events()))
+            self.assertFalse(
+                any("--porcelain=v1" in event["argv"] for event in rust.git_events())
+            )
+        finally:
+            rust.close()
+            reference.close()
+
+    def test_locale_post_apply_unexpected_residue_failure_matches(self) -> None:
+        rust = BackfillSandbox()
+        reference = BackfillSandbox()
+        try:
+            rust_history = rust.seed_locale_operational_history()
+            reference_history = reference.seed_locale_operational_history()
+            self.assertEqual(rust_history, reference_history)
+            cursor, deploy = rust_history
+            run_id = "backfill-cli-apply-locale-residue-differential"
+            mutation = {
+                "BACKFILL_FAKE_GIT_AFTER_SUCCESS_MATCH": "--whitespace=nowarn",
+                "BACKFILL_FAKE_GIT_MUTATE_RELATIVE": (
+                    "stores/alpha-store/templates/unexpected.json"
+                ),
+            }
+            rust_result = self.run_apply(
+                rust,
+                composer_binary(),
+                run_id,
+                extra_environment=mutation,
+                cursor=cursor,
+                deploy=deploy,
+            )
+            reference_result = self.run_apply(
+                reference,
+                self.oracle,
+                run_id,
+                extra_environment=mutation,
+                cursor=cursor,
+                deploy=deploy,
+            )
+
+            self.assertEqual(rust_result.returncode, 1)
+            self.assertEqual(reference_result.returncode, 1)
+            self.assertIn("worktree changes do not match planned writes", rust_result.stderr)
+            self.assertIn(
+                "worktree changes do not match planned writes",
+                reference_result.stderr,
+            )
+            self.assertEqual(
+                normalize_report(json.loads(rust_result.stdout), rust_side=True),
+                normalize_report(
+                    json.loads(reference_result.stdout), rust_side=False
+                ),
+            )
+            rust_report, rust_manifest = load_and_validate_runtime(
+                self,
+                rust,
+                run_id,
+                expected_error="worktree changes do not match planned writes",
+            )
+            reference_report, reference_manifest = load_and_validate_runtime(
+                self,
+                reference,
+                run_id,
+                expected_error="worktree changes do not match planned writes",
+            )
+            self.assertEqual(
+                normalize_report(rust_report, rust_side=True),
+                normalize_report(reference_report, rust_side=False),
+            )
+            self.assertEqual(rust_manifest, reference_manifest)
+            self.assertEqual(
+                normalize_git_events(rust.git_events(), rust.root),
+                normalize_git_events(reference.git_events(), reference.root),
+            )
+            for relative in (
+                "overlays/locales/en.default.json",
+                "stores/alpha-store/templates/unexpected.json",
+            ):
+                self.assertEqual(
+                    (rust.root / relative).read_bytes(),
+                    (reference.root / relative).read_bytes(),
+                )
+        finally:
+            rust.close()
+            reference.close()
+
     def run_dry(
         self,
         sandbox: BackfillSandbox,
@@ -337,6 +722,36 @@ class BackfillCliDifferentialTests(unittest.TestCase):
             cursor,
             "--run-id",
             run_id,
+            "--json",
+            extra_environment=extra_environment,
+        )
+
+    def run_apply(
+        self,
+        sandbox: BackfillSandbox,
+        binary: Path,
+        run_id: str,
+        *,
+        extra_environment: dict[str, str] | None = None,
+        cursor: str | None = None,
+        deploy: str | None = None,
+    ):
+        cursor = self.cursor if cursor is None else cursor
+        deploy = self.deploy if deploy is None else deploy
+        return sandbox.run_cli(
+            binary,
+            "backfill-plan",
+            "--store",
+            "alpha-store",
+            "--root",
+            str(sandbox.root),
+            "--deploy-ref",
+            deploy,
+            "--cursor",
+            cursor,
+            "--run-id",
+            run_id,
+            "--apply",
             "--json",
             extra_environment=extra_environment,
         )
@@ -406,12 +821,22 @@ def normalize_git_events(
     normalized = copy.deepcopy(events)
     root_text = str(root)
     frozen_roots = []
+    transaction_roots = []
     for event in normalized:
         argv = event.get("argv")
         if isinstance(argv, list) and "clone" in argv:
             frozen_roots.append(str(argv[-1]))
+        if (
+            isinstance(argv, list)
+            and len(argv) >= 2
+            and "worktree" in argv
+            and "add" in argv
+        ):
+            transaction_roots.append(str(argv[-2]))
     if len(frozen_roots) > 1:
         raise AssertionError("backfill Git trace contains multiple frozen clones")
+    if len(transaction_roots) > 1:
+        raise AssertionError("backfill Git trace contains multiple private worktrees")
 
     def normalize_path(value: object) -> object:
         if not isinstance(value, str):
@@ -419,6 +844,8 @@ def normalize_git_events(
         value = value.replace(root_text, "<ROOT>")
         for frozen_root in frozen_roots:
             value = value.replace(frozen_root, "<FROZEN>")
+        for transaction_root in transaction_roots:
+            value = value.replace(transaction_root, "<TRANSACTION>")
         return value
 
     for event in normalized:

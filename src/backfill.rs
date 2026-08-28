@@ -277,6 +277,27 @@ pub struct BackfillOutput {
     pub result_error: Option<BackfillError>,
 }
 
+#[derive(Clone, Debug)]
+pub struct PreparedBackfill {
+    report: Report,
+    writes: Vec<PreparedWrite>,
+    root: PathBuf,
+    apply: bool,
+    preflight_error: Option<BackfillError>,
+    governance_commit: String,
+    require_stable_governance: bool,
+}
+
+impl PreparedBackfill {
+    pub fn report(&self) -> Report {
+        self.report.clone()
+    }
+
+    pub fn prepared_writes(&self) -> &[PreparedWrite] {
+        &self.writes
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ParsedBackfillArguments {
     pub root: PathBuf,
@@ -393,11 +414,6 @@ fn backfill_option_error(error: impl fmt::Display) -> BackfillError {
 pub fn run_backfill_arguments(arguments: Vec<OsString>) -> Result<BackfillOutput, BackfillError> {
     let parsed = parse_backfill_arguments(arguments)?;
     validate_backfill_arguments(&parsed)?;
-    if parsed.apply {
-        return Err(BackfillError::new(
-            "backfill apply requires the local apply capability",
-        ));
-    }
 
     let begun = begin_runtime(BeginRunOptions {
         root: parsed.root.clone(),
@@ -410,10 +426,16 @@ pub fn run_backfill_arguments(arguments: Vec<OsString>) -> Result<BackfillOutput
     let runtime_cannot_claim = begun.provenance.cannot_claim.clone();
     let mut runtime = begun.run;
     let mut report = empty_runtime_report();
-    let operation_error = match prepare_backfill_report(&parsed, &runtime) {
+    let operation_error = match prepare_backfill(&parsed, &runtime) {
         Ok(prepared) => {
-            report = prepared;
-            validate_backfill_plan_source_stable(&parsed.root, &runtime, &report).err()
+            report = prepared.report();
+            match execute_prepared_backfill(&prepared) {
+                Ok(executed) => {
+                    report = executed;
+                    validate_backfill_plan_source_stable(&parsed.root, &runtime, &report).err()
+                }
+                Err(error) => Some(error),
+            }
         }
         Err(error) => Some(error),
     };
@@ -486,12 +508,13 @@ fn empty_runtime_report() -> Report {
     }
 }
 
-fn prepare_backfill_report(
+pub fn prepare_backfill(
     options: &ParsedBackfillArguments,
     runtime: &Run,
-) -> Result<Report, BackfillError> {
+) -> Result<PreparedBackfill, BackfillError> {
     let project =
         resolve_project_store(&options.root, &options.store).map_err(backfill_option_error)?;
+    let root = absolute_path(&options.root)?;
     let mut git = WorkflowGitSession::default();
     let cursor_commit = resolve_requested_commit(
         &mut git,
@@ -519,12 +542,14 @@ fn prepare_backfill_report(
         &deploy_commit,
     )?;
 
-    let materialized_files = if requires_materialized_locale(&window, &project) {
+    let require_stable_governance = requires_materialized_locale(&window, &project);
+    let (apply_governance_commit, materialized_files) = if require_stable_governance {
         let frozen_commit =
             stable_locale_governance_commit(&options.root, &options.store, runtime)?;
-        freeze_materialized_files(&options.root, &frozen_commit, &options.store)?
+        let files = freeze_materialized_files(&options.root, &frozen_commit, &options.store)?;
+        (frozen_commit, files)
     } else {
-        Vec::new()
+        (String::new(), Vec::new())
     };
     let semantic = prepare_semantic_plan(SemanticPrepareOptions {
         root: &options.root,
@@ -534,8 +559,9 @@ fn prepare_backfill_report(
         window: &window,
         materialized_files: &materialized_files,
     })?;
-
-    Ok(Report {
+    let preflight_error =
+        apply_preflight_error(options.apply, &semantic, &project.store.overlay_path);
+    let report = Report {
         stage: BACKFILL_STAGE.to_owned(),
         store: options.store.clone(),
         shopify_store: project.store.shopify_store,
@@ -546,14 +572,23 @@ fn prepare_backfill_report(
         deploy_ref: options.deploy_ref.clone(),
         commit_range: format!("{}..{}", options.cursor, options.deploy_ref),
         head_commit: deploy_commit,
-        apply: false,
+        apply: options.apply,
         remote_write: false,
-        accepted_paths: nullable_vec(semantic.accepted_paths),
-        rejected_paths: nullable_vec(semantic.rejected_paths),
-        semantic_diff_summary: nullable_vec(semantic.semantic_diff_summary),
+        accepted_paths: nullable_vec(semantic.accepted_paths.clone()),
+        rejected_paths: nullable_vec(semantic.rejected_paths.clone()),
+        semantic_diff_summary: nullable_vec(semantic.semantic_diff_summary.clone()),
         path_provenance: window.provenance,
         artifact_excluded_paths: window.artifact_excluded_paths,
         cannot_claim: BACKFILL_CANNOT_CLAIM.map(str::to_owned).to_vec(),
+    };
+    Ok(PreparedBackfill {
+        report,
+        writes: semantic.prepared_writes,
+        root,
+        apply: options.apply,
+        preflight_error,
+        governance_commit: apply_governance_commit,
+        require_stable_governance,
     })
 }
 
@@ -589,6 +624,54 @@ fn current_backfill_branch(
 
 fn nullable_vec<T>(values: Vec<T>) -> Option<Vec<T>> {
     (!values.is_empty()).then_some(values)
+}
+
+fn apply_preflight_error(
+    apply: bool,
+    semantic: &SemanticBatchPlan,
+    store_overlay_path: &str,
+) -> Option<BackfillError> {
+    if !apply {
+        return None;
+    }
+    let mut decisions = BTreeMap::new();
+    for decision in semantic
+        .accepted_paths
+        .iter()
+        .chain(semantic.rejected_paths.iter())
+    {
+        decisions.insert(decision.path.as_str(), decision);
+    }
+    let mut error = None;
+    for decision in decisions.into_values() {
+        if decision.reason == "unknown_provenance_deferred"
+            && classify_path(&decision.path, store_overlay_path).status == "accepted"
+        {
+            error = Some(BackfillError::new(format!(
+                "cannot apply with unknown provenance routine JSON {:?}",
+                decision.path
+            )));
+            continue;
+        }
+        if decision.reason == "candidate_deletion_deferred" {
+            error = Some(BackfillError::new(format!(
+                "cannot apply candidate deletion {}: candidate path was deleted",
+                decision.path
+            )));
+            continue;
+        }
+        if let Some(summary) = decision
+            .semantic
+            .as_ref()
+            .filter(|summary| !summary.error.is_empty())
+        {
+            error = Some(BackfillError::new(format!(
+                "cannot apply {}: {}",
+                decision.path, summary.error
+            )));
+        }
+    }
+    error
 }
 
 fn requires_materialized_locale(window: &CursorWindow, project: &ProjectStore) -> bool {
@@ -633,6 +716,453 @@ fn stable_locale_governance_commit(
         ));
     }
     Ok(expected)
+}
+
+pub fn execute_prepared_backfill(prepared: &PreparedBackfill) -> Result<Report, BackfillError> {
+    let report = prepared.report();
+    if !prepared.apply {
+        return Ok(report);
+    }
+    if let Some(error) = prepared.preflight_error.as_ref() {
+        return Err(error.clone());
+    }
+    verify_prepared_governance_source(prepared)?;
+    verify_prepared_preimages(prepared)?;
+
+    let patch = build_binary_patch(prepared)?;
+    verify_prepared_governance_source(prepared)?;
+    verify_prepared_preimages(prepared)?;
+    if !patch.is_empty() {
+        let mut git = WorkflowGitSession::default();
+        run_git_with_input(
+            &mut git,
+            &prepared.root,
+            [
+                "apply".into(),
+                "--binary".into(),
+                "--whitespace=nowarn".into(),
+                "-".into(),
+            ],
+            &patch,
+            "apply frozen backfill patch",
+        )?;
+    }
+    Ok(report)
+}
+
+fn verify_prepared_governance_source(prepared: &PreparedBackfill) -> Result<(), BackfillError> {
+    if !prepared.require_stable_governance {
+        return Ok(());
+    }
+    let current = inspect_source(&prepared.root).map_err(|error| {
+        BackfillError::process(
+            format!("reinspect locale governance source: {error}"),
+            error.exit_code(),
+        )
+    })?;
+    if current.commit != prepared.governance_commit || current.worktree_dirty || current.detached {
+        return Err(BackfillError::new(format!(
+            "locale governance source is not stable: expected_commit={} current_commit={} dirty={} detached={}",
+            prepared.governance_commit, current.commit, current.worktree_dirty, current.detached,
+        )));
+    }
+    Ok(())
+}
+
+fn verify_prepared_preimages(prepared: &PreparedBackfill) -> Result<(), BackfillError> {
+    for write in &prepared.writes {
+        validate_prepared_target(&prepared.root, write)?;
+    }
+    Ok(())
+}
+
+fn validate_prepared_target(root: &Path, write: &PreparedWrite) -> Result<(), BackfillError> {
+    let relative = prepared_target_path(write)?;
+    let target = root.join(&relative);
+    reject_symlinks_below(root, &target, "prepared target path").map_err(|error| {
+        BackfillError::new(format!(
+            "backfill target {} changed after backfill prepare: {error}",
+            write.relative_path
+        ))
+    })?;
+    let (content, exists) = match fs::read(&target) {
+        Ok(content) => (content, true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (Vec::new(), false),
+        Err(error) => {
+            return Err(BackfillError::new(format!(
+                "backfill target {} changed after backfill prepare: {error}",
+                write.relative_path
+            )));
+        }
+    };
+    if exists != write.target_exists || content != write.target_content {
+        return Err(BackfillError::new(format!(
+            "backfill target {} changed after backfill prepare",
+            write.relative_path
+        )));
+    }
+    let mode = if exists {
+        filesystem_git_mode(&target).map_err(|error| {
+            BackfillError::new(format!(
+                "backfill target {} changed after backfill prepare: {error}",
+                write.relative_path
+            ))
+        })?
+    } else {
+        String::new()
+    };
+    if mode != write.target_mode {
+        return Err(BackfillError::new(format!(
+            "backfill target {} mode changed after backfill prepare",
+            write.relative_path
+        )));
+    }
+    Ok(())
+}
+
+fn build_binary_patch(prepared: &PreparedBackfill) -> Result<Vec<u8>, BackfillError> {
+    let head_commit = if prepared.governance_commit.is_empty() {
+        let mut git = WorkflowGitSession::default();
+        resolve_requested_commit(
+            &mut git,
+            &prepared.root,
+            "HEAD",
+            "resolve backfill patch source commit",
+        )?
+    } else {
+        prepared.governance_commit.clone()
+    };
+    let transaction = begin_detached_worktree(&prepared.root, &head_commit)?;
+    let operation = build_binary_patch_in_worktree(&transaction.worktree, &prepared.writes);
+    let cleanup = close_detached_worktree(&transaction);
+    match (operation, cleanup) {
+        (Ok(patch), Ok(())) => Ok(patch),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(_), Err(error)) => Err(error),
+        (Err(error), Err(cleanup_error)) => Err(BackfillError::process(
+            format!("{error}; additionally {cleanup_error}"),
+            error.exit_code(),
+        )),
+    }
+}
+
+struct DetachedBackfillWorktree {
+    repository: PathBuf,
+    container: PathBuf,
+    worktree: PathBuf,
+}
+
+fn begin_detached_worktree(
+    root: &Path,
+    commit: &str,
+) -> Result<DetachedBackfillWorktree, BackfillError> {
+    let parent = root
+        .parent()
+        .ok_or_else(|| BackfillError::new("backfill project root has no parent directory"))?;
+    let base = root
+        .file_name()
+        .ok_or_else(|| BackfillError::new("backfill project root has no final component"))?
+        .to_string_lossy();
+    let prefix = format!(".{base}-backfill-transaction-");
+    for entry in fs::read_dir(parent)
+        .map_err(|error| BackfillError::new(format!("inspect backfill transactions: {error}")))?
+    {
+        let entry = entry.map_err(|error| {
+            BackfillError::new(format!("inspect backfill transaction entry: {error}"))
+        })?;
+        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+            let retained = entry.path();
+            return Err(BackfillError::new(format!(
+                "stale backfill transaction at {}; recover with git -C {} worktree remove --force {}, then remove the empty transaction directory",
+                retained.display(),
+                root.display(),
+                retained.join("worktree").display(),
+            )));
+        }
+    }
+
+    let mut container = None;
+    for _ in 0..32 {
+        let mut random = [0_u8; 8];
+        getrandom::fill(&mut random)
+            .map_err(|_| BackfillError::new("create detached backfill transaction"))?;
+        let suffix = random
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let candidate = parent.join(format!("{prefix}{suffix}"));
+        match fs::create_dir(&candidate) {
+            Ok(()) => {
+                container = Some(candidate);
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(BackfillError::new(format!(
+                    "create detached backfill transaction: {error}"
+                )));
+            }
+        }
+    }
+    let container = container
+        .ok_or_else(|| BackfillError::new("create unique detached backfill transaction"))?;
+    let transaction = DetachedBackfillWorktree {
+        repository: root.to_path_buf(),
+        worktree: container.join("worktree"),
+        container,
+    };
+    let mut git = WorkflowGitSession::default();
+    if let Err(error) = run_git(
+        &mut git,
+        &transaction.repository,
+        [
+            "worktree".into(),
+            "add".into(),
+            "--detach".into(),
+            transaction.worktree.as_os_str().to_owned(),
+            commit.into(),
+        ],
+        "create detached backfill worktree",
+    ) {
+        return match fs::remove_dir(&transaction.container) {
+            Ok(()) => Err(error),
+            Err(cleanup_error) => Err(BackfillError::process(
+                format!(
+                    "{error}; transaction retained at {}: {cleanup_error}",
+                    transaction.container.display()
+                ),
+                error.exit_code(),
+            )),
+        };
+    }
+    Ok(transaction)
+}
+
+fn close_detached_worktree(transaction: &DetachedBackfillWorktree) -> Result<(), BackfillError> {
+    let mut git = WorkflowGitSession::default();
+    run_git(
+        &mut git,
+        &transaction.repository,
+        [
+            "worktree".into(),
+            "remove".into(),
+            "--force".into(),
+            transaction.worktree.as_os_str().to_owned(),
+        ],
+        "remove detached backfill worktree",
+    )
+    .map_err(|error| {
+        BackfillError::process(
+            format!(
+                "backfill transaction cleanup failed at {}; recover with git -C {} worktree remove --force {}: {error}",
+                transaction.container.display(),
+                transaction.repository.display(),
+                transaction.worktree.display(),
+            ),
+            error.exit_code(),
+        )
+    })?;
+    fs::remove_dir(&transaction.container).map_err(|error| {
+        BackfillError::new(format!(
+            "backfill transaction cleanup left empty directory {}: {error}",
+            transaction.container.display()
+        ))
+    })
+}
+
+fn build_binary_patch_in_worktree(
+    worktree: &Path,
+    writes: &[PreparedWrite],
+) -> Result<Vec<u8>, BackfillError> {
+    let mut git = WorkflowGitSession::default();
+    materialize_private_writes(worktree, writes, false)?;
+    let paths = add_prepared_paths(&mut git, worktree, writes, false)?;
+    let before = run_git(
+        &mut git,
+        worktree,
+        ["write-tree".into()],
+        "write frozen backfill preimage tree",
+    )?;
+    materialize_private_writes(worktree, writes, true)?;
+    add_prepared_paths(&mut git, worktree, writes, true)?;
+    let after = run_git(
+        &mut git,
+        worktree,
+        ["write-tree".into()],
+        "write frozen backfill desired tree",
+    )?;
+    let before = go_lossy_utf8(trim_space_bytes(&before));
+    let after = go_lossy_utf8(trim_space_bytes(&after));
+    if before == after {
+        return Ok(Vec::new());
+    }
+    let mut arguments = vec![
+        "diff".into(),
+        "--binary".into(),
+        "--full-index".into(),
+        "--no-ext-diff".into(),
+        before.into(),
+        after.into(),
+        "--".into(),
+    ];
+    arguments.extend(paths.into_iter().map(OsString::from));
+    run_git_arguments(
+        &mut git,
+        worktree,
+        arguments,
+        "build frozen binary backfill patch",
+    )
+}
+
+fn materialize_private_writes(
+    worktree: &Path,
+    writes: &[PreparedWrite],
+    desired: bool,
+) -> Result<(), BackfillError> {
+    for write in writes {
+        let relative = prepared_target_path(write)?;
+        let (exists, content, mode) = if desired {
+            (
+                true,
+                write.materialized_content.as_slice(),
+                write.desired_mode.as_str(),
+            )
+        } else {
+            (
+                write.target_exists,
+                write.target_content.as_slice(),
+                write.target_mode.as_str(),
+            )
+        };
+        write_private_target(worktree, &relative, exists, content, mode).map_err(|error| {
+            BackfillError::new(format!(
+                "materialize frozen {} {}: {error}",
+                if desired { "write" } else { "preimage" },
+                relative
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+fn add_prepared_paths(
+    git: &mut WorkflowGitSession,
+    worktree: &Path,
+    writes: &[PreparedWrite],
+    desired: bool,
+) -> Result<Vec<String>, BackfillError> {
+    let mut paths = Vec::with_capacity(writes.len());
+    let mut stage_paths = Vec::with_capacity(writes.len());
+    for write in writes {
+        let relative = prepared_target_path(write)?;
+        paths.push(relative.clone());
+        if desired || write.target_exists {
+            stage_paths.push(relative);
+        }
+    }
+    if !stage_paths.is_empty() {
+        let mut arguments = vec!["add".into(), "-A".into(), "--".into()];
+        arguments.extend(stage_paths.into_iter().map(OsString::from));
+        run_git_arguments(git, worktree, arguments, "stage frozen backfill paths")?;
+    }
+    for write in writes {
+        let (exists, mode) = if desired {
+            (true, write.desired_mode.as_str())
+        } else {
+            (write.target_exists, write.target_mode.as_str())
+        };
+        if !exists {
+            continue;
+        }
+        let relative = prepared_target_path(write)?;
+        let chmod = match mode {
+            GIT_MODE_REGULAR => "--chmod=-x",
+            GIT_MODE_EXECUTABLE => "--chmod=+x",
+            _ => {
+                return Err(BackfillError::new(format!(
+                    "unsupported frozen Git mode {mode:?}"
+                )));
+            }
+        };
+        run_git(
+            git,
+            worktree,
+            [
+                "update-index".into(),
+                chmod.into(),
+                "--".into(),
+                relative.into(),
+            ],
+            "set frozen backfill path mode",
+        )?;
+    }
+    Ok(paths)
+}
+
+fn prepared_target_path(write: &PreparedWrite) -> Result<String, BackfillError> {
+    let Some(clean) = clean_theme_path(&write.target_path) else {
+        return Err(BackfillError::new(format!(
+            "invalid frozen backfill target path {:?}",
+            write.target_path
+        )));
+    };
+    Ok(clean)
+}
+
+fn write_private_target(
+    worktree: &Path,
+    relative: &str,
+    exists: bool,
+    content: &[u8],
+    mode: &str,
+) -> Result<(), BackfillError> {
+    let target = worktree.join(relative);
+    match fs::symlink_metadata(&target) {
+        Ok(metadata) if metadata.is_dir() => {
+            return Err(BackfillError::new("private target is a directory"));
+        }
+        Ok(_) => fs::remove_file(&target)
+            .map_err(|error| BackfillError::new(format!("remove private target: {error}")))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(BackfillError::new(format!(
+                "inspect private target: {error}"
+            )));
+        }
+    }
+    if !exists {
+        return Ok(());
+    }
+    private_mode(mode)?;
+    let parent = target
+        .parent()
+        .ok_or_else(|| BackfillError::new("private target has no parent"))?;
+    fs::create_dir_all(parent)
+        .map_err(|error| BackfillError::new(format!("create private target parent: {error}")))?;
+    fs::write(&target, content)
+        .map_err(|error| BackfillError::new(format!("write private target: {error}")))?;
+    set_private_mode(&target, mode)
+}
+
+fn private_mode(mode: &str) -> Result<u32, BackfillError> {
+    match mode {
+        GIT_MODE_REGULAR => Ok(0o644),
+        GIT_MODE_EXECUTABLE => Ok(0o755),
+        _ => Err(BackfillError::new(format!(
+            "unsupported frozen Git mode {mode:?}"
+        ))),
+    }
+}
+
+#[cfg(unix)]
+fn set_private_mode(path: &Path, mode: &str) -> Result<(), BackfillError> {
+    fs::set_permissions(path, fs::Permissions::from_mode(private_mode(mode)?))
+        .map_err(|error| BackfillError::new(format!("set private target mode: {error}")))
+}
+
+#[cfg(not(unix))]
+fn set_private_mode(_path: &Path, mode: &str) -> Result<(), BackfillError> {
+    private_mode(mode).map(|_| ())
 }
 
 struct TemporaryFrozenRepository {
@@ -1287,12 +1817,37 @@ fn run_git<const N: usize>(
     arguments: [OsString; N],
     context: impl Into<String>,
 ) -> Result<Vec<u8>, BackfillError> {
+    run_git_arguments(git, root, arguments, context)
+}
+
+fn run_git_arguments(
+    git: &mut WorkflowGitSession,
+    root: &Path,
+    arguments: impl IntoIterator<Item = OsString>,
+    context: impl Into<String>,
+) -> Result<Vec<u8>, BackfillError> {
     git.run_combined(root, arguments).map_err(|error| {
         BackfillError::process(
             format!("{}: {error}", context.into()),
             error.discovered_exit_code(),
         )
     })
+}
+
+fn run_git_with_input<const N: usize>(
+    git: &mut WorkflowGitSession,
+    root: &Path,
+    arguments: [OsString; N],
+    input: &[u8],
+    context: impl Into<String>,
+) -> Result<Vec<u8>, BackfillError> {
+    git.run_combined_with_input(root, arguments, input)
+        .map_err(|error| {
+            BackfillError::process(
+                format!("{}: {error}", context.into()),
+                error.discovered_exit_code(),
+            )
+        })
 }
 
 fn run_git_stdout<const N: usize>(

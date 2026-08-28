@@ -16,6 +16,8 @@ PROJECT_FIXTURE = REPOSITORY_ROOT / "tests" / "fixtures" / "minimal-project"
 GIT_FIXTURE = REPOSITORY_ROOT / "tests" / "fixtures" / "fake_backfill_cli_git.py"
 BOT_NAME = "shopify[bot]"
 BOT_EMAIL = "79544226+shopify[bot]@users.noreply.github.com"
+CANDIDATE_BODY = b'{"remote":{"heading":"Candidate"}}\n'
+NOOP_BODY = b'{"remote":{"heading":"Same"}}\n'
 
 
 class BackfillSandbox:
@@ -108,7 +110,7 @@ raise SystemExit(97)
             raise AssertionError(f"neutral Git fixture failed: {completed.stderr}")
         return completed.stdout.strip()
 
-    def seed_operational_history(self) -> tuple[str, str]:
+    def _initialize_repository(self) -> None:
         self.git("init", "-q", "-b", "config/alpha-store")
         self.git("config", "user.name", "Neutral Author")
         self.git("config", "user.email", "author@example.test")
@@ -116,80 +118,124 @@ raise SystemExit(97)
         self.git("config", "tag.gpgsign", "false")
         self.git("config", "core.hooksPath", "/dev/null")
         (self.root / ".gitignore").write_text("/.runtime/\n", encoding="utf-8")
-        self.git("add", ".")
+
+    def _commit(self, message: str, date: str, *, bot: bool = False) -> None:
+        identity = (
+            ["-c", f"user.name={BOT_NAME}", "-c", f"user.email={BOT_EMAIL}"]
+            if bot
+            else []
+        )
         self.git(
+            *identity,
             "commit",
             "-qm",
-            "synthetic base",
-            environment={
-                "GIT_AUTHOR_DATE": "2024-01-01T00:00:00Z",
-                "GIT_COMMITTER_DATE": "2024-01-01T00:00:00Z",
-            },
+            message,
+            environment={"GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date},
         )
+
+    def seed_operational_history(self) -> tuple[str, str]:
+        self._initialize_repository()
+        self.git("add", ".")
+        self._commit("synthetic base", "2024-01-01T00:00:00Z")
         cursor = self.git("rev-parse", "HEAD")
 
         candidate = self.root / "templates" / "index.json"
         candidate.parent.mkdir(parents=True)
-        candidate.write_bytes(b'{"remote":{"heading":"Candidate"}}\n')
+        candidate.write_bytes(CANDIDATE_BODY)
         self.git("add", "templates/index.json")
-        self.git(
-            "-c",
-            f"user.name={BOT_NAME}",
-            "-c",
-            f"user.email={BOT_EMAIL}",
-            "commit",
-            "-qm",
-            "synthetic operational JSON",
-            environment={
-                "GIT_AUTHOR_DATE": "2024-01-02T00:00:00Z",
-                "GIT_COMMITTER_DATE": "2024-01-02T00:00:00Z",
-            },
+        self._commit(
+            "synthetic operational JSON", "2024-01-02T00:00:00Z", bot=True
         )
         deploy = self.git("rev-parse", "HEAD")
         return cursor, deploy
 
     def seed_locale_operational_history(self) -> tuple[str, str]:
-        self.git("init", "-q", "-b", "config/alpha-store")
-        self.git("config", "user.name", "Neutral Author")
-        self.git("config", "user.email", "author@example.test")
-        self.git("config", "commit.gpgsign", "false")
-        self.git("config", "tag.gpgsign", "false")
-        self.git("config", "core.hooksPath", "/dev/null")
-        (self.root / ".gitignore").write_text("/.runtime/\n", encoding="utf-8")
+        self._initialize_repository()
         owner = self.root / "overlays" / "locales" / "en.default.json"
         owner.parent.mkdir(parents=True)
         owner.write_bytes(b'{"heading":"Current"}\n')
         self.git("add", ".")
-        self.git(
-            "commit",
-            "-qm",
-            "synthetic locale base",
-            environment={
-                "GIT_AUTHOR_DATE": "2024-01-01T00:00:00Z",
-                "GIT_COMMITTER_DATE": "2024-01-01T00:00:00Z",
-            },
-        )
+        self._commit("synthetic locale base", "2024-01-01T00:00:00Z")
         cursor = self.git("rev-parse", "HEAD")
 
         candidate = self.root / "locales" / "en.default.json"
         candidate.parent.mkdir(parents=True)
         candidate.write_bytes(b'{"heading":"Candidate"}\n')
         self.git("add", "locales/en.default.json")
-        self.git(
-            "-c",
-            f"user.name={BOT_NAME}",
-            "-c",
-            f"user.email={BOT_EMAIL}",
-            "commit",
-            "-qm",
-            "synthetic operational locale",
-            environment={
-                "GIT_AUTHOR_DATE": "2024-01-02T00:00:00Z",
-                "GIT_COMMITTER_DATE": "2024-01-02T00:00:00Z",
-            },
+        self._commit(
+            "synthetic operational locale", "2024-01-02T00:00:00Z", bot=True
         )
         deploy = self.git("rev-parse", "HEAD")
         return cursor, deploy
+
+    def seed_multi_write_operational_history(self) -> tuple[str, str]:
+        self._initialize_repository()
+        self.git("add", ".")
+        self._commit("synthetic multi base", "2024-01-01T00:00:00Z")
+        cursor = self.git("rev-parse", "HEAD")
+
+        template = self.root / "templates" / "index.json"
+        section = self.root / "sections" / "header-group.json"
+        template.parent.mkdir(parents=True)
+        section.parent.mkdir(parents=True)
+        template.write_bytes(CANDIDATE_BODY)
+        section.write_bytes(b'{"type":"header","settings":{"enabled":true}}\n')
+        section.chmod(0o755)
+        self.git("add", "templates/index.json", "sections/header-group.json")
+        self._commit(
+            "synthetic multi operational JSON",
+            "2024-01-02T00:00:00Z",
+            bot=True,
+        )
+        return cursor, self.git("rev-parse", "HEAD")
+
+    def seed_noop_operational_history(self) -> tuple[str, str]:
+        self._initialize_repository()
+        owner = self.root / "stores" / "alpha-store" / "templates" / "index.json"
+        owner.parent.mkdir(parents=True, exist_ok=True)
+        owner.write_bytes(NOOP_BODY)
+        self.git("add", ".")
+        self._commit("synthetic no-op base", "2024-01-01T00:00:00Z")
+        cursor = self.git("rev-parse", "HEAD")
+
+        candidate = self.root / "templates" / "index.json"
+        candidate.parent.mkdir(parents=True)
+        candidate.write_bytes(NOOP_BODY)
+        self.git("add", "templates/index.json")
+        self._commit("synthetic no-op candidate", "2024-01-02T00:00:00Z", bot=True)
+        return cursor, self.git("rev-parse", "HEAD")
+
+    def seed_mixed_unknown_history(self) -> tuple[str, str]:
+        self._initialize_repository()
+        self.git("add", ".")
+        self._commit("synthetic blocker base", "2024-01-01T00:00:00Z")
+        cursor = self.git("rev-parse", "HEAD")
+
+        template = self.root / "templates" / "index.json"
+        template.parent.mkdir(parents=True)
+        template.write_bytes(CANDIDATE_BODY)
+        self.git("add", "templates/index.json")
+        self._commit("synthetic trusted JSON", "2024-01-02T00:00:00Z", bot=True)
+
+        unknown = self.root / "config" / "settings_data.json"
+        unknown.parent.mkdir(parents=True)
+        unknown.write_bytes(b'{"current":{"color":"human"}}\n')
+        self.git("add", "config/settings_data.json")
+        self._commit("synthetic unknown JSON", "2024-01-03T00:00:00Z")
+        return cursor, self.git("rev-parse", "HEAD")
+
+    def seed_deferred_locale_history(self) -> tuple[str, str]:
+        self._initialize_repository()
+        self.git("add", ".")
+        self._commit("synthetic deferred base", "2024-01-01T00:00:00Z")
+        cursor = self.git("rev-parse", "HEAD")
+
+        locale = self.root / "locales" / "en.default.json"
+        locale.parent.mkdir(parents=True)
+        locale.write_bytes(b'{"heading":"Human"}\n')
+        self.git("add", "locales/en.default.json")
+        self._commit("synthetic deferred locale", "2024-01-02T00:00:00Z")
+        return cursor, self.git("rev-parse", "HEAD")
 
     def git_events(self) -> list[dict[str, Any]]:
         if not self.git_log.exists():

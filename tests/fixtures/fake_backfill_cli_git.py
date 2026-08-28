@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -8,15 +9,16 @@ import sys
 
 
 arguments = sys.argv[1:]
+stdin_body = sys.stdin.buffer.read()
+event = {"argv": arguments, "cwd": os.getcwd()}
+if stdin_body:
+    event["stdin_sha256"] = hashlib.sha256(stdin_body).hexdigest()
+    event["stdin_size"] = len(stdin_body)
 with Path(os.environ["BACKFILL_FAKE_GIT_LOG"]).open(
     "a", encoding="utf-8"
 ) as event_log:
     event_log.write(
-        json.dumps(
-            {"argv": arguments, "cwd": os.getcwd()},
-            sort_keys=True,
-            separators=(",", ":"),
-        )
+        json.dumps(event, sort_keys=True, separators=(",", ":"))
         + "\n"
     )
 
@@ -37,10 +39,21 @@ environment = {
 }
 completed = subprocess.run(
     [os.environ["BACKFILL_REAL_GIT"], *arguments],
-    stdin=sys.stdin.buffer,
+    input=stdin_body,
     stdout=sys.stdout.buffer,
     stderr=sys.stderr.buffer,
     env=environment,
     check=False,
 )
+after_success_match = os.environ.get("BACKFILL_FAKE_GIT_AFTER_SUCCESS_MATCH", "")
+mutate_relative = os.environ.get("BACKFILL_FAKE_GIT_MUTATE_RELATIVE", "")
+if (
+    completed.returncode == 0
+    and after_success_match
+    and after_success_match in "\0".join(arguments)
+    and mutate_relative
+):
+    target = Path.cwd() / mutate_relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b'{"synthetic":"unexpected"}\n')
 raise SystemExit(completed.returncode)
