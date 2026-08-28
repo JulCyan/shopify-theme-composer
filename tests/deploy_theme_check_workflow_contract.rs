@@ -515,7 +515,17 @@ fn ratchet_path_keeps_baseline_until_after_stability_then_cleans_lifo() {
     assert_eq!(evidence["baseline_commit"], DEPLOY_REF);
     assert_eq!(evidence["candidate_errors"], 1);
     assert_eq!(evidence["baseline_errors"], 1);
-    assert_eq!(evidence["blocking_errors"], serde_json::json!([]));
+    for field in [
+        "changed_files",
+        "removed_files",
+        "unchanged_mismatch_files",
+        "blocking_errors",
+    ] {
+        assert!(
+            evidence[field].is_null(),
+            "source nil slice must stay JSON null for {field}"
+        );
+    }
     assert_eq!(evidence.as_object().expect("closed object").len(), 27);
 }
 

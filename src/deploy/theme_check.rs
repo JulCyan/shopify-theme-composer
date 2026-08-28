@@ -1859,7 +1859,12 @@ where
     let identity_before = runtime.sample_identity()?;
     let candidate = runtime.run_candidate()?;
     if runtime.candidate_error_count(&candidate) == 0 {
-        let identity_after = runtime.sample_identity()?;
+        let identity_after = runtime.sample_identity().map_err(|_| {
+            ThemeCheckError::new(
+                "identity-after",
+                "Shopify CLI identity changed during Theme Check",
+            )
+        })?;
         if identity_after != identity_before {
             return Err(ThemeCheckError::new(
                 "identity-mismatch",
@@ -1875,7 +1880,12 @@ where
 
     let mut baseline = runtime.prepare_baseline()?;
     let baseline = runtime.run_baseline(&mut baseline)?;
-    let identity_after = runtime.sample_identity()?;
+    let identity_after = runtime.sample_identity().map_err(|_| {
+        ThemeCheckError::new(
+            "identity-after",
+            "Shopify CLI identity changed during Theme Check",
+        )
+    })?;
     if identity_after != identity_before {
         return Err(ThemeCheckError::new(
             "identity-mismatch",
@@ -3770,13 +3780,21 @@ fn ratchet_theme_check_evidence(
         "candidate_infos": report.candidate_infos,
         "baseline_infos": report.baseline_infos,
         "warning_delta": report.warning_delta,
-        "changed_files": report.changed_files,
-        "removed_files": report.removed_files,
-        "unchanged_mismatch_files": report.unchanged_mismatch_files,
-        "blocking_errors": report.blocking_errors,
+        "changed_files": source_nil_slice_json(&report.changed_files),
+        "removed_files": source_nil_slice_json(&report.removed_files),
+        "unchanged_mismatch_files": source_nil_slice_json(&report.unchanged_mismatch_files),
+        "blocking_errors": source_nil_slice_json(&report.blocking_errors),
         "baseline_text_status": "parsed",
         "baseline_json_status": "parsed",
     })
+}
+
+fn source_nil_slice_json<T: Serialize>(values: &[T]) -> serde_json::Value {
+    if values.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::to_value(values).expect("Theme Check evidence values serialize")
+    }
 }
 
 struct SystemFrozenThemeCheckRunRuntime<'a> {

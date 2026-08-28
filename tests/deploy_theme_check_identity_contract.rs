@@ -343,6 +343,11 @@ fn after_error_or_mismatch_never_reaches_input_stability() {
         .expect_err("after failure");
     assert_eq!(error.category(), "identity-after");
     assert_eq!(
+        error.to_string(),
+        "Shopify CLI identity changed during Theme Check"
+    );
+    assert_eq!(error.exit_code(), None);
+    assert_eq!(
         after_error.events,
         ["identity-before", "candidate-run", "identity-after"]
     );

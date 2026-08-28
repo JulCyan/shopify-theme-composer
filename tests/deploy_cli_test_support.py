@@ -555,11 +555,12 @@ if arguments == ["theme", "list", "--store", "example.myshopify.com", "--json"]:
 
 if arguments[:2] == ["theme", "check"]:
     output_kind = arguments[arguments.index("--output") + 1]
+    scenario = os.environ.get("COMPOSER_DEPLOY_THEME_CHECK_SCENARIO")
     if output_kind == "text":
-        if os.environ.get("COMPOSER_DEPLOY_THEME_CHECK_SCENARIO") == "text-parse-failure":
+        if scenario == "text-parse-failure":
             sys.stdout.write("synthetic Theme Check text without a summary marker\n")
             raise SystemExit(0)
-        if os.environ.get("COMPOSER_DEPLOY_THEME_CHECK_SCENARIO") == "consistency-severity-failure":
+        if scenario == "consistency-severity-failure":
             sys.stdout.write(
                 "synthetic Theme Check consistency raw sentinel\n"
                 "Theme Check Summary.\n1 file inspected\n"
@@ -570,6 +571,13 @@ if arguments[:2] == ["theme", "check"]:
         theme_root = Path(arguments[arguments.index("--path") + 1])
         inspected = sum(1 for path in theme_root.rglob("*") if path.is_file())
         noun = "file" if inspected == 1 else "files"
+        if scenario == "inherited-error":
+            sys.stdout.write(
+                f"Theme Check Summary.\n{inspected} {noun} inspected\n"
+                "with 1 total offenses found across 1 files.\n"
+                "1 errors.\n"
+            )
+            raise SystemExit(1)
         sys.stdout.write(
             f"Theme Check Summary.\n{inspected} {noun} inspected\n"
             "with no offenses found.\n"
@@ -579,7 +587,24 @@ if arguments[:2] == ["theme", "check"]:
         if os.environ.get("COMPOSER_DEPLOY_THEME_CHECK_SCENARIO") == "json-parse-failure":
             sys.stdout.write("synthetic invalid Theme Check JSON payload")
             raise SystemExit(0)
-        scenario = os.environ.get("COMPOSER_DEPLOY_THEME_CHECK_SCENARIO")
+        if scenario == "inherited-error":
+            theme_root = Path(arguments[arguments.index("--path") + 1])
+            sys.stdout.write(json.dumps([{
+                "path": str(theme_root / "layout" / "theme.liquid"),
+                "offenses": [{
+                    "check": "SyntheticInheritedError",
+                    "severity": "error",
+                    "start_row": 1,
+                    "start_column": 1,
+                    "end_row": 1,
+                    "end_column": 2,
+                    "message": "synthetic inherited Theme Check error",
+                }],
+                "errorCount": 1,
+                "warningCount": 0,
+                "infoCount": 0,
+            }], separators=(",", ":")))
+            raise SystemExit(1)
         if scenario in {"config-drift", "config-missing"}:
             config = (
                 Path(os.environ["COMPOSER_DEPLOY_PROJECT_ROOT"])

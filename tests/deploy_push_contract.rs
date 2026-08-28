@@ -748,14 +748,13 @@ fn wrapped_exit_preserves_its_code_but_is_not_a_direct_exit_for_ambiguous_readba
 }
 
 #[test]
-fn child_success_post_ref_failure_preserves_only_the_closed_success_prefix() {
-    for (label, readback, expected_remote) in [
+fn child_success_post_ref_failure_omits_the_remote_sha_from_source_evidence() {
+    for (label, readback) in [
         (
             "lookup-failed",
             PushGitOutput::failed(PushProcessError::Start, b"post-ref-secret".to_vec()),
-            None,
         ),
-        ("mismatch", remote_output(D0), Some(D0)),
+        ("mismatch", remote_output(D0)),
     ] {
         let options = options(D0, M0);
         let events = Rc::new(RefCell::new(Vec::new()));
@@ -792,10 +791,7 @@ fn child_success_post_ref_failure_preserves_only_the_closed_success_prefix() {
             result.evidence["post_push_verification_stage"], "remote-binding",
             "{label}"
         );
-        match expected_remote {
-            Some(remote) => assert_eq!(result.evidence["remote_sha"], remote),
-            None => assert!(result.evidence.get("remote_sha").is_none()),
-        }
+        assert!(result.evidence.get("remote_sha").is_none(), "{label}");
         assert!(result.pushed_ref.is_none(), "{label}");
         assert!(result.success_report.is_none(), "{label}");
         let encoded = format!("{result:?} {error}");

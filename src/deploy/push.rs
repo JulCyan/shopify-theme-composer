@@ -484,13 +484,13 @@ where
     ) {
         Ok(remote) => remote,
         Err(error) => {
-            set_post_push_failure(&mut result.evidence, None);
+            set_post_push_failure(&mut result.evidence);
             result.summary = "step push failed during post-push-remote-binding".to_owned();
             return (result, Some(error));
         }
     };
     if remote_after != options.deploy_commit {
-        set_post_push_failure(&mut result.evidence, Some(&remote_after));
+        set_post_push_failure(&mut result.evidence);
         result.summary = "step push failed during post-push-remote-binding".to_owned();
         return (
             result,
@@ -645,12 +645,9 @@ fn ambiguous_push_prefix(
     })
 }
 
-fn set_post_push_failure(evidence: &mut Value, remote_sha: Option<&str>) {
+fn set_post_push_failure(evidence: &mut Value) {
     evidence["post_push_verification_status"] = json!("failed");
     evidence["post_push_verification_stage"] = json!("remote-binding");
-    if let Some(remote_sha) = remote_sha {
-        evidence["remote_sha"] = json!(remote_sha);
-    }
 }
 
 fn valid_authority(options: &PushOptions) -> bool {

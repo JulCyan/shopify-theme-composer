@@ -1761,6 +1761,28 @@ class DeployCliDifferentialTests(unittest.TestCase):
             raw_payload=b"synthetic-credential-sentinel",
         )
 
+    def test_post_theme_check_after_identity_child_failure_matches_source_generic_failure(
+        self,
+    ) -> None:
+        self._assert_post_theme_check_validation_failure_in_both(
+            scenario="",
+            run_id="deploy-cli-post-theme-check-after-identity-child-failure-differential",
+            failure_phase="cli-identity",
+            expected_children=136,
+            expected_theme_check_children=2,
+            neutral_claims=NEUTRAL_POST_THEME_CHECK_JSON_FAILURE_CLAIMS,
+            expected_summaries=[
+                *EXECUTION_SUMMARIES,
+                "Shopify CLI identity changed during Theme Check",
+            ],
+            expected_error=THEME_CHECK_IDENTITY_ERROR,
+            expected_stop_reason=THEME_CHECK_IDENTITY_STOP_REASON,
+            raw_payload=b"synthetic-credential-sentinel",
+            expected_version_children=2,
+            shopify_fail_calls="7",
+            source_empty_evidence=True,
+        )
+
     def test_post_theme_check_config_drift_preserves_readback_in_both(self) -> None:
         self._assert_post_theme_check_validation_failure_in_both(
             scenario="config-drift",
@@ -1811,12 +1833,18 @@ class DeployCliDifferentialTests(unittest.TestCase):
         expected_returncode: int = 1,
         expected_version_children: int = 1,
         expected_git_children: int = 129,
+        shopify_fail_calls: str | None = None,
+        source_empty_evidence: bool = False,
     ) -> None:
         for sandbox in (self.rust, self.reference):
             config = sandbox.root / "config" / "theme-check.deploy.yml"
             config.parent.mkdir(parents=True, exist_ok=True)
             config.write_text("root: .\n", encoding="utf-8")
             sandbox.environment["COMPOSER_DEPLOY_THEME_CHECK_SCENARIO"] = scenario
+            if shopify_fail_calls is not None:
+                sandbox.environment["COMPOSER_DEPLOY_SHOPIFY_FAIL_CALLS"] = (
+                    shopify_fail_calls
+                )
 
         rust = self.rust.run_deploy(
             run_id,
@@ -1834,11 +1862,13 @@ class DeployCliDifferentialTests(unittest.TestCase):
             (rust.returncode, reference.returncode),
             (expected_returncode, expected_returncode),
         )
-        safe_evidence = {"failure_phase": failure_phase}
-        if process_category is not None:
-            safe_evidence["process_category"] = process_category
-        if expected_exit_status is not None:
-            safe_evidence["exit_status"] = expected_exit_status
+        safe_evidence: dict[str, object] = {}
+        if not source_empty_evidence:
+            safe_evidence["failure_phase"] = failure_phase
+            if process_category is not None:
+                safe_evidence["process_category"] = process_category
+            if expected_exit_status is not None:
+                safe_evidence["exit_status"] = expected_exit_status
         assert_safe_equal(
             self,
             normalize_post_theme_check_failure_report(
@@ -1853,6 +1883,7 @@ class DeployCliDifferentialTests(unittest.TestCase):
                 expected_summaries=expected_summaries,
                 expected_stop_reason=expected_stop_reason,
                 merged_stdout=True,
+                source_empty_theme_check_evidence=source_empty_evidence,
             ),
             normalize_post_theme_check_failure_report(
                 json.loads(reference.stdout),
@@ -1866,6 +1897,7 @@ class DeployCliDifferentialTests(unittest.TestCase):
                 expected_summaries=expected_summaries,
                 expected_stop_reason=expected_stop_reason,
                 merged_stdout=True,
+                source_empty_theme_check_evidence=source_empty_evidence,
             ),
             f"post Theme Check {failure_phase} failure merged report",
         )
@@ -1890,6 +1922,7 @@ class DeployCliDifferentialTests(unittest.TestCase):
                 expected_summaries=expected_summaries,
                 expected_stop_reason=expected_stop_reason,
                 merged_stdout=False,
+                source_empty_theme_check_evidence=source_empty_evidence,
             ),
             normalize_post_theme_check_failure_report(
                 json.loads(reference_report),
@@ -1903,6 +1936,7 @@ class DeployCliDifferentialTests(unittest.TestCase):
                 expected_summaries=expected_summaries,
                 expected_stop_reason=expected_stop_reason,
                 merged_stdout=False,
+                source_empty_theme_check_evidence=source_empty_evidence,
             ),
             f"post Theme Check {failure_phase} failure persisted report",
         )
@@ -3173,6 +3207,90 @@ class DeployCliDifferentialTests(unittest.TestCase):
         self.rust.assert_live_delivery_temp_cleanup(self)
         self.reference.assert_live_delivery_temp_cleanup(self)
         self.assertEqual(runtime_files(rust_runtime), runtime_files(reference_runtime))
+
+    def test_post_theme_check_inherited_ratchet_null_slices_match_source(self) -> None:
+        run_id = "deploy-cli-post-theme-check-inherited-ratchet-differential"
+        for sandbox in (self.rust, self.reference):
+            config = sandbox.root / "config" / "theme-check.deploy.yml"
+            config.parent.mkdir(parents=True, exist_ok=True)
+            config.write_text("root: .\n", encoding="utf-8")
+            sandbox.environment["COMPOSER_DEPLOY_THEME_CHECK_SCENARIO"] = (
+                "inherited-error"
+            )
+
+        rust = self.rust.run_deploy(
+            run_id,
+            binary=composer_binary(),
+            json_output=True,
+            extra_arguments=["--theme-check-mode", "post"],
+        )
+        reference = self.reference.run_deploy(
+            run_id,
+            binary=self.oracle,
+            json_output=True,
+            extra_arguments=["--theme-check-mode", "post"],
+        )
+
+        self.assertEqual((rust.returncode, reference.returncode), (0, 0))
+        rust_report = json.loads(rust.stdout)
+        reference_report = json.loads(reference.stdout)
+        for report in (rust_report, reference_report):
+            self.assertEqual(report["status"], "passed")
+            self.assertEqual(report["deployment_status"], "readback_verified")
+            self.assertEqual(report["theme_check_status"], "passed")
+        rust_theme_check = next(
+            step for step in rust_report["steps"] if step["id"] == "theme-check"
+        )
+        reference_theme_check = next(
+            step
+            for step in reference_report["steps"]
+            if step["id"] == "theme-check"
+        )
+        rust_evidence = copy.deepcopy(rust_theme_check["evidence"])
+        reference_evidence = copy.deepcopy(reference_theme_check["evidence"])
+        for evidence in (rust_evidence, reference_evidence):
+            for field in (
+                "changed_files",
+                "removed_files",
+                "unchanged_mismatch_files",
+                "blocking_errors",
+            ):
+                self.assertIn(field, evidence)
+                self.assertIsNone(evidence[field], field)
+        normalize_theme_check_success_evidence(rust_evidence, rust_side=True)
+        normalize_theme_check_success_evidence(reference_evidence, rust_side=False)
+        assert_safe_equal(
+            self,
+            normalize_paths(rust_evidence, self.rust, composer_binary()),
+            normalize_paths(reference_evidence, self.reference, self.oracle),
+            "post Theme Check inherited ratchet evidence",
+        )
+
+        rust_events = normalize_full_events(
+            self.rust.events(), self.rust, composer_binary(), rust_side=True
+        )
+        reference_events = normalize_full_events(
+            self.reference.events(), self.reference, self.oracle, rust_side=False
+        )
+        assert_safe_equal(
+            self,
+            rust_events,
+            reference_events,
+            "post Theme Check inherited ratchet child order",
+        )
+        self.assertEqual(len(rust_events), 144)
+        self.assertEqual(
+            sum(
+                event.get("tool") == "shopify"
+                and event.get("argv", [])[:2] == ["theme", "check"]
+                for event in rust_events
+            ),
+            4,
+        )
+        self.assertEqual(
+            artifact_inventory(self.rust.root / "dist" / "alpha-store"),
+            artifact_inventory(self.reference.root / "dist" / "alpha-store"),
+        )
 
     def test_runtime_source_inspection_failure_continues_and_executor_report_wins(self) -> None:
         run_id = "deploy-cli-runtime-source-fallback-differential"
@@ -4475,6 +4593,98 @@ class DeployCliDifferentialTests(unittest.TestCase):
         )
         self.assertEqual(runtime_files(rust_runtime), runtime_files(reference_runtime))
 
+    def test_successful_push_post_ref_mismatch_omits_remote_sha_in_both(self) -> None:
+        run_id = "deploy-cli-post-push-binding-mismatch-differential"
+        for sandbox in (self.rust, self.reference):
+            sandbox.environment["COMPOSER_DEPLOY_REMOTE_SCENARIO"] = (
+                "post-push-mismatch"
+            )
+
+        rust = self.rust.run_deploy(
+            run_id,
+            binary=composer_binary(),
+            json_output=True,
+        )
+        reference = self.reference.run_deploy(
+            run_id,
+            binary=self.oracle,
+            json_output=True,
+        )
+
+        self.assertEqual((rust.returncode, reference.returncode), (1, 1))
+        normalize_arguments = {
+            "source_initial_claims": self.source_initial_claims,
+            "source_push_claims": self.source_push_incomplete_claims,
+            "expected_process_category": "validation",
+            "expected_exit_status": None,
+        }
+        assert_safe_equal(
+            self,
+            normalize_post_push_binding_failure_report(
+                json.loads(rust.stdout),
+                sandbox=self.rust,
+                binary=composer_binary(),
+                rust_side=True,
+                merged_stdout=True,
+                **normalize_arguments,
+            ),
+            normalize_post_push_binding_failure_report(
+                json.loads(reference.stdout),
+                sandbox=self.reference,
+                binary=self.oracle,
+                rust_side=False,
+                merged_stdout=True,
+                **normalize_arguments,
+            ),
+            "post-push mismatch merged report",
+        )
+
+        rust_runtime = self.rust.runtime_root(run_id)
+        reference_runtime = self.reference.runtime_root(run_id)
+        assert_safe_equal(
+            self,
+            normalize_post_push_binding_failure_report(
+                json.loads((rust_runtime / "reports" / "deploy.json").read_bytes()),
+                sandbox=self.rust,
+                binary=composer_binary(),
+                rust_side=True,
+                merged_stdout=False,
+                **normalize_arguments,
+            ),
+            normalize_post_push_binding_failure_report(
+                json.loads(
+                    (reference_runtime / "reports" / "deploy.json").read_bytes()
+                ),
+                sandbox=self.reference,
+                binary=self.oracle,
+                rust_side=False,
+                merged_stdout=False,
+                **normalize_arguments,
+            ),
+            "post-push mismatch persisted report",
+        )
+
+        rust_events = normalize_full_events(
+            self.rust.events(), self.rust, composer_binary(), rust_side=True
+        )
+        reference_events = normalize_full_events(
+            self.reference.events(), self.reference, self.oracle, rust_side=False
+        )
+        assert_safe_equal(
+            self,
+            rust_events,
+            reference_events,
+            "post-push mismatch child order",
+        )
+        self.assertEqual(len(rust_events), 120)
+        self.assertFalse(
+            any(
+                event["tool"] == "shopify"
+                and event["argv"][:2] == ["theme", "pull"]
+                for event in rust_events
+            )
+        )
+
     def test_fixed_store_claim_slot_rejects_broad_reorder_delete_mutants(self) -> None:
         source_claims = list(self.source_initial_claims)
         normalized = normalize_claim_vector(
@@ -5163,6 +5373,7 @@ def normalize_post_theme_check_failure_report(
     expected_evidence: dict[str, object] | None = None,
     expected_summaries: list[str] | None = None,
     expected_stop_reason: str = POST_THEME_CHECK_STOP_REASON,
+    source_empty_theme_check_evidence: bool = False,
 ) -> dict[str, object]:
     if expected_summaries is None:
         expected_summaries = POST_THEME_CHECK_FAILURE_SUMMARIES
@@ -5228,7 +5439,12 @@ def normalize_post_theme_check_failure_report(
         else dict(expected_evidence)
     )
     theme_check = steps[5]
-    if rust_side:
+    if source_empty_theme_check_evidence:
+        if "evidence" in theme_check:
+            raise AssertionError(
+                "source-generic post Theme Check failure exposed structured evidence"
+            )
+    elif rust_side:
         if theme_check.get("evidence") != safe_theme_check_evidence:
             raise AssertionError("Rust post Theme Check failure evidence drifted")
     else:
@@ -5443,6 +5659,8 @@ def normalize_post_push_binding_failure_report(
     source_initial_claims: list[str],
     source_push_claims: list[str],
     merged_stdout: bool,
+    expected_process_category: str = "nonzero",
+    expected_exit_status: int | None = 29,
 ) -> dict[str, object]:
     normalized = normalize_execution_failure_base(
         value,
@@ -5462,7 +5680,12 @@ def normalize_post_push_binding_failure_report(
     evidence = steps[3].get("evidence")
     if not isinstance(evidence, dict):
         raise AssertionError("post-push binding failure evidence shape drifted")
-    normalize_post_push_binding_failure_evidence(evidence, rust_side=rust_side)
+    normalize_post_push_binding_failure_evidence(
+        evidence,
+        rust_side=rust_side,
+        expected_process_category=expected_process_category,
+        expected_exit_status=expected_exit_status,
+    )
     return normalize_paths(normalized, sandbox, binary)
 
 
@@ -5689,15 +5912,18 @@ def normalize_post_push_binding_failure_evidence(
     evidence: dict[str, object],
     *,
     rust_side: bool,
+    expected_process_category: str,
+    expected_exit_status: int | None,
 ) -> None:
     safe_fields: dict[str, object] = {
         "deploy_delta_path_count": 1,
         "deploy_delta_paths_withheld": False,
-        "exit_status": 29,
         "failure_phase": "post-push-remote-binding",
         "post_push_verification_stage": "remote-binding",
-        "process_category": "nonzero",
+        "process_category": expected_process_category,
     }
+    if expected_exit_status is not None:
+        safe_fields["exit_status"] = expected_exit_status
     if "remote_sha" in evidence:
         raise AssertionError("unavailable post-push lookup exposed remote SHA")
     if rust_side:
@@ -5990,8 +6216,11 @@ def normalize_theme_check_success_evidence(
     *,
     rust_side: bool,
 ) -> None:
-    digest_fields = ("candidate_text_sha256", "candidate_json_sha256")
-    status_fields = ("candidate_text_status", "candidate_json_status")
+    digest_fields = ["candidate_text_sha256", "candidate_json_sha256"]
+    status_fields = ["candidate_text_status", "candidate_json_status"]
+    if evidence.get("policy") == "frozen-deploy-changed-file-ratchet-v1":
+        digest_fields.extend(["baseline_text_sha256", "baseline_json_sha256"])
+        status_fields.extend(["baseline_text_status", "baseline_json_status"])
     if rust_side:
         if any(field in evidence for field in digest_fields):
             raise AssertionError("Rust Theme Check evidence exposed raw-output digest")

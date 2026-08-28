@@ -180,6 +180,7 @@ pub struct ExecutionReport {
 pub struct ExecutionError {
     context: String,
     discovered_exit_code: Option<i32>,
+    preserve_empty_evidence: bool,
 }
 
 impl ExecutionError {
@@ -187,6 +188,7 @@ impl ExecutionError {
         Self {
             context: context.into(),
             discovered_exit_code: None,
+            preserve_empty_evidence: false,
         }
     }
 
@@ -194,6 +196,15 @@ impl ExecutionError {
         Self {
             context: context.into(),
             discovered_exit_code: exit_code,
+            preserve_empty_evidence: false,
+        }
+    }
+
+    fn with_source_empty_evidence(context: impl Into<String>) -> Self {
+        Self {
+            context: context.into(),
+            discovered_exit_code: None,
+            preserve_empty_evidence: true,
         }
     }
 
@@ -206,6 +217,10 @@ impl ExecutionError {
 
     pub const fn observed_exit_code(&self) -> Option<i32> {
         self.discovered_exit_code
+    }
+
+    const fn preserves_empty_evidence(&self) -> bool {
+        self.preserve_empty_evidence
     }
 }
 
@@ -891,12 +906,17 @@ fn project_theme_check_workflow_outcome(
     outcome: ThemeCheckWorkflowOutcome,
 ) -> (ExecutionStepResult, Option<ExecutionError>) {
     let ThemeCheckWorkflowOutcome {
-        summary,
+        mut summary,
         mut evidence,
         cannot_claim,
         error,
     } = outcome;
     let error = error.map(|error| {
+        if error.category() == "identity-after" {
+            evidence = None;
+            summary = error.to_string();
+            return ExecutionError::with_source_empty_evidence(error.to_string());
+        }
         let phase = theme_check_report_phase(error.category());
         let evidence = evidence.get_or_insert_with(|| serde_json::json!({}));
         let evidence = evidence
@@ -1942,26 +1962,31 @@ pub fn execute_with_adapter<Adapter: ExecutionAdapter>(
                 .push(SOURCE_OBJECT_RESIDUE_LIMITATION.to_owned());
         }
         if let Some(error) = error {
-            result.evidence = Some(project_step_failure_evidence(
-                step.id,
-                result.evidence.as_ref(),
-            ));
-            if result
-                .evidence
-                .as_ref()
-                .and_then(|evidence| evidence.get("failure_phase"))
-                .and_then(serde_json::Value::as_str)
-                .is_none()
-            {
-                return step_projection_failure_with_exit_code(
-                    report,
-                    index,
-                    adapter,
-                    &source_before,
+            let preserve_empty_evidence = error.preserves_empty_evidence();
+            if preserve_empty_evidence {
+                result.evidence = None;
+            } else {
+                result.evidence = Some(project_step_failure_evidence(
                     step.id,
-                    default_failure_phase(step.id),
-                    error.observed_exit_code(),
-                );
+                    result.evidence.as_ref(),
+                ));
+                if result
+                    .evidence
+                    .as_ref()
+                    .and_then(|evidence| evidence.get("failure_phase"))
+                    .and_then(serde_json::Value::as_str)
+                    .is_none()
+                {
+                    return step_projection_failure_with_exit_code(
+                        report,
+                        index,
+                        adapter,
+                        &source_before,
+                        step.id,
+                        default_failure_phase(step.id),
+                        error.observed_exit_code(),
+                    );
+                }
             }
             if step.id == StepId::DeployBranchSync {
                 let Some(evidence) =
@@ -2116,7 +2141,11 @@ pub fn execute_with_adapter<Adapter: ExecutionAdapter>(
                 report.deployment_status = DeploymentStatus::Failed;
             }
             report.steps[index].status = Some(StepStatus::Failed);
-            report.steps[index].summary = closed_failure_summary(step.id, result.evidence.as_ref());
+            report.steps[index].summary = if preserve_empty_evidence {
+                result.summary.clone()
+            } else {
+                closed_failure_summary(step.id, result.evidence.as_ref())
+            };
             if evidence_present(result.evidence.as_ref()) {
                 report.steps[index].evidence = result.evidence;
             }
@@ -2992,6 +3021,10 @@ fn safe_theme_path_array(value: &serde_json::Value) -> bool {
             })
         })
     })
+}
+
+fn safe_theme_path_array_or_null(value: &serde_json::Value) -> bool {
+    value.is_null() || safe_theme_path_array(value)
 }
 
 fn string_array(value: &serde_json::Value) -> bool {
@@ -4426,14 +4459,8 @@ fn bind_theme_check_evidence(
         {
             return None;
         }
-        let has_blockers = !evidence
-            .get("blocking_errors")
-            .and_then(serde_json::Value::as_array)?
-            .is_empty();
-        let has_mismatches = !evidence
-            .get("unchanged_mismatch_files")
-            .and_then(serde_json::Value::as_array)?
-            .is_empty();
+        let has_blockers = source_slice_nonempty(evidence.get("blocking_errors")?)?;
+        let has_mismatches = source_slice_nonempty(evidence.get("unchanged_mismatch_files")?)?;
         let decision_failed = has_blockers || has_mismatches;
         if (kind == ThemeCheckProjectionKind::Success && decision_failed)
             || (kind == ThemeCheckProjectionKind::RatchetFailure && !decision_failed)
@@ -4444,6 +4471,14 @@ fn bind_theme_check_evidence(
         return None;
     }
     Some(serde_json::Value::Object(evidence.clone()))
+}
+
+fn source_slice_nonempty(value: &serde_json::Value) -> Option<bool> {
+    if value.is_null() {
+        Some(false)
+    } else {
+        value.as_array().map(|values| !values.is_empty())
+    }
 }
 
 fn theme_check_config_authority(plan: &Plan) -> Option<(&'static str, String)> {
@@ -4575,7 +4610,7 @@ fn project_theme_check_evidence_map(
             value.as_i64().is_some()
         });
         for key in ["changed_files", "removed_files", "unchanged_mismatch_files"] {
-            copy_if(source, &mut projected, key, safe_theme_path_array);
+            copy_if(source, &mut projected, key, safe_theme_path_array_or_null);
         }
         if let Some(blockers) = source
             .and_then(|source| source.get("blocking_errors"))
@@ -4590,6 +4625,9 @@ fn project_theme_check_evidence_map(
 }
 
 fn project_theme_check_blockers(value: &serde_json::Value) -> Option<serde_json::Value> {
+    if value.is_null() {
+        return Some(serde_json::Value::Null);
+    }
     let blockers = value.as_array()?;
     let mut projected = Vec::with_capacity(blockers.len());
     for blocker in blockers {
@@ -5204,6 +5242,88 @@ mod cannot_claim_contract_tests {
             error.expect("projected workflow error").to_string(),
             "synthetic safe parser failure"
         );
+    }
+
+    #[test]
+    fn after_identity_failure_keeps_the_source_generic_error_and_empty_evidence() {
+        let (result, error) = project_theme_check_workflow_outcome(ThemeCheckWorkflowOutcome {
+            summary: "untrusted workflow summary".to_owned(),
+            evidence: None,
+            cannot_claim: Vec::new(),
+            error: Some(ThemeCheckError::new(
+                "identity-after",
+                "Shopify CLI identity changed during Theme Check",
+            )),
+        });
+
+        assert!(result.evidence.is_none());
+        let error = error.expect("source-generic identity failure");
+        assert_eq!(error.exit_code(), 1);
+        assert_eq!(
+            error.to_string(),
+            "Shopify CLI identity changed during Theme Check"
+        );
+    }
+
+    #[test]
+    fn ratchet_success_projection_preserves_source_null_slices() {
+        let hash = "a".repeat(64);
+        let commit = "b".repeat(40);
+        let evidence = serde_json::json!({
+            "policy": "frozen-deploy-changed-file-ratchet-v1",
+            "candidate_inspected_files": 1,
+            "candidate_root_sha256": hash,
+            "candidate_source": "governed_deploy_commit",
+            "candidate_commit": commit,
+            "config_sha256": "c".repeat(64),
+            "config_source": "source-commit",
+            "config_source_commit": "d".repeat(40),
+            "shopify_cli_identity": {
+                "executable_path": "/synthetic/bin/shopify",
+                "executable_sha256": "e".repeat(64),
+                "version_identity": "matched"
+            },
+            "candidate_text_status": "parsed",
+            "candidate_json_status": "parsed",
+            "baseline_commit": "f".repeat(40),
+            "baseline_inspected_files": 1,
+            "baseline_root_sha256": "1".repeat(64),
+            "candidate_errors": 1,
+            "baseline_errors": 1,
+            "candidate_warnings": 0,
+            "baseline_warnings": 0,
+            "candidate_infos": 0,
+            "baseline_infos": 0,
+            "warning_delta": 0,
+            "changed_files": null,
+            "removed_files": null,
+            "unchanged_mismatch_files": null,
+            "blocking_errors": null,
+            "baseline_text_status": "parsed",
+            "baseline_json_status": "parsed"
+        });
+
+        let projected = project_theme_check_success_evidence(Some(&evidence));
+
+        for field in [
+            "changed_files",
+            "removed_files",
+            "unchanged_mismatch_files",
+            "blocking_errors",
+        ] {
+            assert!(
+                projected
+                    .as_object()
+                    .is_some_and(|object| object.contains_key(field)),
+                "{field} must remain present"
+            );
+            assert!(projected[field].is_null(), "{field} must remain null");
+        }
+        assert!(valid_projected_success_evidence(
+            StepId::ThemeCheck,
+            &projected,
+            true
+        ));
     }
 
     #[test]

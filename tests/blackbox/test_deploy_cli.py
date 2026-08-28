@@ -1010,6 +1010,129 @@ class DeployBlackBoxTests(unittest.TestCase):
             ),
         )
 
+    def test_post_theme_check_after_identity_child_failure_uses_source_generic_failure(
+        self,
+    ) -> None:
+        config = self.sandbox.root / "config" / "theme-check.deploy.yml"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text("root: .\n", encoding="utf-8")
+        self.sandbox.environment["COMPOSER_DEPLOY_SHOPIFY_FAIL_CALLS"] = "7"
+
+        completed = self.sandbox.run_deploy(
+            "python-post-theme-check-after-identity-child-failure",
+            json_output=True,
+            extra_arguments=["--theme-check-mode", "post"],
+        )
+
+        self.assertEqual(completed.returncode, 1)
+        report = self.sandbox.report(
+            "python-post-theme-check-after-identity-child-failure"
+        )
+        self.assertEqual(report["status"], "incomplete")
+        self.assertEqual(report["deployment_status"], "readback_verified")
+        self.assertEqual(report["theme_check_status"], "failed")
+        self.assertEqual(report["readback"]["status"], "passed")
+        theme_check = next(
+            step for step in report["steps"] if step["id"] == "theme-check"
+        )
+        self.assertEqual(theme_check["status"], "failed")
+        self.assertNotIn("evidence", theme_check)
+        self.assertEqual(
+            theme_check["summary"],
+            "Shopify CLI identity changed during Theme Check",
+        )
+        self.assertNotIn(SYNTHETIC_CREDENTIAL_SENTINEL, completed.stderr)
+
+        events = self.sandbox.events()
+        self.assertEqual(len(events), 136)
+        self.assertEqual(sum(event["tool"] == "git" for event in events), 129)
+        self.assertEqual(sum(event["tool"] == "shopify" for event in events), 7)
+        self.assertEqual(
+            sum(
+                event["tool"] == "shopify" and event["argv"] == ["version"]
+                for event in events
+            ),
+            2,
+        )
+        self.assertEqual(
+            sum(
+                event["tool"] == "shopify"
+                and event["argv"][:2] == ["theme", "check"]
+                for event in events
+            ),
+            2,
+        )
+        manifest = json.loads(
+            (
+                self.sandbox.runtime_root(
+                    "python-post-theme-check-after-identity-child-failure"
+                )
+                / "run-manifest.json"
+            ).read_bytes()
+        )
+        self.assertEqual(manifest["status"], "failed")
+        self.assertEqual(
+            manifest["error"],
+            "Shopify CLI identity changed during Theme Check",
+        )
+
+    def test_post_theme_check_inherited_ratchet_preserves_source_null_slices(
+        self,
+    ) -> None:
+        config = self.sandbox.root / "config" / "theme-check.deploy.yml"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text("root: .\n", encoding="utf-8")
+        self.sandbox.environment["COMPOSER_DEPLOY_THEME_CHECK_SCENARIO"] = (
+            "inherited-error"
+        )
+
+        completed = self.sandbox.run_deploy(
+            "python-post-theme-check-inherited-ratchet",
+            json_output=True,
+            extra_arguments=["--theme-check-mode", "post"],
+        )
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        report = self.sandbox.report("python-post-theme-check-inherited-ratchet")
+        self.assertEqual(report["status"], "passed")
+        self.assertEqual(report["deployment_status"], "readback_verified")
+        self.assertEqual(report["theme_check_status"], "passed")
+        theme_check = next(
+            step for step in report["steps"] if step["id"] == "theme-check"
+        )
+        evidence = theme_check["evidence"]
+        self.assertEqual(
+            evidence["policy"], "frozen-deploy-changed-file-ratchet-v1"
+        )
+        for field in (
+            "changed_files",
+            "removed_files",
+            "unchanged_mismatch_files",
+            "blocking_errors",
+        ):
+            self.assertIn(field, evidence)
+            self.assertIsNone(evidence[field], field)
+
+        events = self.sandbox.events()
+        self.assertEqual(len(events), 144)
+        self.assertEqual(sum(event["tool"] == "git" for event in events), 135)
+        self.assertEqual(sum(event["tool"] == "shopify" for event in events), 9)
+        self.assertEqual(
+            sum(
+                event["tool"] == "shopify" and event["argv"] == ["version"]
+                for event in events
+            ),
+            2,
+        )
+        self.assertEqual(
+            sum(
+                event["tool"] == "shopify"
+                and event["argv"][:2] == ["theme", "check"]
+                for event in events
+            ),
+            4,
+        )
+
     def test_post_theme_check_config_drift_preserves_verified_readback(self) -> None:
         self._assert_post_theme_check_validation_failure(
             scenario="config-drift",
@@ -2270,6 +2393,50 @@ class DeployBlackBoxTests(unittest.TestCase):
             "python-post-push-binding-unavailable",
             completed,
             SYNTHETIC_CREDENTIAL_SENTINEL,
+        )
+
+    def test_successful_push_with_mismatched_post_ref_omits_remote_sha_and_stops_readback(
+        self,
+    ) -> None:
+        self.sandbox.environment["COMPOSER_DEPLOY_REMOTE_SCENARIO"] = (
+            "post-push-mismatch"
+        )
+        completed = self.sandbox.run_deploy(
+            "python-post-push-binding-mismatch",
+            json_output=True,
+        )
+
+        self.assertEqual(completed.returncode, 1)
+        report = self.sandbox.report("python-post-push-binding-mismatch")
+        self.assertEqual(report["status"], "incomplete")
+        self.assertEqual(report["deployment_status"], "failed")
+        self.assertNotIn("pushed_ref", report)
+        push = next(step for step in report["steps"] if step["id"] == "push")
+        self.assertEqual(push["status"], "failed")
+        self.assertEqual(
+            push["evidence"]["failure_phase"], "post-push-remote-binding"
+        )
+        self.assertEqual(push["evidence"]["process_category"], "validation")
+        self.assertNotIn("remote_sha", push["evidence"])
+
+        events = self.sandbox.events()
+        self.assertEqual(len(events), 120)
+        self.assertFalse(
+            any(
+                event["tool"] == "shopify"
+                and event["argv"][:2] == ["theme", "pull"]
+                for event in events
+            )
+        )
+        manifest = json.loads(
+            (
+                self.sandbox.runtime_root("python-post-push-binding-mismatch")
+                / "run-manifest.json"
+            ).read_bytes()
+        )
+        self.assertEqual(manifest["status"], "failed")
+        self.assertEqual(
+            manifest["cannot_claim"], PUSH_VERIFICATION_INCOMPLETE_CLAIMS
         )
 
 if __name__ == "__main__":
