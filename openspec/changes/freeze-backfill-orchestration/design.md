@@ -25,6 +25,10 @@
 | `internal/backfillplan/cursor_test.go` | `8607594ee3cb794360c6c49274c5f0f8c028ae9eb7b5e020e87c976b887d0e27` |
 | `internal/artifactlineage/lineage.go` | `286cc7a06a73ab3cd621171ca24366ec66e9c6b534b40b67dd04b9ac87be74da` |
 | `internal/artifactlineage/lineage_test.go` | `b7fd4621cd60488931ee9474811f6464526d81d4b5f8a5bdeeda442162e180bb` |
+| `internal/shopifyjson/json.go` | `603b945a71b2116de54f62763652e40fe1cc8b35f52494530333b4d161529fca` |
+| `internal/shopifyjson/json_test.go` | `90b077c35d4d70f86846e186bceb8353d84df46f236c41784ee2fcce185c56cf` |
+| `internal/shopifyjson/reconcile.go` | `3b29652bc58799c852d1b1face29c3d2457842beff3b910dea9d4a5a5588d47b` |
+| `internal/overlay/materialize.go` | `0d00c30f4b2f22557ef55ca6a193cd99d9ad582bca76ec850654d8ea1066a3de` |
 
 首个typed-model/path-owner slice的requirement traceability为：
 
@@ -46,6 +50,15 @@ Cursor/provenance slice追加的requirement traceability为：
 | approved window/provenance字段 | audited-source overlay probe与Rust child在同一neutral history逐字段比较 | 只把Go内部未初始化slice的`null`投影为空collection；不normalize path、commit、base、provenance或顺序，该内部shape不是正式report wire |
 | malformed output、raw byte与child failure | fake modes覆盖noncanonical/invalid-UTF-8 resolved parent、invalid-UTF-8 path、malformed identity、exit23、cancellation与raw sentinel count0 | raw path/commit bytes在Git argv与排序中保留；只在JSON/diagnostic wire边界按Go replacement语义安全投影 |
 
+Semantic dry-plan slice追加的requirement traceability为：
+
+| Contract | Source/test/oracle evidence | Neutral divergence / Cannot Claim |
+|---|---|---|
+| candidate、per-path base fallback、target snapshot与mode读取顺序 | `backfillplan.go:Prepare`、`readCandidateBlobOptional`、`readTargetSnapshot`、`targetSnapshotMode`；八个定向backfill semantic tests在锁定来源通过 | 只调用read-only Git与filesystem；dry plan不写owner，apply留待独立slice |
+| direct locale的完整current authority | `backfillplan.go:freezeMaterializedThemeFiles`与`materialize.go:Inspect`/`FrozenFiles`；missing/drift/non-overlap/no-op来源tests | Rust消费同一`CompositionPurpose::Backfill`冻结文件，不从store shadow或mutable dist重建current |
+| ordered JSON、三方delta、冲突pointer与bytes保留 | `shopifyjson.ReconcileWithReport`、`ReconcileThreeWayWithReport`、optional-base与ordered parser；13个不含业务fixture的通用来源tests通过 | fixtures只用中性对象；最后一个真实settings fixture未读取、未复制、未进入differential |
+| prepared write是owned snapshot | `Prepare`先冻结materialized bytes、target bytes/existence/mode再形成pending write；semantic error仍完成其余path decision | report仅投影comparison/action/pointer/error类别，raw base/current/candidate bytes不序列化 |
+
 首个slice的TDD记录：`cargo test --test backfill_model_contract`先以Rust `E0432`失败，唯一原因是crate尚无`backfill`模块。首次实现后，outside-path case暴露测试expected错误：来源实现用clean结果作安全判定，但在invalid decision中保留原始输入；修正测试expected后focused model/classifier tests为4/4 GREEN。后续rooted owner mutation又冻结了Go `path.Join`对根以上`..`的吸收语义。
 
 Cursor/provenance JIT audit冻结以下顺序与边界：
@@ -63,6 +76,19 @@ Git的NUL path与`resolveCommit`成功stdout不能在process boundary提前转�
 本slice复用已冻结的Rust deploy-lineage typed inspector与combined-output Git process实现；不新建libgit2/gix、shell拼接或第二份lineage trailer parser。公开third-party bot identity仅用于运行时exact predicate及隔离的exact-predicate Git fixture，不进入普通neutral author、report或OpenSpec原始值。
 
 Cursor TDD记录：初始contract以缺失cursor analyzer/process adapter的Rust unresolved import失败；补充caller cancellation API时再次以同类missing API失败。实现后focused temp-Git suite为16/16 GREEN；其中一个test entry在隔离child内展开parent failure、malformed identity/commit/path、invalid UTF-8、exact argv、cancellation与raw sentinel mutation modes。锁定来源SHA上的七个cursor tests通过；audited-source overlay probe与Rust child的neutral approved fields differential通过。
+
+Semantic JIT audit冻结以下顺序与边界：
+
+1. 对每个已排序候选先读取deploy candidate tree entry/blob；不存在形成`candidate_deletion_deferred`，unsupported tree mode按来源现有错误路径处理。只有candidate可用才读取per-path semantic base，先查runtime path、缺失时查canonical owner target path。
+2. Base读取后才检查target路径symlink并冻结owner bytes/existence。Store path只在semantic成功后读取target mode；direct locale在比较冻结composition current前读取一次target mode，要求candidate/base/current均为regular且已有owner bytes/mode与同一governance commit的materialized current一致，semantic成功后再读一次target mode形成preimage。任一对应失败只关闭该path，不能提前读取或继续生成write。
+3. JSON parser拒绝invalid、trailing content、duplicate decoded key与任意block comment，只接受已冻结Shopify generated header。数值以任意精度十进制语义比较，数组顺序有意义，对象key顺序不影响semantic equality；byte/semantic no-op逐字保留current bytes与number lexeme。来源ordered `Decoder.Token`路径在10,000、10,001与10,002层nested array均接受并返回semantic no-op，Rust不得套用whole-document scanner的10,000层假边界或让caller stack overflow。
+4. Three-way只把base→candidate delta应用到current；同一pointer不同修改、独立root创建冲突，object非重叠add/delete递归合并，array变化以整个array pointer计。Changed pointers按RFC 6901转义后字典序排序；changed输出保持current既有key位置并按candidate邻居插入新key，以两空格和末尾换行编码，同时保留合法current generated header。
+5. Missing optional base下，current缺失允许candidate原字节作为additive root；current与candidate语义相同为no-op；不同则root pointer冲突。Direct locale reconciliation成功后去除transport-only generated header而不重排strict body。
+6. Dry plan可以产生`write_action=written`表示planned write，但不得修改owner bytes/mode；所有prepared writes拥有materialized bytes与target preimage，后续外部变化不得重算本次decision。真实apply、preimage复验与Git patch仍为后续slice，当前不能声称已执行。
+
+Semantic TDD记录：初始Rust contract因`SemanticFileSnapshot`、`SemanticPathRequest`、candidate/base/target readers与semantic planner尚不存在而以`E0432`失败；实现后focused semantic/temp-Git/filesystem suite为22/22 GREEN。Temporary fake Git确认candidate tree/blob先于base tree/blob，base owner fallback child失败只形成path-local blocked decision，target symlink形成`target_path_rejected`且owner不变。锁定来源上的5类主路径与新增duplicate decoded key、256位指数、lone surrogate、invalid UTF-8 string、U+2028五类compatibility mutation经Go/Rust differential逐字段一致；dry tests同时确认planned write不会落盘。Mode读取曾在Rust实现中过早与bytes绑定，按已冻结source order拆为store semantic后单次读取、locale drift前与semantic后两次读取。10,000层nested JSON的初版Rust在隔离child内stack overflow形成真实RED；Go probe又证明10,001层和10,002层仍为no-op，遂移除错误的显式深度cap并把完整reconciliation放入有界大栈worker，三档均不再终止caller且differential一致。
+
+Semantic slice fresh closure：`cargo test --all-targets --all-features -- --test-threads=1`最终整套exit0；首次整套运行曾在既有deploy sync 500ms启动记录断言上偶发失败，该用例随即隔离通过且第二次整套通过，记录为非本slice稳定回归。Python black-box为71/71；全量Go/Rust differential运行58项，其中56项通过、2项只因隔离审计环境未提供lineage namespace按设计skip，backfill cursor/semantic均实际执行并通过。Fmt、strict Clippy、Python compileall、OpenSpec current/1.10/1.7 strict、diff-check、dependency metadata与count-only leak gate全部通过；review为C0/I0。
 
 ## Goals / Non-Goals
 

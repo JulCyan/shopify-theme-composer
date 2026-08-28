@@ -1,18 +1,30 @@
 //! Backfill 的所有权、游标来源与机器可读报告合同。
 
+mod semantic_json;
+
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt;
-use std::path::Path;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
 
 #[cfg(unix)]
 use std::os::unix::ffi::OsStringExt as _;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt as _;
 
 use serde::Serialize;
 
+use crate::composition::tree::FrozenFile;
 use crate::deploy::lineage::{ReusableLineageInspector, WorkflowGitSession};
+use crate::deploy::readback::shopify_json_source_bytes;
 use crate::deploy::unicode15::{is_space, trim_space_bytes};
+
+use self::semantic_json::{
+    COMPARISON_CONFLICT, COMPARISON_INVALID, COMPARISON_SEMANTIC_CHANGED, reconcile_optional_base,
+    reconcile_three_way,
+};
 
 pub use crate::deploy::sync::SyncProcessContext as BackfillProcessContext;
 
@@ -30,6 +42,8 @@ pub const BACKFILL_CANNOT_CLAIM: [&str; 6] = [
 pub const CHANGE_KIND_ARTIFACT: &str = "artifact";
 pub const CHANGE_KIND_OPERATIONAL: &str = "operational";
 pub const CHANGE_KIND_UNKNOWN: &str = "unknown";
+pub const GIT_MODE_REGULAR: &str = "100644";
+pub const GIT_MODE_EXECUTABLE: &str = "100755";
 
 const SHOPIFY_BOT_NAME: &[u8] = b"shopify[bot]";
 const SHOPIFY_BOT_EMAIL: &[u8] = b"79544226+shopify[bot]@users.noreply.github.com";
@@ -309,6 +323,110 @@ pub struct SemanticSummary {
     pub summary: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub error: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SemanticFileSnapshot {
+    pub bytes: Vec<u8>,
+    pub exists: bool,
+    pub mode: String,
+}
+
+impl SemanticFileSnapshot {
+    fn absent() -> Self {
+        Self {
+            bytes: Vec::new(),
+            exists: false,
+            mode: String::new(),
+        }
+    }
+
+    fn from_blob(mode: String, bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            exists: true,
+            mode,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SemanticPathRequest {
+    pub decision: PathDecision,
+    pub candidate: SemanticFileSnapshot,
+    pub base: SemanticFileSnapshot,
+    pub target: SemanticFileSnapshot,
+    pub materialized_current: Option<SemanticFileSnapshot>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PreparedWrite {
+    pub target_path: String,
+    pub relative_path: String,
+    pub materialized_content: Vec<u8>,
+    pub desired_mode: String,
+    pub target_exists: bool,
+    pub target_content: Vec<u8>,
+    pub target_mode: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SemanticPathPlan {
+    pub decision: PathDecision,
+    pub materialized_content: Vec<u8>,
+    pub prepared_write: Option<PreparedWrite>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SemanticBatchPlan {
+    pub accepted_paths: Vec<PathDecision>,
+    pub rejected_paths: Vec<PathDecision>,
+    pub semantic_diff_summary: Vec<SemanticSummary>,
+    pub prepared_writes: Vec<PreparedWrite>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SemanticPrepareOptions<'authority> {
+    pub root: &'authority Path,
+    pub store_overlay_path: &'authority str,
+    pub default_base_commit: &'authority str,
+    pub candidate_commit: &'authority str,
+    pub window: &'authority CursorWindow,
+    pub materialized_files: &'authority [FrozenFile],
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct SemanticModeContext {
+    direct_locale: bool,
+    candidate_mode: String,
+    target_exists: bool,
+    target_content: Vec<u8>,
+    current_exists: bool,
+    current_mode: String,
+}
+
+impl SemanticModeContext {
+    fn from_request(request: &SemanticPathRequest) -> Self {
+        let direct_locale = is_direct_child_with_suffix(&request.decision.path, "locales", ".json");
+        let (current_exists, current_mode) = if direct_locale {
+            request
+                .materialized_current
+                .as_ref()
+                .map_or((false, String::new()), |current| {
+                    (current.exists, current.mode.clone())
+                })
+        } else {
+            (request.target.exists, request.target.mode.clone())
+        };
+        Self {
+            direct_locale,
+            candidate_mode: request.candidate.mode.clone(),
+            target_exists: request.target.exists,
+            target_content: request.target.bytes.clone(),
+            current_exists,
+            current_mode,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -944,6 +1062,806 @@ fn finish_cursor_window(
     window.artifact_excluded_paths.sort();
     window.deferred_paths.sort();
     window
+}
+
+pub fn plan_semantic_path(request: SemanticPathRequest) -> SemanticPathPlan {
+    let mode_context = SemanticModeContext::from_request(&request);
+    let target_mode = request.target.mode.clone();
+    finalize_semantic_path(
+        reconcile_semantic_path(request),
+        mode_context,
+        Ok(target_mode),
+    )
+}
+
+fn reconcile_semantic_path(request: SemanticPathRequest) -> SemanticPathPlan {
+    let mut decision = request.decision;
+    let relative_path = decision.path.clone();
+    if decision.status != "accepted" {
+        return SemanticPathPlan {
+            decision,
+            materialized_content: Vec::new(),
+            prepared_write: None,
+        };
+    }
+    let direct_locale = is_direct_child_with_suffix(&relative_path, "locales", ".json");
+
+    if !request.candidate.exists {
+        let error = format!(
+            "candidate path {relative_path:?} was deleted; automatic backfill deletion is not supported"
+        );
+        let summary = blocked_semantic_summary(
+            &relative_path,
+            "candidate deletion deferred",
+            COMPARISON_INVALID,
+            Vec::new(),
+            error,
+        );
+        decision = rejected_semantic_decision(decision, "candidate_deletion_deferred", summary);
+        return SemanticPathPlan {
+            decision,
+            materialized_content: Vec::new(),
+            prepared_write: None,
+        };
+    }
+    if !is_supported_git_mode(&request.candidate.mode) {
+        let error = format!(
+            "candidate path {relative_path:?} has unsupported tree mode {}",
+            request.candidate.mode
+        );
+        let summary = blocked_semantic_summary(
+            &relative_path,
+            "candidate path rejected",
+            COMPARISON_INVALID,
+            Vec::new(),
+            error,
+        );
+        decision = rejected_semantic_decision(decision, "rejected", summary);
+        return SemanticPathPlan {
+            decision,
+            materialized_content: Vec::new(),
+            prepared_write: None,
+        };
+    }
+    if direct_locale && request.candidate.mode != GIT_MODE_REGULAR {
+        let error = format!(
+            "locale candidate {relative_path:?} must use Git mode {GIT_MODE_REGULAR}, got {}",
+            request.candidate.mode
+        );
+        let summary = blocked_semantic_summary(
+            &relative_path,
+            "locale candidate mode rejected",
+            COMPARISON_INVALID,
+            Vec::new(),
+            error,
+        );
+        decision = rejected_semantic_decision(decision, "candidate_path_invalid", summary);
+        return SemanticPathPlan {
+            decision,
+            materialized_content: Vec::new(),
+            prepared_write: None,
+        };
+    }
+    if request.base.exists && direct_locale && request.base.mode != GIT_MODE_REGULAR {
+        let error = format!(
+            "locale base {relative_path:?} must use Git mode {GIT_MODE_REGULAR}, got {}",
+            request.base.mode
+        );
+        let summary = blocked_semantic_summary(
+            &relative_path,
+            "base JSON read failed",
+            COMPARISON_INVALID,
+            Vec::new(),
+            error,
+        );
+        decision = rejected_semantic_decision(decision, "locale_semantic_blocked", summary);
+        return SemanticPathPlan {
+            decision,
+            materialized_content: Vec::new(),
+            prepared_write: None,
+        };
+    }
+
+    let mut current = request.target.clone();
+    if direct_locale {
+        match request.materialized_current {
+            None if request.target.exists => {
+                let summary = blocked_semantic_summary(
+                    &relative_path,
+                    "target read failed",
+                    COMPARISON_INVALID,
+                    Vec::new(),
+                    format!("frozen materialized locale owner {relative_path:?} is missing"),
+                );
+                decision = rejected_semantic_decision(decision, "locale_semantic_blocked", summary);
+                return SemanticPathPlan {
+                    decision,
+                    materialized_content: Vec::new(),
+                    prepared_write: None,
+                };
+            }
+            None => current = SemanticFileSnapshot::absent(),
+            Some(materialized) if materialized.mode != GIT_MODE_REGULAR => {
+                let summary = blocked_semantic_summary(
+                    &relative_path,
+                    "target read failed",
+                    COMPARISON_INVALID,
+                    Vec::new(),
+                    format!(
+                        "frozen materialized locale owner {relative_path:?} has unsupported mode {}",
+                        materialized.mode
+                    ),
+                );
+                decision = rejected_semantic_decision(decision, "locale_semantic_blocked", summary);
+                return SemanticPathPlan {
+                    decision,
+                    materialized_content: Vec::new(),
+                    prepared_write: None,
+                };
+            }
+            Some(materialized) => {
+                if request.target.exists
+                    && (request.target.bytes != materialized.bytes
+                        || request.target.mode != materialized.mode)
+                {
+                    let summary = blocked_semantic_summary(
+                        &relative_path,
+                        "target read failed",
+                        COMPARISON_INVALID,
+                        Vec::new(),
+                        format!(
+                            "locale target {relative_path:?} drifted from the frozen materialized owner"
+                        ),
+                    );
+                    decision =
+                        rejected_semantic_decision(decision, "locale_semantic_blocked", summary);
+                    return SemanticPathPlan {
+                        decision,
+                        materialized_content: Vec::new(),
+                        prepared_write: None,
+                    };
+                }
+                current = materialized;
+            }
+        }
+    }
+
+    let reconciliation = if request.base.exists {
+        let current_bytes = if current.exists {
+            current.bytes.as_slice()
+        } else {
+            b"null"
+        };
+        reconcile_three_way(&request.base.bytes, current_bytes, &request.candidate.bytes)
+    } else {
+        reconcile_optional_base(
+            current.exists.then_some(current.bytes.as_slice()),
+            &request.candidate.bytes,
+        )
+    };
+
+    let (summary, materialized_content) = match reconciliation {
+        Ok(reconciliation) => {
+            let mut bytes = reconciliation.bytes;
+            if direct_locale {
+                match shopify_json_source_bytes(&bytes) {
+                    Ok(source) => bytes = source,
+                    Err(error) => {
+                        let summary = SemanticSummary {
+                            path: relative_path.clone(),
+                            kind: "json".to_owned(),
+                            comparison: String::new(),
+                            write_action: String::new(),
+                            json_pointers: Vec::new(),
+                            semantic_equal: false,
+                            changed: true,
+                            summary: "locale canonicalization failed".to_owned(),
+                            error: error.to_string(),
+                        };
+                        return reject_or_accept_semantic_error(decision, summary, true);
+                    }
+                }
+            }
+            let mut comparison = reconciliation.comparison.to_owned();
+            let changed =
+                !current.exists || reconciliation.comparison == COMPARISON_SEMANTIC_CHANGED;
+            if !current.exists {
+                comparison = COMPARISON_SEMANTIC_CHANGED.to_owned();
+            }
+            let summary_text = if current.exists {
+                format!("json {}", comparison.replace('_', " "))
+            } else {
+                "target missing".to_owned()
+            };
+            let write_action = if changed { "written" } else { "no-op" };
+            (
+                SemanticSummary {
+                    path: relative_path.clone(),
+                    kind: "json".to_owned(),
+                    comparison,
+                    write_action: write_action.to_owned(),
+                    json_pointers: reconciliation.changed_pointers,
+                    semantic_equal: !changed,
+                    changed,
+                    summary: summary_text,
+                    error: String::new(),
+                },
+                bytes,
+            )
+        }
+        Err(error) => {
+            let conflict = error.is_conflict();
+            let summary = blocked_semantic_summary(
+                &relative_path,
+                if conflict {
+                    "json three-way reconciliation failed"
+                } else {
+                    "json parse failed during reconciliation"
+                },
+                if conflict {
+                    COMPARISON_CONFLICT
+                } else {
+                    COMPARISON_INVALID
+                },
+                error.pointers().to_vec(),
+                error.to_string(),
+            );
+            return reject_or_accept_semantic_error(decision, summary, direct_locale);
+        }
+    };
+
+    decision.semantic = Some(summary);
+    SemanticPathPlan {
+        decision,
+        materialized_content,
+        prepared_write: None,
+    }
+}
+
+fn finalize_semantic_path(
+    mut path: SemanticPathPlan,
+    context: SemanticModeContext,
+    target_mode: Result<String, BackfillError>,
+) -> SemanticPathPlan {
+    let Some(mut summary) = path.decision.semantic.take() else {
+        return path;
+    };
+    if !summary.error.is_empty() || path.decision.status != "accepted" {
+        path.decision.semantic = Some(summary);
+        return path;
+    }
+
+    let target_mode = match target_mode {
+        Ok(mode) if !context.target_exists || is_supported_git_mode(&mode) => mode,
+        Ok(mode) => {
+            summary.comparison = COMPARISON_INVALID.to_owned();
+            summary.write_action = "blocked".to_owned();
+            summary.semantic_equal = false;
+            summary.changed = true;
+            summary.summary = "target mode read failed".to_owned();
+            summary.error = format!("target has unsupported mode {mode}");
+            path.materialized_content.clear();
+            return reject_or_accept_semantic_error(path.decision, summary, context.direct_locale);
+        }
+        Err(error) => {
+            summary.comparison = COMPARISON_INVALID.to_owned();
+            summary.write_action = "blocked".to_owned();
+            summary.semantic_equal = false;
+            summary.changed = true;
+            summary.summary = "target mode read failed".to_owned();
+            summary.error = error.to_string();
+            path.materialized_content.clear();
+            return reject_or_accept_semantic_error(path.decision, summary, context.direct_locale);
+        }
+    };
+
+    let mode_changed = (context.target_exists && context.candidate_mode != target_mode)
+        || (!context.target_exists
+            && context.current_exists
+            && !context.current_mode.is_empty()
+            && context.candidate_mode != context.current_mode);
+    if summary.changed || mode_changed {
+        summary.write_action = "written".to_owned();
+        path.prepared_write = Some(PreparedWrite {
+            target_path: path.decision.target_path.clone(),
+            relative_path: path.decision.path.clone(),
+            materialized_content: path.materialized_content.clone(),
+            desired_mode: context.candidate_mode,
+            target_exists: context.target_exists,
+            target_content: context.target_content,
+            target_mode,
+        });
+    }
+    path.decision.semantic = Some(summary);
+    path
+}
+
+pub fn plan_semantic_batch(requests: Vec<SemanticPathRequest>) -> SemanticBatchPlan {
+    let mut plan = SemanticBatchPlan {
+        accepted_paths: Vec::new(),
+        rejected_paths: Vec::new(),
+        semantic_diff_summary: Vec::new(),
+        prepared_writes: Vec::new(),
+    };
+    for request in requests {
+        let path = plan_semantic_path(request);
+        if let Some(summary) = path.decision.semantic.as_ref() {
+            plan.semantic_diff_summary.push(summary.clone());
+        }
+        if let Some(write) = path.prepared_write {
+            plan.prepared_writes.push(write);
+        }
+        if path.decision.status == "accepted" {
+            plan.accepted_paths.push(path.decision);
+        } else {
+            plan.rejected_paths.push(path.decision);
+        }
+    }
+    plan
+}
+
+pub fn prepare_semantic_plan(
+    options: SemanticPrepareOptions<'_>,
+) -> Result<SemanticBatchPlan, BackfillError> {
+    let mut paths = options.window.operational_paths.clone();
+    paths.extend(options.window.deferred_paths.iter().cloned());
+    paths.sort();
+    let candidate_commit = CursorCommit::from(options.candidate_commit);
+    let default_base = CursorCommit::from(options.default_base_commit);
+    let mut git = WorkflowGitSession::default();
+    let mut plan = empty_semantic_batch();
+
+    for path in paths {
+        let wire_path = path.to_wire_string();
+        let mut decision = if let Some(reason) = options.window.deferred_reason_by_path.get(&path) {
+            rejected(wire_path, reason)
+        } else {
+            classify_path(&wire_path, options.store_overlay_path)
+        };
+        if decision.status != "accepted" {
+            plan.rejected_paths.push(decision);
+            continue;
+        }
+        let direct_locale = is_direct_child_with_suffix(&decision.path, "locales", ".json");
+
+        let candidate = match read_candidate_snapshot_with_session(
+            &mut git,
+            options.root,
+            &candidate_commit,
+            &path,
+        ) {
+            Ok(candidate) => candidate,
+            Err(error) => {
+                if direct_locale {
+                    let summary = blocked_semantic_summary(
+                        &decision.path,
+                        "locale candidate rejected",
+                        COMPARISON_INVALID,
+                        Vec::new(),
+                        error.to_string(),
+                    );
+                    decision = rejected_semantic_decision(decision, "rejected", summary);
+                } else {
+                    decision.status = "rejected".to_owned();
+                    decision.target_bucket = "no_backfill".to_owned();
+                    decision.target_path.clear();
+                    decision.reason = "rejected".to_owned();
+                }
+                push_semantic_decision(&mut plan, decision, None);
+                continue;
+            }
+        };
+        if !candidate.exists
+            || !is_supported_git_mode(&candidate.mode)
+            || (direct_locale && candidate.mode != GIT_MODE_REGULAR)
+        {
+            push_semantic_path_plan(
+                &mut plan,
+                plan_semantic_path(SemanticPathRequest {
+                    decision,
+                    candidate,
+                    base: SemanticFileSnapshot::absent(),
+                    target: SemanticFileSnapshot::absent(),
+                    materialized_current: None,
+                }),
+            );
+            continue;
+        }
+
+        let base_commit = options
+            .window
+            .base_by_path
+            .get(&path)
+            .unwrap_or(&default_base);
+        let base_result = match read_candidate_snapshot_with_session(
+            &mut git,
+            options.root,
+            base_commit,
+            &path,
+        ) {
+            Ok(base) if base.exists => Ok(base),
+            Ok(_) => read_candidate_snapshot_with_session(
+                &mut git,
+                options.root,
+                base_commit,
+                &CursorPath::from(decision.target_path.as_str()),
+            ),
+            Err(error) => Err(error),
+        };
+        let base = match base_result {
+            Ok(base) => base,
+            Err(error) => {
+                let summary = blocked_semantic_summary(
+                    &decision.path,
+                    "base JSON read failed",
+                    COMPARISON_INVALID,
+                    Vec::new(),
+                    error.to_string(),
+                );
+                if direct_locale {
+                    decision =
+                        rejected_semantic_decision(decision, "locale_semantic_blocked", summary);
+                } else {
+                    decision.semantic = Some(summary);
+                }
+                push_semantic_decision(&mut plan, decision, None);
+                continue;
+            }
+        };
+
+        let target_path = match resolve_target_snapshot_path(options.root, &decision.target_path) {
+            Ok(target_path) => target_path,
+            Err(error) => {
+                let summary = SemanticSummary {
+                    path: decision.path.clone(),
+                    kind: "json".to_owned(),
+                    comparison: String::new(),
+                    write_action: String::new(),
+                    json_pointers: Vec::new(),
+                    semantic_equal: false,
+                    changed: true,
+                    summary: "target path rejected".to_owned(),
+                    error: error.to_string(),
+                };
+                decision = rejected_semantic_decision(decision, "target_path_rejected", summary);
+                push_semantic_decision(&mut plan, decision, None);
+                continue;
+            }
+        };
+        let mut target = match read_target_content_at(&target_path) {
+            Ok(target) => target,
+            Err(error) => {
+                let summary = blocked_semantic_summary(
+                    &decision.path,
+                    "target read failed",
+                    COMPARISON_INVALID,
+                    Vec::new(),
+                    error.to_string(),
+                );
+                if direct_locale {
+                    decision =
+                        rejected_semantic_decision(decision, "locale_semantic_blocked", summary);
+                } else {
+                    decision.semantic = Some(summary);
+                }
+                push_semantic_decision(&mut plan, decision, None);
+                continue;
+            }
+        };
+        let materialized_current = if direct_locale {
+            materialized_locale_snapshot(options.materialized_files, &decision.path)?
+        } else {
+            None
+        };
+        if direct_locale && target.exists {
+            target.mode = match filesystem_git_mode(&target_path) {
+                Ok(mode) => mode,
+                Err(error) => {
+                    let summary = blocked_semantic_summary(
+                        &decision.path,
+                        "target read failed",
+                        COMPARISON_INVALID,
+                        Vec::new(),
+                        format!("freeze locale target {:?}: {error}", decision.path),
+                    );
+                    decision =
+                        rejected_semantic_decision(decision, "locale_semantic_blocked", summary);
+                    push_semantic_decision(&mut plan, decision, None);
+                    continue;
+                }
+            };
+        }
+        let request = SemanticPathRequest {
+            decision,
+            candidate,
+            base,
+            target,
+            materialized_current,
+        };
+        let mode_context = SemanticModeContext::from_request(&request);
+        let reconciled = reconcile_semantic_path(request);
+        let needs_target_mode = reconciled.decision.status == "accepted"
+            && reconciled
+                .decision
+                .semantic
+                .as_ref()
+                .is_some_and(|summary| summary.error.is_empty());
+        let path = if needs_target_mode {
+            let target_mode = if mode_context.target_exists {
+                filesystem_git_mode(&target_path)
+            } else {
+                Ok(String::new())
+            };
+            finalize_semantic_path(reconciled, mode_context, target_mode)
+        } else {
+            reconciled
+        };
+        push_semantic_path_plan(&mut plan, path);
+    }
+    Ok(plan)
+}
+
+fn empty_semantic_batch() -> SemanticBatchPlan {
+    SemanticBatchPlan {
+        accepted_paths: Vec::new(),
+        rejected_paths: Vec::new(),
+        semantic_diff_summary: Vec::new(),
+        prepared_writes: Vec::new(),
+    }
+}
+
+fn push_semantic_path_plan(plan: &mut SemanticBatchPlan, path: SemanticPathPlan) {
+    push_semantic_decision(plan, path.decision, path.prepared_write);
+}
+
+fn push_semantic_decision(
+    plan: &mut SemanticBatchPlan,
+    decision: PathDecision,
+    prepared_write: Option<PreparedWrite>,
+) {
+    if let Some(summary) = decision.semantic.as_ref() {
+        plan.semantic_diff_summary.push(summary.clone());
+    }
+    if let Some(write) = prepared_write {
+        plan.prepared_writes.push(write);
+    }
+    if decision.status == "accepted" {
+        plan.accepted_paths.push(decision);
+    } else {
+        plan.rejected_paths.push(decision);
+    }
+}
+
+pub fn read_candidate_snapshot(
+    root: &Path,
+    commit: &str,
+    relative_path: &str,
+) -> Result<SemanticFileSnapshot, BackfillError> {
+    let mut git = WorkflowGitSession::default();
+    read_candidate_snapshot_with_session(
+        &mut git,
+        root,
+        &CursorCommit::from(commit),
+        &CursorPath::from(relative_path),
+    )
+}
+
+pub fn read_semantic_base_snapshot(
+    root: &Path,
+    commit: &str,
+    relative_path: &str,
+    target_path: &str,
+) -> Result<SemanticFileSnapshot, BackfillError> {
+    let mut git = WorkflowGitSession::default();
+    let commit = CursorCommit::from(commit);
+    let direct = read_candidate_snapshot_with_session(
+        &mut git,
+        root,
+        &commit,
+        &CursorPath::from(relative_path),
+    )?;
+    if direct.exists {
+        return Ok(direct);
+    }
+    read_candidate_snapshot_with_session(&mut git, root, &commit, &CursorPath::from(target_path))
+}
+
+pub fn read_target_snapshot(
+    root: &Path,
+    target_path: &str,
+) -> Result<SemanticFileSnapshot, BackfillError> {
+    let target = resolve_target_snapshot_path(root, target_path)?;
+    read_target_snapshot_at(&target)
+}
+
+fn resolve_target_snapshot_path(root: &Path, target_path: &str) -> Result<PathBuf, BackfillError> {
+    let Some(clean) = clean_theme_path(target_path) else {
+        return Err(BackfillError::new(
+            "target path must stay inside project root",
+        ));
+    };
+    if clean != target_path {
+        return Err(BackfillError::new("target path must be canonical"));
+    }
+    let root = absolute_path(root)?;
+    let target = root.join(Path::new(&clean));
+    reject_symlinks_below(&root, &target, "target path")?;
+    Ok(target)
+}
+
+fn read_target_snapshot_at(target: &Path) -> Result<SemanticFileSnapshot, BackfillError> {
+    let mut snapshot = read_target_content_at(target)?;
+    if snapshot.exists {
+        snapshot.mode = filesystem_git_mode(target)?;
+    }
+    Ok(snapshot)
+}
+
+fn read_target_content_at(target: &Path) -> Result<SemanticFileSnapshot, BackfillError> {
+    let bytes = match fs::read(target) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(SemanticFileSnapshot::absent());
+        }
+        Err(error) => {
+            return Err(BackfillError::new(format!("read target snapshot: {error}")));
+        }
+    };
+    Ok(SemanticFileSnapshot::from_blob(String::new(), bytes))
+}
+
+pub fn materialized_locale_snapshot(
+    files: &[FrozenFile],
+    relative_path: &str,
+) -> Result<Option<SemanticFileSnapshot>, BackfillError> {
+    if !is_direct_child_with_suffix(relative_path, "locales", ".json") {
+        return Err(BackfillError::new(
+            "materialized locale snapshot requires a direct locale JSON path",
+        ));
+    }
+    let mut matched = files.iter().filter(|file| file.path == relative_path);
+    let Some(file) = matched.next() else {
+        return Ok(None);
+    };
+    if matched.next().is_some() {
+        return Err(BackfillError::new(
+            "materialized locale snapshot path is duplicated",
+        ));
+    }
+    let mode = match file.mode {
+        0o100644 => GIT_MODE_REGULAR,
+        0o100755 => GIT_MODE_EXECUTABLE,
+        _ => {
+            return Err(BackfillError::new(
+                "materialized locale snapshot has unsupported mode",
+            ));
+        }
+    };
+    Ok(Some(SemanticFileSnapshot::from_blob(
+        mode.to_owned(),
+        file.bytes.clone(),
+    )))
+}
+
+fn read_candidate_snapshot_with_session(
+    git: &mut WorkflowGitSession,
+    root: &Path,
+    commit: &CursorCommit,
+    relative_path: &CursorPath,
+) -> Result<SemanticFileSnapshot, BackfillError> {
+    read_candidate_blob_optional(git, root, commit, relative_path).map(|value| {
+        value.map_or_else(SemanticFileSnapshot::absent, |(mode, bytes)| {
+            SemanticFileSnapshot::from_blob(mode, bytes)
+        })
+    })
+}
+
+fn blocked_semantic_summary(
+    path: &str,
+    summary: &str,
+    comparison: &str,
+    json_pointers: Vec<String>,
+    error: String,
+) -> SemanticSummary {
+    SemanticSummary {
+        path: path.to_owned(),
+        kind: "json".to_owned(),
+        comparison: comparison.to_owned(),
+        write_action: "blocked".to_owned(),
+        json_pointers,
+        semantic_equal: false,
+        changed: true,
+        summary: summary.to_owned(),
+        error,
+    }
+}
+
+fn rejected_semantic_decision(
+    mut decision: PathDecision,
+    reason: &str,
+    summary: SemanticSummary,
+) -> PathDecision {
+    decision.status = "rejected".to_owned();
+    decision.target_bucket = "no_backfill".to_owned();
+    decision.target_path.clear();
+    decision.reason = reason.to_owned();
+    decision.semantic = Some(summary);
+    decision
+}
+
+fn reject_or_accept_semantic_error(
+    mut decision: PathDecision,
+    summary: SemanticSummary,
+    direct_locale: bool,
+) -> SemanticPathPlan {
+    if direct_locale {
+        decision = rejected_semantic_decision(decision, "locale_semantic_blocked", summary);
+    } else {
+        decision.semantic = Some(summary);
+    }
+    SemanticPathPlan {
+        decision,
+        materialized_content: Vec::new(),
+        prepared_write: None,
+    }
+}
+
+fn is_supported_git_mode(mode: &str) -> bool {
+    mode == GIT_MODE_REGULAR || mode == GIT_MODE_EXECUTABLE
+}
+
+fn absolute_path(path: &Path) -> Result<PathBuf, BackfillError> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        std::env::current_dir()
+            .map(|current| current.join(path))
+            .map_err(|error| BackfillError::new(format!("resolve project root: {error}")))
+    }
+}
+
+fn reject_symlinks_below(root: &Path, target: &Path, label: &str) -> Result<(), BackfillError> {
+    let relative = target
+        .strip_prefix(root)
+        .map_err(|_| BackfillError::new(format!("{label} must stay inside project root")))?;
+    if relative.as_os_str().is_empty() {
+        return Err(BackfillError::new(format!(
+            "{label} must stay inside project root"
+        )));
+    }
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        let Component::Normal(component) = component else {
+            return Err(BackfillError::new(format!(
+                "{label} must stay inside project root"
+            )));
+        };
+        current.push(component);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(BackfillError::new(format!("{label} contains symlink")));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(BackfillError::new(format!("inspect {label}: {error}")));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn filesystem_git_mode(path: &Path) -> Result<String, BackfillError> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|error| BackfillError::new(format!("inspect target mode: {error}")))?;
+    if !metadata.file_type().is_file() {
+        return Err(BackfillError::new("target is not a regular file"));
+    }
+    #[cfg(unix)]
+    if metadata.permissions().mode() & 0o111 != 0 {
+        return Ok(GIT_MODE_EXECUTABLE.to_owned());
+    }
+    Ok(GIT_MODE_REGULAR.to_owned())
 }
 
 pub fn classify_path(relative_path: &str, store_overlay_path: &str) -> PathDecision {

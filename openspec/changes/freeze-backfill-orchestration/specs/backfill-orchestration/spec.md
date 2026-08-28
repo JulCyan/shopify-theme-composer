@@ -94,6 +94,26 @@
 - **WHEN** 系统规划backfill
 - **THEN** decision仍accepted但write_action=`no-op`，apply不重写bytes或mode
 
+#### Scenario: ordered JSON与数值lexeme保持来源语义
+- **GIVEN** current与candidate仅有对象key顺序、格式或等价任意精度number lexeme差异，或candidate含非重叠object增删与array替换
+- **WHEN** 系统执行JSON reconciliation
+- **THEN** 语义相等时逐字保留current并返回no-op；语义变化时保留current既有key位置、按candidate邻居插入新key、使用candidate array顺序，并返回排序后的RFC 6901 pointers
+
+#### Scenario: JSON compatibility边界保持可观察一致
+- **GIVEN** candidate含decoded后重复的object key、任意长度十进制指数、lone UTF-16 surrogate、string内invalid UTF-8 bytes或U+2028/U+2029
+- **WHEN** 系统解析、比较或重新编码routine JSON
+- **THEN** decoded重复key被blocked；等价大指数保持semantic no-op和current原字节；非法scalar/UTF-8按冻结replacement语义处理；重新编码的U+2028/U+2029使用JSON escape，且这些转换不得泄漏raw input bytes
+
+#### Scenario: 深层JSON不因Rust caller stack提前终止
+- **GIVEN** base、current与candidate是相同的10,000、10,001或10,002层nested array JSON
+- **WHEN** 系统生成semantic plan
+- **THEN** 三档均返回semantic no-op并逐字保留current，进程不得stack overflow；不得把whole-document scanner的深度常量误套到来源ordered-token路径
+
+#### Scenario: locale current来自同一冻结materialization
+- **GIVEN** direct locale的canonical owner存在、缺失或mode变化，而composition冻结结果包含、缺失或不同于该owner
+- **WHEN** 系统冻结semantic current与target preimage
+- **THEN** 只有同一governance commit的regular materialized file可作current；已有target与其bytes/mode不一致、冻结owner缺失或unsupported mode均blocked，store shadow与mutable dist不得替代
+
 #### Scenario: 冲突或非法JSON阻断locale与apply
 - **GIVEN** 三方JSON冲突、candidate/base/owner非法，或冻结materialized locale owner缺失/漂移
 - **WHEN** 系统生成semantic plan

@@ -23,12 +23,12 @@
 
 ## 3. Semantic dry plan
 
-- [ ] 3.1 最小审计candidate/base blob、target snapshot、locale materialized owner与JSON reconcile tests，冻结read order、mode/existence/deletion、base/current/candidate semantics、pointer排序、written/no-op/blocked和accepted/rejected precedence。
-- [ ] 3.2 先写RED Rust contract tests覆盖store JSON non-overlap/conflict/no-op、invalid JSON、candidate deletion/mode、locale shared owner/new owner/missing frozen owner/current drift，以及多path preflight错误累积；证明dry-run owner bytes/modes不变。
-- [ ] 3.3 以source tests/oracle核对RED expected，发现JSON library语义冲突时停止该case并给三层证据，不更换成自认为更合理的merge。
-- [ ] 3.4 最小实现frozen semantic plan和prepared writes，复用composition materialized locale authority与现有JSON compatibility helpers；report只投影safe summaries，不持久化raw candidate/current/base bytes。
-- [ ] 3.5 运行focused semantic/temp-filesystem tests转GREEN，mutation覆盖two-way merge、mutable reread、locale store shadow、deletion自动应用、partial-write与mode忽略。
-- [ ] 3.6 运行完整质量门与review后创建`feat(backfill): 生成语义回填计划`本地commit。
+- [x] 3.1 最小审计candidate/base blob、target snapshot、locale materialized owner与JSON reconcile tests，冻结read order、mode/existence/deletion、base/current/candidate semantics、pointer排序、written/no-op/blocked和accepted/rejected precedence。
+- [x] 3.2 先写RED Rust contract tests覆盖store JSON non-overlap/conflict/no-op、invalid JSON、candidate deletion/mode、locale shared owner/new owner/missing frozen owner/current drift，以及多path preflight错误累积；证明dry-run owner bytes/modes不变。
+- [x] 3.3 以source tests/oracle核对RED expected，发现JSON library语义冲突时停止该case并给三层证据，不更换成自认为更合理的merge。
+- [x] 3.4 最小实现frozen semantic plan和prepared writes，复用composition materialized locale authority与现有JSON compatibility helpers；report只投影safe summaries，不持久化raw candidate/current/base bytes。
+- [x] 3.5 运行focused semantic/temp-filesystem tests转GREEN，mutation覆盖把three-way降为two-way、plan时mutable reread、locale store shadow、deletion自动规划、单path失败丢失其它decision与mode忽略。
+- [x] 3.6 运行完整质量门与review后创建`feat(backfill): 生成语义回填计划`本地commit。
 
 ## 4. 正式CLI、runtime与dry end-to-end
 
