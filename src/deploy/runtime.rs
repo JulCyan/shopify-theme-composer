@@ -23,7 +23,7 @@ use super::unicode15::{equal_fold_ascii_key, trim_space};
 
 const MANIFEST_NAME: &str = "run-manifest.json";
 const SCHEMA_VERSION: i64 = 1;
-const CAPABILITIES: [&str; 3] = ["deploy", "deploy-plan", "deploy-lineage"];
+const CAPABILITIES: [&str; 4] = ["deploy", "deploy-plan", "deploy-lineage", "backfill-plan"];
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Categorized runtime failure.

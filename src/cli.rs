@@ -7,6 +7,7 @@ use clap::{
     error::{ContextKind, ContextValue, ErrorKind},
 };
 
+use crate::backfill::{render_backfill_human, run_backfill_arguments};
 use crate::composition::materialize::{MaterializationError, MaterializationOutcome, materialize};
 use crate::composition::plan::{
     CompositionPurpose, inspect_composition_for_purpose, inspect_composition_with_review_intent,
@@ -48,6 +49,8 @@ enum CompositionCommand {
     DeployPlan,
     /// Create the governed local Git lineage used by the high-level workflow.
     DeployLineageMerge,
+    /// Plan local JSON backfill from an operational commit window.
+    BackfillPlan,
 }
 
 #[cfg(test)]
@@ -59,6 +62,9 @@ impl CompositionCommand {
             Self::Dev(_) => CompositionPurpose::Dev,
             Self::Deploy | Self::DeployPlan | Self::DeployLineageMerge => {
                 unreachable!("deploy-family commands do not use composition CLI dispatch")
+            }
+            Self::BackfillPlan => {
+                unreachable!("backfill command does not use composition CLI dispatch")
             }
         }
     }
@@ -107,6 +113,13 @@ where
     E: Write,
 {
     let arguments = arguments.into_iter().collect::<Vec<_>>();
+    if arguments
+        .get(1)
+        .is_some_and(|argument| argument == "backfill-plan")
+    {
+        let backfill_arguments = arguments.iter().skip(2).cloned().collect::<Vec<_>>();
+        return run_backfill(backfill_arguments, stdout, stderr);
+    }
     if arguments
         .get(1)
         .is_some_and(|argument| argument == "deploy")
@@ -192,7 +205,8 @@ where
         CompositionCommand::Dev(arguments) => run_dev(arguments, stdout, stderr),
         CompositionCommand::Deploy
         | CompositionCommand::DeployPlan
-        | CompositionCommand::DeployLineageMerge => {
+        | CompositionCommand::DeployLineageMerge
+        | CompositionCommand::BackfillPlan => {
             let _ = writeln!(
                 stderr,
                 "error: deploy-family command dispatch is unavailable"
@@ -200,6 +214,41 @@ where
             1
         }
     }
+}
+
+fn run_backfill(arguments: Vec<OsString>, stdout: &mut impl Write, stderr: &mut impl Write) -> i32 {
+    match run_backfill_arguments(arguments) {
+        Ok(output) => {
+            let rendered = if output.json_requested {
+                output.machine_json.clone()
+            } else {
+                render_backfill_human(&output)
+            };
+            if let Err(error) = stdout
+                .write_all(rendered.as_bytes())
+                .and_then(|()| stdout.flush())
+            {
+                let _ = writeln!(stderr, "error: backfill-output-failed: {error}");
+                return 1;
+            }
+            if let Some(error) = output.result_error {
+                let _ = writeln!(stderr, "error: {error}");
+                return error.exit_code().filter(|code| *code > 0).unwrap_or(1);
+            }
+            0
+        }
+        Err(error) if error.to_string() == "flag: help requested" => backfill_help(stderr),
+        Err(error) => {
+            let _ = writeln!(stderr, "error: {error}");
+            error.exit_code().filter(|code| *code > 0).unwrap_or(1)
+        }
+    }
+}
+
+fn backfill_help(stderr: &mut impl Write) -> i32 {
+    let help = "error: flag: help requested\nUsage: shopify-theme-composer backfill-plan [OPTIONS]\n\nOptions:\n  --store <STORE>\n  --root <ROOT>\n  --deploy-ref <DEPLOY_REF>\n  --cursor <CURSOR>\n  --run-id <RUN_ID>\n  --apply\n  --json\n";
+    let _ = stderr.write_all(help.as_bytes());
+    1
 }
 
 fn run_deploy(arguments: Vec<OsString>, stdout: &mut impl Write, stderr: &mut impl Write) -> i32 {

@@ -32,12 +32,12 @@
 
 ## 4. 正式CLI、runtime与dry end-to-end
 
-- [ ] 4.1 审计`runBackfillPlan`与runtime tests，冻结当前flags/default/Go FlagSet语义、required precedence、help/unknown surface、human/JSON output、runtime path/report registration/finalization和exit tree；明确Rust不暴露retired `--evidence-out`/`--base-ref`。
-- [ ] 4.2 先写RED CLI unit与Python black-box tests覆盖help exit1、missing flags zero side effects、bool/repeated/positional/double-dash、valid dry human/JSON、runtime artifact/manifest、failure finalization、zero Shopify/remote/write family；记录RED因command未接线。
-- [ ] 4.3 用冻结oracle运行相同neutral cases，逐字段比较report/runtime/child trace；normalization只允许产品命名、fixed rollout wording、retired surface、temp paths和safe diagnostic projection。
-- [ ] 4.4 最小接入`backfill-plan` parser/dispatch/orchestrator/runtime，使valid dry plan完成真实cursor+semantic流程；不得提供placeholder success或未实现分支的假report。
-- [ ] 4.5 运行Rust CLI、Python black-box与Go/Rust differential转GREEN，验证report wire/order/hash/size、source provenance、stdout flush、exit与zero unexpected actions。
-- [ ] 4.6 运行完整质量门与review后创建`feat(backfill): 接入本地回填计划命令`本地commit。
+- [x] 4.1 审计`runBackfillPlan`与runtime tests，冻结当前flags/default/Go FlagSet语义、required precedence、help/unknown surface、human/JSON output、runtime path/report registration/finalization和exit tree；明确Rust不暴露retired `--evidence-out`/`--base-ref`。
+- [x] 4.2 先写RED CLI unit与Python black-box tests覆盖help exit1、missing flags zero side effects、bool/repeated/positional/double-dash、valid dry human/JSON、runtime artifact/manifest、failure finalization、zero Shopify/remote/write family；记录RED因command未接线。
+- [x] 4.3 用冻结oracle运行相同neutral cases，逐字段比较report/runtime/child trace；normalization只允许产品命名、fixed rollout wording、retired surface、temp paths和safe diagnostic projection。
+- [x] 4.4 最小接入`backfill-plan` parser/dispatch/orchestrator/runtime，使valid dry plan完成真实cursor+semantic流程；不得提供placeholder success或未实现分支的假report。
+- [x] 4.5 运行Rust CLI、Python black-box与Go/Rust differential转GREEN，验证report wire/order/hash/size、source provenance、stdout flush、exit与zero unexpected actions。
+- [x] 4.6 运行完整质量门与review后创建`feat(backfill): 接入本地回填计划命令`本地commit。
 
 ## 5. Local-only apply 与source stability
 

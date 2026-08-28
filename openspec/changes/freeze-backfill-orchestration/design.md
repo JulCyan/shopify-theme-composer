@@ -90,6 +90,29 @@ Semantic TDD记录：初始Rust contract因`SemanticFileSnapshot`、`SemanticPat
 
 Semantic slice fresh closure：`cargo test --all-targets --all-features -- --test-threads=1`最终整套exit0；首次整套运行曾在既有deploy sync 500ms启动记录断言上偶发失败，该用例随即隔离通过且第二次整套通过，记录为非本slice稳定回归。Python black-box为71/71；全量Go/Rust differential运行58项，其中56项通过、2项只因隔离审计环境未提供lineage namespace按设计skip，backfill cursor/semantic均实际执行并通过。Fmt、strict Clippy、Python compileall、OpenSpec current/1.10/1.7 strict、diff-check、dependency metadata与count-only leak gate全部通过；review为C0/I0。
 
+正式CLI/runtime JIT audit追加的requirement traceability为：
+
+| Contract | Source/test/oracle evidence | Neutral divergence / Cannot Claim |
+|---|---|---|
+| flags、default、required与Go FlagSet stop/last-wins/bool语义 | `cmd/shopify-theme/main.go:run`、`normalizeCommandArgs`、`runBackfillPlan`；`main_test.go` help/removed/dry JSON tests；冻结oracle参数矩阵 | 公开surface仅保留`store/root/deploy-ref/cursor/run-id/apply/json`；retired `evidence-out`与removed `base-ref`均为unknown，不进入help |
+| runtime创建与Git/plan开始顺序 | `runBackfillPlan`先完成parse与store→deploy-ref→cursor required gates，再`beginRuntime`，之后才进入`backfillplan.Create` | required/help/unknown均为zero runtime、zero Git；runtime创建后的失败按已发生事实finalize，不声称plan成功 |
+| dry report、human/JSON与failure finalization | `runBackfillPlan`的`Create`→conditional source-stability→`finishRuntime`→JSON/human分支；`main_test.go` dry JSON与deferred locale场景 | stage与固定rollout slot中和；runtime trace复用当前Rust唯一schema，不恢复旧evidence-finalize bridge |
+| Git prelude与semantic orchestration | `backfillplan.go:Prepare`依次load store、resolve cursor/deploy、current branch、HEAD，再分析window并生成semantic plan | 只调用local/read-only Git；Phase 4 的`apply=true`不得假成功，真实local mutation留到Phase 5 |
+
+CLI解析先删除参数向量中的每一个exact `--`，随后按顺序读取flag；`-`或首个非flag停止解析且其后参数不再参与required值。Scalar flag在无inline `=`时逐字消费下一个token，即使该token形似option；重复scalar/bool以最后一次为准，bare bool等于true，bool只接受Go固定十二种lexeme。Help使用flag-help类别、stderr与exit1；unknown、缺值、非法bool也在任何runtime/Git前exit1。Required只检查raw exact empty并固定store→deploy-ref→cursor顺序，不trim whitespace。
+
+参数通过后，runtime capability固定为`backfill-plan`且`remote_write=false`。随后先解析cursor commit、deploy commit、source branch与HEAD，再调用已冻结cursor/semantic primitives。成功dry plan注册`reports/backfill-plan.json`并终结succeeded；plan失败仍注册当时可安全表达的report并终结failed。JSON stdout是report与runtime trace的单一合并对象；human先打印store/range/accepted/rejected/apply/remote_write，再打印runtime trace。任何结果都不启动Shopify、Git remote、owner write、commit、push、PR、Publish或Live。
+
+CLI TDD记录：Rust parser contract首次以`E0432`失败，唯一原因是`parse_backfill_arguments`与`validate_backfill_arguments`尚不存在。共享neutral fake Git fixture完成后，4个Python black-box场景均在零意外副作用下失败，唯一产品原因是正式binary把`backfill-plan`识别为unknown subcommand；valid dry、runtime failure exit23、help/required与Go FlagSet stop矩阵均未被placeholder路径误满足。
+
+冻结oracle随后在两份时间与identity均固定的neutral repository上完成valid dry和cursor child exit23场景；source side分别成功生成succeeded/failed runtime、report artifact/hash和exact Git trace，Rust side仍只因unknown subcommand失败。Differential只移除retired evidence-finalize bridge、中和product stage与固定rollout slot、替换temp root/timestamp及safe process diagnostic；commit、path、semantic decision、artifact metadata自校验、exit和Git argv/order均不归一。
+
+Oracle参数矩阵同时纠正了一条测试假设：exact `--`删除后，齐全required flags与缺失project root会进入`beginRuntime`的首个source `rev-parse HEAD`，随后才因registry读取失败；因此该case是“一次read-only Git、零runtime artifact”，不是零Git。Help、unknown与真正missing required仍在runtime/Git前失败。
+
+实现审查又定位并关闭了一条process-family差异：`backfillWorktreeWritePaths`使用`cmd.Output()`，成功stderr不参与porcelain解析；Rust因此为该唯一边界使用结构化stdout-only Git child，而不是复用cursor的combined-output family。Neutral fake Git同时覆盖“成功但写stderr”和exit23，冻结oracle与Rust均保持成功诊断不外泄、失败exit不降级、report/runtime finalization及exact argv/order一致。Locale runtime稳定性只比较runtime manifest冻结的source与当前source，不额外发明一次双重HEAD历史比较。
+
+CLI/runtime fresh closure：`cargo fmt --check`、strict Clippy与`cargo test --all-targets --all-features -- --test-threads=1`均exit0，crate unit为410/410且全部integration suites通过；Python black-box为78/78；全量Go/Rust differential运行62项，其中60项实际通过、2项只因隔离审计环境未提供lineage namespace按设计skip，backfill CLI四个场景均实际执行并通过。OpenSpec 1.11/1.10/1.7 strict、Python compileall、`git diff --check`、92个第三方package的license metadata与count-only leak gate全部通过；leak gate未读取`.env`，公司/品牌/真实店铺域名/账号邮箱/credential-like命中均为0。修正上述stdout-only差异后的本地review为C0/I0。
+
 ## Goals / Non-Goals
 
 **Goals:**

@@ -8,18 +8,30 @@ use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
 
 #[cfg(unix)]
 use std::os::unix::ffi::OsStringExt as _;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 
+use crate::composition::plan::{
+    CompositionPurpose, PreflightStatus, inspect_composition_for_purpose,
+};
 use crate::composition::tree::FrozenFile;
+use crate::deploy::encoding::RuntimeTrace;
 use crate::deploy::lineage::{ReusableLineageInspector, WorkflowGitSession};
+use crate::deploy::options::{
+    ParsedFlagToken, bool_value, parse_flag_token, scalar_value, string_value,
+};
+use crate::deploy::orchestrate::{DeployError, finalize_machine_output};
 use crate::deploy::readback::shopify_json_source_bytes;
+use crate::deploy::runtime::Run;
+use crate::deploy::source::{BeginRunOptions, begin_runtime, inspect_source};
 use crate::deploy::unicode15::{is_space, trim_space_bytes};
+use crate::project::{ProjectStore, resolve_project_store};
 
 use self::semantic_json::{
     COMPARISON_CONFLICT, COMPARISON_INVALID, COMPARISON_SEMANTIC_CHANGED, reconcile_optional_base,
@@ -44,6 +56,9 @@ pub const CHANGE_KIND_OPERATIONAL: &str = "operational";
 pub const CHANGE_KIND_UNKNOWN: &str = "unknown";
 pub const GIT_MODE_REGULAR: &str = "100644";
 pub const GIT_MODE_EXECUTABLE: &str = "100755";
+
+const BACKFILL_CAPABILITY: &str = "backfill-plan";
+const BACKFILL_REPORT_NAME: &str = "backfill-plan.json";
 
 const SHOPIFY_BOT_NAME: &[u8] = b"shopify[bot]";
 const SHOPIFY_BOT_EMAIL: &[u8] = b"79544226+shopify[bot]@users.noreply.github.com";
@@ -253,6 +268,556 @@ impl fmt::Display for BackfillError {
 
 impl std::error::Error for BackfillError {}
 
+#[derive(Debug)]
+pub struct BackfillOutput {
+    pub report: Report,
+    pub trace: RuntimeTrace,
+    pub machine_json: String,
+    pub json_requested: bool,
+    pub result_error: Option<BackfillError>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ParsedBackfillArguments {
+    pub root: PathBuf,
+    pub store: String,
+    pub deploy_ref: String,
+    pub cursor: String,
+    pub run_id: String,
+    pub apply: bool,
+    pub json: bool,
+}
+
+impl Default for ParsedBackfillArguments {
+    fn default() -> Self {
+        Self {
+            root: PathBuf::from("."),
+            store: String::new(),
+            deploy_ref: String::new(),
+            cursor: String::new(),
+            run_id: String::new(),
+            apply: false,
+            json: false,
+        }
+    }
+}
+
+pub fn parse_backfill_arguments(
+    arguments: Vec<OsString>,
+) -> Result<ParsedBackfillArguments, BackfillError> {
+    let arguments = arguments
+        .into_iter()
+        .filter(|argument| argument != "--")
+        .collect::<Vec<_>>();
+    let mut parsed = ParsedBackfillArguments::default();
+    let mut index = 0usize;
+    while index < arguments.len() {
+        let token = parse_flag_token(&arguments[index]).map_err(backfill_option_error)?;
+        let ParsedFlagToken::Flag { name, inline_value } = token else {
+            break;
+        };
+        index += 1;
+        match name.as_str() {
+            "h" | "help" => return Err(BackfillError::new("flag: help requested")),
+            "root" => {
+                parsed.root = PathBuf::from(
+                    scalar_value(&arguments, &mut index, inline_value, "root")
+                        .map_err(backfill_option_error)?,
+                );
+            }
+            "store" => {
+                parsed.store = string_value(
+                    scalar_value(&arguments, &mut index, inline_value, "store")
+                        .map_err(backfill_option_error)?,
+                    "store",
+                )
+                .map_err(backfill_option_error)?;
+            }
+            "deploy-ref" => {
+                parsed.deploy_ref = string_value(
+                    scalar_value(&arguments, &mut index, inline_value, "deploy-ref")
+                        .map_err(backfill_option_error)?,
+                    "deploy-ref",
+                )
+                .map_err(backfill_option_error)?;
+            }
+            "cursor" => {
+                parsed.cursor = string_value(
+                    scalar_value(&arguments, &mut index, inline_value, "cursor")
+                        .map_err(backfill_option_error)?,
+                    "cursor",
+                )
+                .map_err(backfill_option_error)?;
+            }
+            "run-id" => {
+                parsed.run_id = string_value(
+                    scalar_value(&arguments, &mut index, inline_value, "run-id")
+                        .map_err(backfill_option_error)?,
+                    "run-id",
+                )
+                .map_err(backfill_option_error)?;
+            }
+            "apply" => {
+                parsed.apply = bool_value(inline_value, "apply").map_err(backfill_option_error)?;
+            }
+            "json" => {
+                parsed.json = bool_value(inline_value, "json").map_err(backfill_option_error)?;
+            }
+            _ => {
+                return Err(BackfillError::new(format!(
+                    "flag provided but not defined: -{name}"
+                )));
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+pub fn validate_backfill_arguments(parsed: &ParsedBackfillArguments) -> Result<(), BackfillError> {
+    if parsed.store.is_empty() {
+        return Err(BackfillError::new("--store is required"));
+    }
+    if parsed.deploy_ref.is_empty() {
+        return Err(BackfillError::new("--deploy-ref is required"));
+    }
+    if parsed.cursor.is_empty() {
+        return Err(BackfillError::new("--cursor is required"));
+    }
+    Ok(())
+}
+
+fn backfill_option_error(error: impl fmt::Display) -> BackfillError {
+    BackfillError::new(error.to_string())
+}
+
+pub fn run_backfill_arguments(arguments: Vec<OsString>) -> Result<BackfillOutput, BackfillError> {
+    let parsed = parse_backfill_arguments(arguments)?;
+    validate_backfill_arguments(&parsed)?;
+    if parsed.apply {
+        return Err(BackfillError::new(
+            "backfill apply requires the local apply capability",
+        ));
+    }
+
+    let begun = begin_runtime(BeginRunOptions {
+        root: parsed.root.clone(),
+        capability: BACKFILL_CAPABILITY.to_owned(),
+        store_id: parsed.store.clone(),
+        run_id: parsed.run_id.clone(),
+        remote_write: false,
+    })
+    .map_err(backfill_option_error)?;
+    let runtime_cannot_claim = begun.provenance.cannot_claim.clone();
+    let mut runtime = begun.run;
+    let mut report = empty_runtime_report();
+    let operation_error = match prepare_backfill_report(&parsed, &runtime) {
+        Ok(prepared) => {
+            report = prepared;
+            validate_backfill_plan_source_stable(&parsed.root, &runtime, &report).err()
+        }
+        Err(error) => Some(error),
+    };
+    let deploy_operation_error = operation_error
+        .as_ref()
+        .map(|error| DeployError::with_exit_code(error.to_string(), error.exit_code()));
+    let (trace, machine_json, final_error) = finalize_machine_output(
+        &mut runtime,
+        BACKFILL_CAPABILITY,
+        &parsed.store,
+        BACKFILL_REPORT_NAME,
+        &report,
+        deploy_operation_error.as_ref(),
+        runtime_cannot_claim,
+    );
+    let result_error = final_error
+        .map(|error| BackfillError::process(error.to_string(), error.discovered_exit_code()));
+    Ok(BackfillOutput {
+        report,
+        trace,
+        machine_json,
+        json_requested: parsed.json,
+        result_error,
+    })
+}
+
+pub fn render_backfill_human(output: &BackfillOutput) -> String {
+    let accepted = output
+        .report
+        .accepted_paths
+        .as_deref()
+        .map_or(0, <[PathDecision]>::len);
+    let rejected = output
+        .report
+        .rejected_paths
+        .as_deref()
+        .map_or(0, <[PathDecision]>::len);
+    format!(
+        "backfill plan for {}: range={} accepted={} rejected={} apply={} remote_write={}\nruntime run: {}\n",
+        output.report.store,
+        output.report.commit_range,
+        accepted,
+        rejected,
+        output.report.apply,
+        output.report.remote_write,
+        output.trace.run_root,
+    )
+}
+
+fn empty_runtime_report() -> Report {
+    Report {
+        stage: String::new(),
+        store: String::new(),
+        shopify_store: String::new(),
+        source_branch: String::new(),
+        source_commit: String::new(),
+        cursor_ref: String::new(),
+        cursor_commit: String::new(),
+        deploy_ref: String::new(),
+        commit_range: String::new(),
+        head_commit: String::new(),
+        apply: false,
+        remote_write: false,
+        accepted_paths: None,
+        rejected_paths: None,
+        semantic_diff_summary: None,
+        path_provenance: Vec::new(),
+        artifact_excluded_paths: Vec::new(),
+        cannot_claim: Vec::new(),
+    }
+}
+
+fn prepare_backfill_report(
+    options: &ParsedBackfillArguments,
+    runtime: &Run,
+) -> Result<Report, BackfillError> {
+    let project =
+        resolve_project_store(&options.root, &options.store).map_err(backfill_option_error)?;
+    let mut git = WorkflowGitSession::default();
+    let cursor_commit = resolve_requested_commit(
+        &mut git,
+        &options.root,
+        &options.cursor,
+        "resolve backfill cursor",
+    )?;
+    let deploy_commit = resolve_requested_commit(
+        &mut git,
+        &options.root,
+        &options.deploy_ref,
+        "resolve deploy ref",
+    )?;
+    let source_branch = current_backfill_branch(&mut git, &options.root)?;
+    let governance_commit = resolve_requested_commit(
+        &mut git,
+        &options.root,
+        "HEAD",
+        "resolve source owner commit",
+    )?;
+    let window = analyze_cursor_window(
+        &options.root,
+        &options.store,
+        &cursor_commit,
+        &deploy_commit,
+    )?;
+
+    let materialized_files = if requires_materialized_locale(&window, &project) {
+        let frozen_commit =
+            stable_locale_governance_commit(&options.root, &options.store, runtime)?;
+        freeze_materialized_files(&options.root, &frozen_commit, &options.store)?
+    } else {
+        Vec::new()
+    };
+    let semantic = prepare_semantic_plan(SemanticPrepareOptions {
+        root: &options.root,
+        store_overlay_path: &project.store.overlay_path,
+        default_base_commit: &cursor_commit,
+        candidate_commit: &deploy_commit,
+        window: &window,
+        materialized_files: &materialized_files,
+    })?;
+
+    Ok(Report {
+        stage: BACKFILL_STAGE.to_owned(),
+        store: options.store.clone(),
+        shopify_store: project.store.shopify_store,
+        source_branch,
+        source_commit: governance_commit,
+        cursor_ref: options.cursor.clone(),
+        cursor_commit,
+        deploy_ref: options.deploy_ref.clone(),
+        commit_range: format!("{}..{}", options.cursor, options.deploy_ref),
+        head_commit: deploy_commit,
+        apply: false,
+        remote_write: false,
+        accepted_paths: nullable_vec(semantic.accepted_paths),
+        rejected_paths: nullable_vec(semantic.rejected_paths),
+        semantic_diff_summary: nullable_vec(semantic.semantic_diff_summary),
+        path_provenance: window.provenance,
+        artifact_excluded_paths: window.artifact_excluded_paths,
+        cannot_claim: BACKFILL_CANNOT_CLAIM.map(str::to_owned).to_vec(),
+    })
+}
+
+fn resolve_requested_commit(
+    git: &mut WorkflowGitSession,
+    root: &Path,
+    reference: &str,
+    context: &str,
+) -> Result<String, BackfillError> {
+    resolve_commit(git, root, &CursorCommit::from(reference), b"")
+        .map(|commit| commit.to_wire_string())
+        .map_err(|error| error.with_context(context))
+}
+
+fn current_backfill_branch(
+    git: &mut WorkflowGitSession,
+    root: &Path,
+) -> Result<String, BackfillError> {
+    let output = run_git(
+        git,
+        root,
+        ["rev-parse".into(), "--abbrev-ref".into(), "HEAD".into()],
+        "resolve source owner branch",
+    )?;
+    let branch = go_lossy_utf8(trim_space_bytes(&output));
+    if branch.is_empty() {
+        return Err(BackfillError::new(
+            "resolve source owner branch: empty branch",
+        ));
+    }
+    Ok(branch)
+}
+
+fn nullable_vec<T>(values: Vec<T>) -> Option<Vec<T>> {
+    (!values.is_empty()).then_some(values)
+}
+
+fn requires_materialized_locale(window: &CursorWindow, project: &ProjectStore) -> bool {
+    window.operational_paths.iter().any(|path| {
+        let decision = classify_path(&path.to_wire_string(), &project.store.overlay_path);
+        decision.status == "accepted"
+            && is_direct_child_with_suffix(&decision.path, "locales", ".json")
+    })
+}
+
+fn stable_locale_governance_commit(
+    root: &Path,
+    store: &str,
+    runtime: &Run,
+) -> Result<String, BackfillError> {
+    if runtime.store_id() != store || runtime.capability() != BACKFILL_CAPABILITY {
+        return Err(BackfillError::new(
+            "locale governance runtime identity mismatch",
+        ));
+    }
+    let mut git = WorkflowGitSession::default();
+    let expected = resolve_requested_commit(
+        &mut git,
+        root,
+        runtime.source_commit(),
+        "resolve locale governance runtime source commit",
+    )?;
+    let current = inspect_source(root).map_err(|error| {
+        BackfillError::process(
+            format!("inspect locale governance source: {error}"),
+            error.exit_code(),
+        )
+    })?;
+    if runtime.source_worktree_dirty()
+        || runtime.source_detached()
+        || current.commit != expected
+        || current.worktree_dirty
+        || current.detached
+    {
+        return Err(BackfillError::new(
+            "locale governance runtime source is not stable",
+        ));
+    }
+    Ok(expected)
+}
+
+struct TemporaryFrozenRepository {
+    parent: PathBuf,
+    root: PathBuf,
+}
+
+impl TemporaryFrozenRepository {
+    fn create() -> Result<Self, BackfillError> {
+        for _ in 0..32 {
+            let mut random = [0_u8; 16];
+            getrandom::fill(&mut random)
+                .map_err(|_| BackfillError::new("create frozen materialized owner directory"))?;
+            let suffix = random
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            let parent = std::env::temp_dir().join(format!(
+                "shopify-theme-composer-backfill-materialized-{suffix}"
+            ));
+            match fs::create_dir(&parent) {
+                Ok(()) => {
+                    return Ok(Self {
+                        root: parent.join("repo"),
+                        parent,
+                    });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return Err(BackfillError::new(format!(
+                        "create frozen materialized owner directory: {error}"
+                    )));
+                }
+            }
+        }
+        Err(BackfillError::new(
+            "create unique frozen materialized owner directory",
+        ))
+    }
+}
+
+impl Drop for TemporaryFrozenRepository {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.parent);
+    }
+}
+
+fn freeze_materialized_files(
+    root: &Path,
+    commit: &str,
+    store: &str,
+) -> Result<Vec<FrozenFile>, BackfillError> {
+    let frozen = TemporaryFrozenRepository::create()?;
+    let mut git = WorkflowGitSession::default();
+    run_git(
+        &mut git,
+        Path::new("."),
+        [
+            "clone".into(),
+            "--quiet".into(),
+            "--shared".into(),
+            "--no-checkout".into(),
+            root.as_os_str().to_owned(),
+            frozen.root.as_os_str().to_owned(),
+        ],
+        "clone frozen materialized owner commit",
+    )?;
+    run_git(
+        &mut git,
+        &frozen.root,
+        [
+            "checkout".into(),
+            "--quiet".into(),
+            "--detach".into(),
+            commit.into(),
+        ],
+        "checkout frozen materialized owner commit",
+    )?;
+    let plan = inspect_composition_for_purpose(&frozen.root, store, CompositionPurpose::Backfill)
+        .map_err(|error| {
+        BackfillError::process(
+            format!("inspect frozen materialized owner commit: {error}"),
+            Some(error.exit_code()),
+        )
+    })?;
+    if plan.preflight_status() != PreflightStatus::Ready {
+        return Err(BackfillError::new(
+            "frozen materialized owner commit is not ready",
+        ));
+    }
+    Ok(plan.files().to_vec())
+}
+
+fn validate_backfill_plan_source_stable(
+    root: &Path,
+    runtime: &Run,
+    report: &Report,
+) -> Result<(), BackfillError> {
+    let accepted = report.accepted_paths.as_deref().unwrap_or_default();
+    if !accepted
+        .iter()
+        .any(|decision| is_direct_child_with_suffix(&decision.path, "locales", ".json"))
+    {
+        return Ok(());
+    }
+    if runtime.source_worktree_dirty() || runtime.source_detached() {
+        return Err(BackfillError::new(format!(
+            "locale backfill requires a clean attached source at runtime start: dirty={} detached={}",
+            runtime.source_worktree_dirty(),
+            runtime.source_detached(),
+        )));
+    }
+    let current = inspect_source(root).map_err(|error| {
+        BackfillError::process(
+            format!("reinspect source after locale backfill: {error}"),
+            error.exit_code(),
+        )
+    })?;
+    if current.commit != runtime.source_commit() || current.detached {
+        return Err(BackfillError::new("source changed during locale backfill"));
+    }
+
+    let expected = if report.apply {
+        accepted
+            .iter()
+            .filter(|decision| {
+                decision
+                    .semantic
+                    .as_ref()
+                    .is_some_and(|semantic| semantic.write_action == "written")
+                    && !decision.target_path.is_empty()
+            })
+            .map(|decision| decision.target_path.clone())
+            .collect::<BTreeSet<_>>()
+    } else {
+        BTreeSet::new()
+    };
+    let actual = backfill_worktree_write_paths(root)?;
+    if actual != expected {
+        return Err(BackfillError::new(
+            "locale backfill worktree changes do not match planned writes",
+        ));
+    }
+    Ok(())
+}
+
+fn backfill_worktree_write_paths(root: &Path) -> Result<BTreeSet<String>, BackfillError> {
+    let output = run_git_stdout(
+        root,
+        [
+            "status".into(),
+            "--porcelain=v1".into(),
+            "-z".into(),
+            "--untracked-files=all".into(),
+            "--".into(),
+        ],
+        "inspect locale backfill worktree paths",
+    )?;
+    let mut paths = BTreeSet::new();
+    for record in output
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty())
+    {
+        if record.len() < 4 || record[2] != b' ' {
+            return Err(BackfillError::new(
+                "inspect locale backfill worktree paths: malformed porcelain record",
+            ));
+        }
+        if &record[..2] != b" M" && &record[..2] != b"??" {
+            return Err(BackfillError::new(
+                "locale backfill worktree contains unsupported status",
+            ));
+        }
+        let relative = go_lossy_utf8(&record[3..]);
+        if relative.is_empty() || relative.starts_with("../") || Path::new(&relative).is_absolute()
+        {
+            return Err(BackfillError::new(
+                "locale backfill worktree contains invalid path",
+            ));
+        }
+        paths.insert(relative);
+    }
+    Ok(paths)
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct CommitChange {
     pub commit: CursorCommit,
@@ -454,7 +1019,22 @@ pub struct Report {
     pub path_provenance: Vec<PathProvenance>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub artifact_excluded_paths: Vec<CursorPath>,
+    #[serde(serialize_with = "serialize_nullable_cannot_claim")]
     pub cannot_claim: Vec<String>,
+}
+
+fn serialize_nullable_cannot_claim<SerializerType>(
+    value: &[String],
+    serializer: SerializerType,
+) -> Result<SerializerType::Ok, SerializerType::Error>
+where
+    SerializerType: Serializer,
+{
+    if value.is_empty() {
+        serializer.serialize_none()
+    } else {
+        value.serialize(serializer)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -713,6 +1293,36 @@ fn run_git<const N: usize>(
             error.discovered_exit_code(),
         )
     })
+}
+
+fn run_git_stdout<const N: usize>(
+    root: &Path,
+    arguments: [OsString; N],
+    context: &str,
+) -> Result<Vec<u8>, BackfillError> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(arguments)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|error| {
+            BackfillError::new(format!(
+                "{context}: Git process start failed ({:?})",
+                error.kind()
+            ))
+        })?;
+    if !output.status.success() {
+        let exit_code = output.status.code();
+        let status = exit_code.map_or_else(|| "unknown".to_owned(), |code| code.to_string());
+        return Err(BackfillError::process(
+            format!("{context}: Git process exited with status {status}"),
+            exit_code,
+        ));
+    }
+    Ok(output.stdout)
 }
 
 fn unicode_fields(bytes: &[u8]) -> Vec<CursorCommit> {
