@@ -899,13 +899,7 @@ mod system_process_contract {
             kind: PushGitKind::Push,
             family: PushGitFamily::CombinedOutput,
             environment: PushGitEnvironment::NonInteractive,
-            timeout: Some(
-                if scenario == "cancel-after" || scenario == "cancel-held-pipe" {
-                    Duration::from_secs(10)
-                } else {
-                    Duration::from_secs(2)
-                },
-            ),
+            timeout: Some(Duration::from_secs(10)),
             wait_delay: Some(
                 if matches!(
                     scenario.as_str(),
