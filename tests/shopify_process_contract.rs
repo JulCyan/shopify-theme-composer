@@ -15,6 +15,7 @@ use shopify_theme_composer::external::shopify::{
 const CHILD_MODE: &str = "SHOPIFY_THEME_COMPOSER_SHOPIFY_PROCESS_CHILD";
 const CHILD_MODE_VALUE: &str = "task-5a-v1";
 const PARENT_SENTINEL: &str = "SHOPIFY_THEME_COMPOSER_TEST_PARENT_SENTINEL";
+const PERSONAL_AUTH_ALIAS: &str = "composer-personal-lab";
 
 struct FakeShopify {
     _temp: tempfile::TempDir,
@@ -45,9 +46,10 @@ family="$2"
 {
   printf 'CWD\t%s\n' "$PWD"
   for arg in "$@"; do printf 'ARG\t%s\n' "$arg"; done
-  printf 'ENV\t%s\t%s\t%s\n' \
+  printf 'ENV\t%s\t%s\t%s\t%s\n' \
     "$SHOPIFY_THEME_COMPOSER_TEST_PARENT_SENTINEL" \
-    "$SHOPIFY_CLI_AGENT_INFO" "$SHOPIFY_CLI_AGENT_IDS"
+    "$SHOPIFY_CLI_AGENT_INFO" "$SHOPIFY_CLI_AGENT_IDS" \
+    "$SHOPIFY_FLAG_AUTH_ALIAS"
   if IFS= read -r input; then
     printf 'STDIN\t%s\n' "$input"
   else
@@ -127,6 +129,7 @@ fn isolated_command(scenario: &str, bin: &Path, fixture: &FakeShopify) -> Comman
         .env(PARENT_SENTINEL, "inherited-parent")
         .env("SHOPIFY_CLI_AGENT_INFO", "poison-info")
         .env("SHOPIFY_CLI_AGENT_IDS", "poison-ids")
+        .env("SHOPIFY_FLAG_AUTH_ALIAS", PERSONAL_AUTH_ALIAS)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -234,8 +237,8 @@ fn expected_record(fixture: &FakeShopify, args: &[String], ids: &str, scenario: 
         expected.push_str(&format!("ARG\t{argument}\n"));
     }
     expected.push_str(&format!(
-        "ENV\tinherited-parent\t{}\t{ids}\nSTDIN\tinput-for-{scenario}\n",
-        expected_info()
+        "ENV\tinherited-parent\t{}\t{ids}\t{PERSONAL_AUTH_ALIAS}\nSTDIN\tinput-for-{scenario}\n",
+        expected_info(),
     ));
     expected
 }

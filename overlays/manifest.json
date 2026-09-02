@@ -1,0 +1,9 @@
+{
+  "version": 2,
+  "id": "dawn-reference-overlay",
+  "includeMode": "all",
+  "includes": [],
+  "excludes": [],
+  "stores": [],
+  "allStores": true
+}

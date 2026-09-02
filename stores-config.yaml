@@ -1,0 +1,20 @@
+meta:
+  version: 1
+defaults:
+  sourcePath: src
+  runtimePath: .runtime/shopify
+  distPath: dist
+stores:
+  - id: alpha-store
+    label: Alpha Store
+    shopifyStore: example.myshopify.com
+    enabled: true
+    golden: true
+    overlayPath: stores/alpha-store
+    rolloutStatus: baseline-imported
+  - id: beta-store
+    label: Beta Store
+    shopifyStore: example.myshopify.com
+    enabled: true
+    overlayPath: stores/beta-store
+    rolloutStatus: planned
