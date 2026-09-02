@@ -425,7 +425,8 @@ fn public_missing_live_preserves_positive_pull_exit_after_flushed_declaration() 
     assert!(stderr.contains("manually clean"), "{stderr}");
     assert!(stderr.contains("retry"), "{stderr}");
     assert!(fixture.root.join("shopify.theme.toml").is_file());
-    assert!(!fixture.runtime().exists());
+    assert!(fixture.runtime().is_dir());
+    assert!(fs::read_dir(fixture.runtime()).unwrap().next().is_none());
     assert_eq!(
         fs::read_to_string(&fixture.shopify_log).unwrap(),
         "unexpected shopify call"

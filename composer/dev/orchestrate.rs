@@ -1,9 +1,11 @@
-use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::external::shopify::{PullCommand, run_pull};
 
+use super::hydration_root::{
+    create_hydration_root, retained_runtime_error, validate_hydrated_runtime,
+};
 use super::prepare::plan_runtime_context;
 use super::{DevError, DevOptions, DevPlan, DevWarning};
 
@@ -67,6 +69,8 @@ where
             #[cfg(test)]
             command: initial.hydration.command().to_vec(),
         };
+        let hydration_root = create_hydration_root(&initial.project_root, &initial.runtime_root)?;
+        hydration_root.verify_empty_before_pull()?;
         match hydrate(&invocation) {
             Ok(0) => {}
             Ok(status) => {
@@ -84,7 +88,7 @@ where
                 )));
             }
         }
-        validate_hydrated_runtime(&initial.runtime_root)?;
+        validate_hydrated_runtime(&hydration_root)?;
     }
 
     let mut final_plan = prepare(options).map_err(|error| {
@@ -149,39 +153,6 @@ fn write_warning(warning: Option<&DevWarning>, output: &mut impl Write) -> Resul
             format!("write or flush dev warning: {error}"),
         )
     })
-}
-
-fn validate_hydrated_runtime(runtime_root: &Path) -> Result<(), DevError> {
-    match fs::symlink_metadata(runtime_root) {
-        Ok(metadata) if metadata.file_type().is_dir() => Ok(()),
-        Ok(_) => Err(retained_runtime_error(
-            "dev-runtime-hydration-invalid",
-            runtime_root,
-            "Shopify theme pull completed but the selected runtime is not a real directory",
-        )),
-        Err(error) => Err(retained_runtime_error(
-            "dev-runtime-hydration-invalid",
-            runtime_root,
-            format!(
-                "Shopify theme pull completed but the selected runtime is unavailable: {error}"
-            ),
-        )),
-    }
-}
-
-fn retained_runtime_error(
-    category: &str,
-    runtime_root: &Path,
-    context: impl AsRef<str>,
-) -> DevError {
-    DevError::new(
-        category,
-        format!(
-            "{}; partial local state at {} was retained; manually clean that runtime and retry",
-            context.as_ref(),
-            runtime_root.display()
-        ),
-    )
 }
 
 #[cfg(test)]
@@ -327,6 +298,152 @@ mod tests {
             )
             .as_bytes(),
         );
+    }
+
+    #[test]
+    fn missing_live_creates_exact_empty_runtime_before_pull() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let fixture = ProjectFixture::new();
+        let runtime = fixture.runtime();
+        assert!(!runtime.exists(), "fixture runtime unexpectedly exists");
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        run_with(fixture.options(false), &mut stdout, &mut stderr, prepare, {
+            let runtime = runtime.clone();
+            move |invocation| {
+                assert_eq!(invocation.runtime_root, runtime);
+                let metadata = fs::symlink_metadata(&runtime)
+                    .expect("Composer must create the exact runtime before pull");
+                assert!(
+                    metadata.file_type().is_dir(),
+                    "pull did not receive a real directory"
+                );
+                assert_eq!(
+                    metadata.permissions().mode() & 0o777,
+                    0o755,
+                    "runtime creation mode drifted"
+                );
+                assert_eq!(
+                    fs::read_dir(&runtime).unwrap().count(),
+                    0,
+                    "pull did not receive an empty runtime"
+                );
+                for directory in [
+                    runtime.parent().unwrap().parent().unwrap(),
+                    runtime.parent().unwrap(),
+                    runtime.as_path(),
+                ] {
+                    assert_eq!(
+                        fs::symlink_metadata(directory)
+                            .unwrap()
+                            .permissions()
+                            .mode()
+                            & 0o777,
+                        0o755,
+                        "created directory mode drifted: {}",
+                        directory.display()
+                    );
+                }
+                write(&runtime, "assets/pulled.js", b"pulled\n");
+                Ok(0)
+            }
+        })
+        .expect("hydration into the Composer-created root should complete");
+
+        assert_eq!(
+            fs::read(runtime.join("assets/pulled.js")).unwrap(),
+            b"pulled\n"
+        );
+    }
+
+    #[test]
+    fn runtime_occupied_after_preliminary_prepare_stops_before_pull() {
+        let fixture = ProjectFixture::new();
+        let runtime = fixture.runtime();
+        let pull_calls = Rc::new(Cell::new(0));
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        let error = run_with(
+            fixture.options(false),
+            &mut stdout,
+            &mut stderr,
+            {
+                let runtime = runtime.clone();
+                move |options| {
+                    let preliminary = options.dry_run;
+                    let plan = prepare(options)?;
+                    if preliminary {
+                        fs::create_dir_all(&runtime)
+                            .expect("occupy initially missing runtime after preliminary Prepare");
+                    }
+                    Ok(plan)
+                }
+            },
+            {
+                let pull_calls = pull_calls.clone();
+                move |_| {
+                    pull_calls.set(pull_calls.get() + 1);
+                    Ok(0)
+                }
+            },
+        )
+        .expect_err("a raced final runtime path must stop before Shopify");
+
+        assert_eq!(error.category(), "dev-runtime-hydration-path-raced");
+        assert_eq!(pull_calls.get(), 0);
+        assert!(runtime.is_dir(), "raced path was destructively cleaned");
+    }
+
+    #[test]
+    fn unsafe_ancestor_installed_after_preliminary_prepare_stops_before_pull() {
+        let fixture = ProjectFixture::new();
+        let external = fixture.root.join("external-runtime-target");
+        fs::create_dir(&external).unwrap();
+        let runtime_ancestor = fixture.root.join(".runtime");
+        let pull_calls = Rc::new(Cell::new(0));
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        let error = run_with(
+            fixture.options(false),
+            &mut stdout,
+            &mut stderr,
+            {
+                let runtime_ancestor = runtime_ancestor.clone();
+                let external = external.clone();
+                move |options| {
+                    let preliminary = options.dry_run;
+                    let plan = prepare(options)?;
+                    if preliminary {
+                        symlink(&external, &runtime_ancestor)
+                            .expect("install unsafe runtime ancestor after preliminary Prepare");
+                    }
+                    Ok(plan)
+                }
+            },
+            {
+                let pull_calls = pull_calls.clone();
+                move |_| {
+                    pull_calls.set(pull_calls.get() + 1);
+                    Ok(0)
+                }
+            },
+        )
+        .expect_err("a late symlink ancestor must stop before Shopify");
+
+        assert_eq!(error.category(), "dev-runtime-hydration-path-unsafe");
+        assert_eq!(pull_calls.get(), 0);
+        assert!(
+            fs::symlink_metadata(&runtime_ancestor)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "unsafe ancestor was destructively replaced"
+        );
+        assert!(fs::read_dir(&external).unwrap().next().is_none());
     }
 
     #[test]
@@ -628,9 +745,15 @@ mod tests {
     }
 
     #[test]
-    fn status_zero_requires_a_fresh_real_directory_and_never_calls_final_prepare_on_invalid_roots()
-    {
-        for kind in ["missing", "file", "symlink", "fifo"] {
+    fn status_zero_requires_the_created_identity_and_a_regular_theme_file() {
+        for kind in [
+            "missing",
+            "empty",
+            "file",
+            "symlink",
+            "fifo",
+            "replaced-directory",
+        ] {
             let fixture = ProjectFixture::new();
             let prepare_calls = Rc::new(RefCell::new(Vec::new()));
             let runtime = fixture.runtime();
@@ -652,18 +775,28 @@ mod tests {
                 },
                 move |_| {
                     assert!(flushed.get(), "{kind}: pull preceded declaration flush");
+                    assert!(runtime.is_dir(), "{kind}: Composer did not create runtime");
                     match kind {
-                        "missing" => {}
-                        "file" => write(&root, ".runtime/shopify/alpha-store", b"file"),
+                        "missing" => fs::remove_dir(&runtime).unwrap(),
+                        "empty" => {}
+                        "file" => {
+                            fs::remove_dir(&runtime).unwrap();
+                            write(&root, ".runtime/shopify/alpha-store", b"file");
+                        }
                         "symlink" => {
                             let target = root.join("synthetic-pulled-target");
                             fs::create_dir(&target).unwrap();
-                            fs::create_dir_all(runtime.parent().unwrap()).unwrap();
+                            fs::remove_dir(&runtime).unwrap();
                             symlink(target, &runtime).unwrap();
                         }
                         "fifo" => {
-                            fs::create_dir_all(runtime.parent().unwrap()).unwrap();
+                            fs::remove_dir(&runtime).unwrap();
                             create_fifo(&runtime);
+                        }
+                        "replaced-directory" => {
+                            fs::remove_dir(&runtime).unwrap();
+                            fs::create_dir(&runtime).unwrap();
+                            write(&runtime, "assets/replacement.js", b"replacement\n");
                         }
                         _ => unreachable!("literal test case"),
                     }
@@ -689,6 +822,10 @@ mod tests {
             assert!(error.context().contains("retry"), "{kind}: {error}");
             match kind {
                 "missing" => assert!(!fixture.runtime().exists()),
+                "empty" => assert!(
+                    fixture.runtime().is_dir()
+                        && fs::read_dir(fixture.runtime()).unwrap().next().is_none()
+                ),
                 "file" => assert!(fixture.runtime().is_file()),
                 "symlink" => assert!(
                     fs::symlink_metadata(fixture.runtime())
@@ -701,6 +838,10 @@ mod tests {
                         .unwrap()
                         .file_type()
                         .is_fifo()
+                ),
+                "replaced-directory" => assert_eq!(
+                    fs::read(fixture.runtime().join("assets/replacement.js")).unwrap(),
+                    b"replacement\n"
                 ),
                 _ => unreachable!("literal test case"),
             }

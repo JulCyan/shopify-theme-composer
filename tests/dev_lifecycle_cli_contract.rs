@@ -192,10 +192,13 @@ case "$family" in
       if [ "$previous" = "--path" ]; then runtime="$argument"; fi
       previous="$argument"
     done
-    /bin/mkdir -p "$runtime/assets"
-    printf 'pulled-partial\n' > "$runtime/assets/pulled.txt"
+    if [ ! -d "$runtime" ] || [ -L "$runtime" ]; then exit 73; fi
+    if [ -n "$(/usr/bin/find "$runtime" -mindepth 1 -maxdepth 1 -print -quit)" ]; then exit 74; fi
     printf 'fake-pull-stdout\n'
     printf 'fake-pull-stderr\n' >&2
+    if [ "$FAKE_SHOPIFY_SCENARIO" = "pull-noop" ]; then exit 0; fi
+    /bin/mkdir "$runtime/assets"
+    printf 'pulled-partial\n' > "$runtime/assets/pulled.txt"
     if [ "$FAKE_SHOPIFY_SCENARIO" = "pull-fail-17" ]; then exit 17; fi
     exit 0
     ;;
@@ -898,6 +901,32 @@ fn missing_runtime_pull_success_continues_but_positive_failure_retains_partial_t
     );
     assert!(failed.runtime().join("assets/pulled.txt").is_file());
     assert!(failed.root.join("shopify.theme.toml").is_file());
+}
+
+#[test]
+fn missing_runtime_status_zero_without_theme_files_stops_before_dev() {
+    let fixture = LiveProjectFixture::new();
+
+    let output = fixture.run("pull-noop", &["--watch=false".to_owned()]);
+
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stdout.contains("runtime hydration:"), "{stdout}");
+    assert!(stdout.contains("fake-pull-stdout"), "{stdout}");
+    assert!(!stdout.contains("dev target:"), "{stdout}");
+    assert!(stderr.contains("dev-runtime-hydration-invalid"), "{stderr}");
+    assert!(stderr.contains("regular theme file"), "{stderr}");
+    assert_eq!(
+        fixture
+            .log()
+            .lines()
+            .filter_map(|line| line.strip_prefix("CALL\t"))
+            .collect::<Vec<_>>(),
+        ["pull"]
+    );
+    assert!(fixture.runtime().is_dir());
+    assert!(fs::read_dir(fixture.runtime()).unwrap().next().is_none());
 }
 
 #[test]

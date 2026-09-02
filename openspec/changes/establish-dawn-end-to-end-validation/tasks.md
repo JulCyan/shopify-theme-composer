@@ -33,7 +33,9 @@
 - [x] 5.2 从已提交 commit 建立 ignored 一次性 detached 实验 worktree，在其中只替换 registry store domain 且保持 uncommitted。真实 CLI 证明缺失 `--path` 和零匹配 Development list 与冻结 Go/fake 合同冲突；为继续独立后续验证，只在 ignored 实验中人工预置 runtime 与隔离 Development theme，随后 Composer `dev --worktree-dev --watch=false` 只复用该 theme。该步骤不构成原生零状态自举成功。
 - [x] 5.3 test-owned dev child 输出 Preview/Editor 后，本地主页与 additive overlay asset 均为 HTTP 200；受控 SIGINT 后 direct child 被回收且端口关闭。同一 alias/store 的 `shopify theme pull --development` exit 0；347/347 文件集合一致，60 个 raw JSON diff 在剥离 Shopify 自动生成注释后语义差异为 0，overlay bytes 与 store 专属文件均通过。
 - [x] 5.4 记录脱敏 Development theme、Preview/Editor URL 生成、pull/readback 与残留 development role；确认没有默认认证、公司 store、`--live`、`--allow-live`、`--publish`、theme delete 或 Live claim。指定无痕窗口无法由浏览器扩展访问，因此远端视觉验收保持 `Cannot Claim`。
-- [ ] 5.5 对“缺失 runtime path”和“零匹配 Development theme”两处 source/test/runtime 冲突取得最小行为裁决；裁决前不修改 current requirements、不增加兼容层，也不把人工预置写入正式运行逻辑。
+- [x] 5.5 对真实 CLI 证据重新复核并取得最小行为裁决：只修改已确认的 missing-runtime path 合同；零匹配 list 的非零判断因无法复现而撤回，现有 status-first/exact-name parser 保持不变，不增加吞错或版本兼容层。
+- [x] 5.6 先写 pull 前 exact 空目录、raced path 与 status-0 no-op 的 RED 合同测试，再实现 capability-relative root creation、identity proof 与实际 hydration gate；13 个 orchestration unit tests、13 个 CLI lifecycle process tests 与严格 Clippy 均 GREEN。
+- [ ] 5.7 用全新 Development context 从 missing runtime 执行 Composer list→push→dev，完成受控停止、独立 readback、语义 diff 与本地 backfill 回流；不得删除既有 theme、Publish 或 Live。
 
 ## 6. Fresh closure、commit 与 OpenSpec 状态
 
@@ -43,4 +45,4 @@
 - [x] 6.4 运行 OpenSpec 1.11 strict、`git diff --check`、ignored/untracked audit及 count-only source-module、非中性 myshopify domain/email、credential-like pattern 扫描；只输出计数，不输出潜在敏感命中。
   - Commit-range full check 的 65 个尾随空格 finding 全部来自 17 个 exact-upstream Dawn `src/` 文件；Dawn 以逐字节 diff=0 锁定该上游基线，排除 `src/**` 后 Composer 自编文件 `git diff --check` 通过。本次不修改第三方字节来伪造全局绿色。
 - [x] 6.5 使用 `refactor(layout): 迁移 Rust 实现目录` 与 `test(dawn): 建立端到端验证基线` 等 `type(scope): 中文描述` 创建本地 commits；未经新授权不 push、merge、rebase、创建 PR 或公开仓库。
-- [ ] 6.6 只有第 1–6 组全部完成后才运行 OpenSpec native archive 并 validate all；当前因 5.5 行为裁决和远端视觉验收未闭合，change 保持 active。原生零状态自举、远端 Preview/Editor 视觉验收、Publish 与 Live 明确标为 `Cannot Claim`。
+- [ ] 6.6 只有 5.6、5.7 与 fresh 第 6 组全部完成后才运行 OpenSpec native archive/sync 并 validate all。远端 Preview/Editor 视觉验收、真实第二个人店、Publish 与 Live 若没有独立证据，明确标为 `Cannot Claim`，但不伪造为产品实现阻断。
