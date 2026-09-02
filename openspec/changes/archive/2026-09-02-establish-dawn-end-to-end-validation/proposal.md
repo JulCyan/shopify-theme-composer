@@ -27,4 +27,4 @@
 - 代码布局：`src/**/*.rs` 迁至 `composer/**/*.rs`，`Cargo.toml` 显式指定 library 与 binary target。
 - 主题语料：根 `src/` 改为固定 Dawn runtime snapshot；新增中性 registry、overlay/store 输入及第三方来源文件。
 - 测试：新增 Dawn 黑盒/实验入口并复用现有 Rust、Python differential、fake executable 与 OpenSpec 门。
-- 外部系统：本地 Theme Check 不需要 Shopify store；个人开发店实验已留下一个非 Live 的 Development theme，并在 ignored 目录完成只读 readback；未触及公司账号、theme delete、Publish 或 Live。
+- 外部系统：本地 Theme Check 不需要 Shopify store；个人开发店的两轮实验各留下一个非 Live 的 Development theme，并在 ignored 目录完成独立 readback 与 throwaway local backfill；未触及公司账号、theme delete、Publish 或 Live。

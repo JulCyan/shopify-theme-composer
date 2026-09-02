@@ -138,7 +138,9 @@ class DawnRepositoryBlackBoxTests(unittest.TestCase):
                 BETA_ARTIFACT_ROOT_SHA256,
             )
 
-    def test_repository_dawn_dev_dry_run_plans_without_shopify_process(self) -> None:
+    def test_repository_dawn_dev_dry_run_plans_both_stores_without_shopify_process(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory(prefix="composer-dawn-dev-plan-") as raw_root:
             temporary = Path(raw_root).resolve()
             project = temporary / "project"
@@ -166,57 +168,67 @@ class DawnRepositoryBlackBoxTests(unittest.TestCase):
             environment["PATH"] = f'{fake_bin}{os.pathsep}{environment["PATH"]}'
             environment["COMPOSER_SHOPIFY_SENTINEL"] = str(shopify_sentinel)
 
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
-                listener.bind(("127.0.0.1", 0))
-                port = listener.getsockname()[1]
-            completed = self._run_composer(
-                project,
-                "dev",
-                "--root",
-                str(project),
-                "--store",
-                "alpha-store",
-                "--worktree-dev",
-                "--watch=false",
-                "--port",
-                str(port),
-                "--dry-run",
-                "--json",
-                environment=environment,
-            )
-
-            self.assertEqual(completed.returncode, 0, completed.stderr)
-            self.assertEqual(completed.stderr, "")
-            self.assertFalse(shopify_sentinel.exists())
-            plan = json.loads(completed.stdout)
-            self.assertFalse(plan["remote_write"])
-            self.assertFalse(plan["runtime_hydration_remote_read"])
-            self.assertTrue(plan["worktree_dev"])
-            self.assertEqual(plan["theme_role"], "development")
-            self.assertEqual(
-                plan["materialized_root_sha256"], ALPHA_ARTIFACT_ROOT_SHA256
-            )
-            self.assertEqual(plan["overlay_status"], "ready")
-            self.assertEqual(plan["overlay_evaluation"]["findings"], [])
-            self.assertEqual(plan["command"][0:2], ["theme", "dev"])
-            self.assertEqual(
-                plan["development_theme_command"][0:2], ["theme", "push"]
-            )
-            planned_arguments = [
-                argument
-                for command in (
-                    plan["command"],
-                    plan["development_theme_command"],
-                    plan["runtime_hydration_command"],
+            plans: dict[str, dict[str, object]] = {}
+            for store, expected_hash in (
+                ("alpha-store", ALPHA_ARTIFACT_ROOT_SHA256),
+                ("beta-store", BETA_ARTIFACT_ROOT_SHA256),
+            ):
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+                    listener.bind(("127.0.0.1", 0))
+                    port = listener.getsockname()[1]
+                completed = self._run_composer(
+                    project,
+                    "dev",
+                    "--root",
+                    str(project),
+                    "--store",
+                    store,
+                    "--worktree-dev",
+                    "--watch=false",
+                    "--port",
+                    str(port),
+                    "--dry-run",
+                    "--json",
+                    environment=environment,
                 )
-                for argument in command
-            ]
-            self.assertNotIn("--live", planned_arguments)
-            self.assertNotIn("--allow-live", planned_arguments)
-            self.assertNotIn("--publish", planned_arguments)
-            self.assertNotIn("delete", planned_arguments)
-            self.assertFalse(
-                (project / ".runtime" / "shopify" / "alpha-store").exists()
+
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                self.assertEqual(completed.stderr, "")
+                self.assertFalse(shopify_sentinel.exists())
+                plan = json.loads(completed.stdout)
+                plans[store] = plan
+                self.assertEqual(plan["store"], store)
+                self.assertFalse(plan["remote_write"])
+                self.assertFalse(plan["runtime_hydration_remote_read"])
+                self.assertTrue(plan["worktree_dev"])
+                self.assertEqual(plan["theme_role"], "development")
+                self.assertEqual(plan["materialized_root_sha256"], expected_hash)
+                self.assertEqual(plan["overlay_status"], "ready")
+                self.assertEqual(plan["overlay_evaluation"]["findings"], [])
+                self.assertEqual(plan["command"][0:2], ["theme", "dev"])
+                self.assertEqual(
+                    plan["development_theme_command"][0:2], ["theme", "push"]
+                )
+                planned_arguments = [
+                    argument
+                    for command in (
+                        plan["command"],
+                        plan["development_theme_command"],
+                        plan["runtime_hydration_command"],
+                    )
+                    for argument in command
+                ]
+                self.assertNotIn("--live", planned_arguments)
+                self.assertNotIn("--allow-live", planned_arguments)
+                self.assertNotIn("--publish", planned_arguments)
+                self.assertNotIn("delete", planned_arguments)
+                self.assertFalse(
+                    (project / ".runtime" / "shopify" / store).exists()
+                )
+
+            self.assertNotEqual(
+                plans["alpha-store"]["materialized_root_sha256"],
+                plans["beta-store"]["materialized_root_sha256"],
             )
             self.assertTrue(
                 (project / ".runtime" / "shopify" / "worktree-dev.json").is_file()

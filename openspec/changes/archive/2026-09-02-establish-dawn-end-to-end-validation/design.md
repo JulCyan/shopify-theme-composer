@@ -69,6 +69,15 @@ fake 层使用临时 `PATH` executable，复跑 dev、deploy、readback、backfi
 - 独立 `theme pull --development` exit 0，回读与 runtime 都有 347 个文件且 relative file set 完全相同。60 个 raw byte diff 全部来自 Shopify 给 `locales/` 与 `templates/` 增加的自动生成 block comment；剥离该平台注释后 JSON 语义差异为 0。additive overlay 与 `alpha-store` 专属模板均存在，其中 overlay bytes 与输入完全一致。
 - 没有执行默认认证、公司店命令、theme delete、Publish 或 Live。Preview/Editor URL 生成、本地代理和远端 readback 已证明；由于浏览器扩展不能访问指定无痕窗口，远端 Preview/Editor 的视觉验收仍为 `Cannot Claim`。
 
+裁决实现后的 fresh experiment 不复用上述 runtime/state，并再次只使用显式个人 alias/store：
+
+- Composer 在 declaration 后自行创建 exact 空 runtime root；真实 pull 不再因缺失 `--path` 停止。Shopify CLI 的交互式 source selection 由实验操作者确认，pull 成功后 final Prepare 完成 Dawn/overlay/store materialization。
+- 店内已有另一个 Development theme 时，CLI name filter 返回的非匹配 row 被 Composer 忽略；随后 bootstrap 创建了 distinct context，read-only list 证明新旧两个 theme 都保持 development role，未误复用旧 theme。
+- `theme dev` reconciliation 明确选择 local Composer artifact；本地代理主页与 additive overlay 均 HTTP 200，served/runtime overlay bytes 与输入一致，store 专属模板存在。受控 SIGINT 后 Composer 与 direct Shopify child 均被回收，端口关闭。
+- 独立 explicit-theme readback exit 0；runtime/readback 均为 408 files、relative set 完全相同，60 raw JSON diffs 剥离 Shopify 自动生成头后 semantic diff 为 0，overlay bytes exact，store template present。
+- 该真实 readback 随后进入 throwaway local `dev-json-backfill-plan`：24 accepted、384 rejected、22 semantic changed、2 semantic equal；`--apply` 后 24 个 Git path 全部属于 accepted target、JSON semantic mismatch=0、mode mismatch=0、remote_write=false。再 `check`/`build` 得到 Dawn 16.0.0、ready、0 finding、354-file roundtrip artifact。该 apply 不提交、不 push，也不改变 Shopify。
+- 真实绝对空 Development-theme 集合仍无法在不删除个人 theme 的前提下重建，因此只证明“已有非匹配 theme → distinct bootstrap”，不扩大为“空店 list”结论。远端 Preview/Editor 视觉、真实第二个人店、Publish 与 Live 继续为 `Cannot Claim`。
+
 missing-runtime 的三层证据冻结为：
 
 1. source baseline `6fae358a6dcecb51dbc77ae775e2bf3fa665b850`：`internal/devworkflow/devworkflow.go:158-214` 在 runtime 缺失时直接规划 pull 到该路径；`cmd/shopify-theme/main.go:1673-1694,1868-1900` 执行该命令且不先创建目录。
