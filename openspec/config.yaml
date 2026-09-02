@@ -1,0 +1,36 @@
+schema: spec-driven
+
+context: |
+  项目：Shopify Theme Composer。
+  产品核心、正式 CLI 与运行逻辑使用 Rust；仓库保持单 Cargo package、单正式 binary。
+  OpenSpec 是唯一规范系统：changes 表示待实现行为，specs 只表示已经验证的当前行为。
+  每个行为 slice 先冻结参考实现的可观察合同，再以测试先行方式忠实重写。
+  参考审计只记录基线 SHA、相对 source locator 与脱敏合同，不复制原代码或内部数据。
+  测试与示例只能使用 alpha-store、beta-store、example.myshopify.com 等中性合成值。
+  本地、deploy、readback、Connector、Publish 与 Live 是独立证据层；未执行时写 Cannot Claim。
+  不读取凭据，不自动安装 Shopify CLI/Git，不执行真实 Shopify 远程写入。
+  commit message 使用 type(scope): 中文描述。
+
+rules:
+  proposal:
+    - 明确本 change 实现的能力边界，以及仍属于后续 change 的产品 slice。
+    - 不把未审计、未实现的未来行为列为 current capability。
+  design:
+    - 记录精确审计基线 SHA、必要的相对 source locator、可观察合同与 Cannot Claim。
+    - 说明单 package 模块边界如何容纳 composition、dev、deploy、backfill、evidence/readback 与 external process integration。
+    - 不建立 legacy mode、旧 binary alias、配置迁移器或平行规范系统。
+  specs:
+    - Requirement 使用 SHALL，Scenario 使用 GIVEN/WHEN/THEN，并覆盖输入、输出、错误、文件副作用与退出状态。
+  tasks:
+    - 每项 production behavior 按 RED、验证失败、最小实现、GREEN、回归验证拆分。
+    - 每个阶段列出 cargo fmt --check、Clippy、Cargo tests、Python tests、differential tests、OpenSpec validation、git diff --check 与泄漏检查。
+
+operations:
+  apply:
+    guidance:
+      - 只执行已冻结且写入当前 change 的行为，发现源码、测试与运行观察冲突时停止该能力。
+      - 所有外部 Shopify/Git 行为先通过结构化参数、fake executable 与 dry-run 合同验证。
+  archive:
+    guidance:
+      - 仅在实现、测试、差异验证与泄漏检查全部通过后同步并归档。
+      - 归档后复核 openspec/specs 只陈述已经验证的当前行为。

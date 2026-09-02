@@ -1,0 +1,39 @@
+[package]
+name = "shopify-theme-composer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "composer/lib.rs"
+
+[[bin]]
+name = "shopify-theme-composer"
+path = "composer/main.rs"
+
+[dependencies]
+cap-std = "4"
+clap = { version = "4", features = ["derive"] }
+getrandom = "=0.4.3"
+hostname = "=0.4.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision", "raw_value"] }
+serde_yaml_ng = "0.10"
+sha2 = "0.10"
+signal-hook = "=0.4.4"
+tar = { version = "=0.4.46", default-features = false }
+rustix = { version = "=1.1.4", features = ["fs", "process", "termios", "try_close"] }
+unicode-general-category = "=0.6.0"
+which = "8"
+
+[target.'cfg(unix)'.dependencies]
+rustix-openpty = "=0.2.0"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+warnings = "deny"
+
+[lints.clippy]
+all = "deny"

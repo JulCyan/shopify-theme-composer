@@ -1,0 +1,155 @@
+{
+  "store": "alpha-store",
+  "source_class": "dev",
+  "feature_slug": "default",
+  "feature_slug_source": "default-feature-slug",
+  "source_branch_gate": {
+    "expected_branch": "dev",
+    "current_branch": "dev",
+    "current_branch_matched": true,
+    "origin_ref": "origin/dev",
+    "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "origin_head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "head_identity_kind": "canonical-pair",
+    "head_matches_origin": true,
+    "worktree_clean": true,
+    "ahead_count": 0,
+    "behind_count": 0,
+    "status": "passed"
+  },
+  "deploy_branch": "deploy/dev/store/default",
+  "dist_root": "/project/dist/alpha-store",
+  "connected_root": "\u003cconnected-root\u003e",
+  "theme_check_mode": "none",
+  "theme_check_config_path": "config/theme-check.deploy.yml",
+  "requested_target": {
+    "store": "alpha-store",
+    "store_label": "Alpha Store",
+    "shopify_store": "example.myshopify.com",
+    "source_class": "dev",
+    "expected_name": "Shopify Theme Composer Development - Alpha Store",
+    "expected_connected_branch": "deploy/dev/store/default"
+  },
+  "target_resolution": {
+    "status": "error",
+    "binding_matched": false,
+    "summary": "target resolution not executed in dry-run"
+  },
+  "binding_matched": false,
+  "steps": [
+    {
+      "id": "deploy-branch-sync",
+      "command": [
+        "git",
+        "-C",
+        "\u003cconnected-root\u003e",
+        "pull",
+        "--no-rebase",
+        "--no-edit",
+        "origin",
+        "deploy/dev/store/default"
+      ],
+      "remote_write": false,
+      "required": true,
+      "summary": "Synchronize the connected deploy branch with native git pull"
+    },
+    {
+      "id": "artifact",
+      "command": [
+        "/opt/bin/shopify-theme-composer",
+        "deploy-plan",
+        "--store",
+        "alpha-store",
+        "--root",
+        "/project",
+        "--out",
+        "/project/dist/alpha-store",
+        "--run-id",
+        "run-001",
+        "--json"
+      ],
+      "remote_write": false,
+      "required": true,
+      "summary": "Materialize and validate the deploy-ready Shopify theme artifact"
+    },
+    {
+      "id": "artifact-lineage-merge",
+      "command": [
+        "/opt/bin/shopify-theme-composer",
+        "deploy-lineage-merge",
+        "--store",
+        "alpha-store",
+        "--root",
+        "/project",
+        "--dist",
+        "/project/dist/alpha-store",
+        "--connected-root",
+        "\u003cconnected-root\u003e",
+        "--expected-branch",
+        "deploy/dev/store/default",
+        "--artifact-evidence",
+        ".runtime/deploy-plan/alpha-store/run-001/reports/deploy-plan.json",
+        "--expected-parent",
+        "origin/deploy/dev/store/default",
+        "--readback-base",
+        "origin/deploy/dev/store/default",
+        "--run-id",
+        "run-001",
+        "--json"
+      ],
+      "remote_write": false,
+      "required": true,
+      "summary": "Create the governed artifact commit and native two-parent deploy merge"
+    },
+    {
+      "id": "push",
+      "command": [
+        "git",
+        "-C",
+        "\u003cconnected-root\u003e",
+        "push",
+        "origin",
+        "\u003cdeploy-merge-sha\u003e:refs/heads/deploy/dev/store/default"
+      ],
+      "remote_write": true,
+      "required": true,
+      "summary": "Push the exact governed deploy merge SHA with a non-force refspec"
+    },
+    {
+      "id": "readback",
+      "command": [
+        "shopify",
+        "theme",
+        "pull",
+        "--store",
+        "example.myshopify.com",
+        "--theme",
+        "\u003cresolved-target-theme-id\u003e",
+        "--only",
+        "\u003cdeploy-merge-readback-paths\u003e",
+        "--path",
+        "\u003ctemp-readback\u003e",
+        "--force"
+      ],
+      "remote_write": false,
+      "required": true,
+      "summary": "Pull scoped Shopify theme paths and compare exact governed bytes"
+    }
+  ],
+  "remote_write": false,
+  "requires_confirm": false,
+  "live_write": false,
+  "publish_invoked": false,
+  "cannot_claim": [
+    "deploy branch push has not been executed",
+    "Shopify Connector readback has not been executed",
+    "Shopify theme push or publish has not been executed",
+    "all configured store rollouts have not been completed",
+    "Shopify connected branch is operator-declared and not independently read from Shopify",
+    "OpenSpec-native evidence finalization has not been completed",
+    "runtime path preflight does not bind subsequent directory creation or mutation to the validated root"
+  ],
+  "deploy_ref": "origin/deploy/dev/store/default",
+  "remote_deploy_ref": "origin/deploy/dev/store/default",
+  "run_id": "run-001"
+}
