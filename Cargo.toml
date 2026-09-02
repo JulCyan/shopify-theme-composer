@@ -4,9 +4,12 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[lib]
+path = "composer/lib.rs"
+
 [[bin]]
 name = "shopify-theme-composer"
-path = "src/main.rs"
+path = "composer/main.rs"
 
 [dependencies]
 cap-std = "4"
