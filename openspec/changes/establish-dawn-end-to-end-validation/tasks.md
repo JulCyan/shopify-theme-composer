@@ -40,5 +40,6 @@
 - [x] 6.2 运行 `python3 -m compileall -q tests`、完整 Python black-box，以及设置 caller-provided `SHOPIFY_THEME_COMPOSER_GO_ORACLE` 后的 `python3 -m unittest discover -s tests/differential -p 'test_*.py' -v`；unset/invalid oracle 不得被报告为 differential pass。
 - [x] 6.3 运行 Dawn source exact-diff、Theme Check text/JSON、Cargo metadata/tree 与 dependency license inventory；分别报告 Dawn 第三方许可事实和项目 public-license `Cannot Claim`。
 - [x] 6.4 运行 OpenSpec 1.11 strict、`git diff --check`、ignored/untracked audit及 count-only source-module、非中性 myshopify domain/email、credential-like pattern 扫描；只输出计数，不输出潜在敏感命中。
+  - Commit-range full check 的 65 个尾随空格 finding 全部来自 17 个 exact-upstream Dawn `src/` 文件；Dawn 以逐字节 diff=0 锁定该上游基线，排除 `src/**` 后 Composer 自编文件 `git diff --check` 通过。本次不修改第三方字节来伪造全局绿色。
 - [x] 6.5 使用 `refactor(layout): 迁移 Rust 实现目录` 与 `test(dawn): 建立端到端验证基线` 等 `type(scope): 中文描述` 创建本地 commits；未经新授权不 push、merge、rebase、创建 PR 或公开仓库。
 - [ ] 6.6 只有第 1–6 组全部完成后才运行 OpenSpec native archive 并 validate all；若个人 remote gate未闭合，change 保持 active，并把 remote/readback/Preview/Editor/Publish/Live 明确标为 `Cannot Claim`。
