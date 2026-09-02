@@ -4,7 +4,7 @@
 
 Dawn 审计基线为官方 repository `https://github.com/Shopify/dawn.git` 的 tag `v16.0.0`、commit `bc39a7d2024f1e5c14c42f855bd3552b4913e204`。必要 locators 为 `assets/|config/|layout/|locales/|sections/|snippets/|templates/`、`config/settings_schema.json`、`.theme-check.yml` 与 `LICENSE.md`。临时合成项目观察到：Composer `check` 正确解析 Dawn 16.0.0；`build` 生成 345 个文件；Shopify CLI 4.7.1 使用上游 Theme Check 配置得到 0 error 与 11 个 warning。`/tmp` lexical alias 被 canonical output gate 拒绝，而 `/private/tmp` 成功，证明现有路径安全门不应修改。
 
-Shopify CLI 4.7.1 的 `theme dev|pull|check` 都支持 `--auth-alias` / `SHOPIFY_FLAG_AUTH_ALIAS`。Composer 的 Shopify adapter 保留 parent environment，只覆盖自身 attribution keys，因此实验进程可以用环境变量绑定一个独立 alias，而不新增 Composer flag 或偏离冻结 argv。
+Shopify CLI 4.7.1 的 `theme dev|pull|check` 都支持 `--auth-alias` / `SHOPIFY_FLAG_AUTH_ALIAS`。Composer 的 Shopify adapter 保留 parent environment，只覆盖自身 attribution keys，因此实验进程可以用环境变量绑定一个由用户确认属于个人账号的现有 alias，而不新增 Composer flag 或偏离冻结 argv。CLI 4.7.1 的 `auth login --alias` 是选择已有 alias，不是为新 session 命名；因此 tracked 设计不再硬编码虚构 alias，也不记录实际账号值。
 
 ## Goals / Non-Goals
 
@@ -50,15 +50,34 @@ fake 层使用临时 `PATH` executable，复跑 dev、deploy、readback、backfi
 
 个人 remote 层必须同时满足：
 
-1. 命令显式设置 `SHOPIFY_FLAG_AUTH_ALIAS=composer-personal-lab`；
-2. 用户明确确认该 alias 登录的是个人账号；
+1. 命令显式设置 `SHOPIFY_FLAG_AUTH_ALIAS=<user-confirmed-personal-alias>`，实际值不进入 tracked bytes；
+2. 用户明确确认该现有 alias 登录的是个人账号；
 3. registry 中 exact store domain 被用户明确确认是个人开发店；
 4. 命令不含 `--live`、`--allow-live`、`--publish` 或现有公司 theme ID；
 5. 使用 `--worktree-dev` 申请独立 Development context，避免替换其他开发主题。
 
 任一条件缺失即停止 remote family，但本地/fake 流程继续。禁止运行 `shopify auth logout`，因为它会删除 Development themes 并可能干扰其它 CLI session。远程成功必须由随后 `theme pull --development` 的独立目录 readback 与 Preview/Editor URL 证据支持；没有 readback 不声称 remote success，没有 Publish 不声称 Live。
 
-### 5. OpenSpec 与 Git 状态
+### 5. 真实 CLI 观察与冲突保持显式
+
+2026-09-02 的个人开发店实验只使用用户确认的个人 alias 和 exact store。实际 alias、店铺域名、theme ID、店铺密码及 token 均不写入 tracked bytes；店铺密码只经交互 stdin 传给 Shopify CLI，没有写入文件或环境变量。实验观察如下：
+
+- 初始状态没有 Development theme。真实 Shopify CLI 4.7.1 对零匹配的 `theme list --role development --name <context> --json` 返回非零状态，而冻结 fake 返回 exit 0 与 `[]`。Composer 因此在 bootstrap push 前停止。
+- runtime root 不存在时，冻结 Go 会规划 `theme pull --path <missing-runtime>`，fake pull 会自行创建目录；真实 CLI 4.7.1 则在启动 pull 前拒绝显式不存在的 `--path`。调用方先创建空目录后，同一 read-only pull 成功。
+- 为继续验证不依赖上述冲突的后续层，实验在 ignored worktree 中人工预置 Dawn runtime，并以直接 Shopify CLI 命令创建一个隔离 Development theme；这只是实验编排，不是 Composer 实现、兼容层或零状态自举成功证据。
+- 预置后 Composer `dev --worktree-dev --watch=false` 复用该 Development theme，输出 Preview/Editor URL；本地代理主页和 additive overlay asset 均为 HTTP 200。受控 SIGINT 后 Composer 与 Shopify direct child 均被回收，端口关闭，Development theme 仍保持 development role。
+- 独立 `theme pull --development` exit 0，回读与 runtime 都有 347 个文件且 relative file set 完全相同。60 个 raw byte diff 全部来自 Shopify 给 `locales/` 与 `templates/` 增加的自动生成 block comment；剥离该平台注释后 JSON 语义差异为 0。additive overlay 与 `alpha-store` 专属模板均存在，其中 overlay bytes 与输入完全一致。
+- 没有执行默认认证、公司店命令、theme delete、Publish 或 Live。Preview/Editor URL 生成、本地代理和远端 readback 已证明；由于浏览器扩展不能访问指定无痕窗口，远端 Preview/Editor 的视觉验收仍为 `Cannot Claim`。
+
+三层证据冻结为：
+
+1. source baseline `6fae358a6dcecb51dbc77ae775e2bf3fa665b850`：`internal/devworkflow/devworkflow.go:158-214` 在 runtime 缺失时直接规划 pull 到该路径；`cmd/shopify-theme/main.go:1673-1694,1868-1900` 执行该命令且不先创建目录；`cmd/shopify-theme/main.go:1930-1955` 把 list 非零状态视为错误。
+2. baseline tests：`cmd/shopify-theme/main_test.go:1727-1765` 的 fake pull 自行 `mkdir -p`；`cmd/shopify-theme/main_test.go:1885-1914` 的 fake list 用 exit 0 + `[]` 表达零匹配，并期待随后 push/dev。
+3. runtime observation：真实 CLI 对上述两种零状态分别拒绝缺失 `--path` 与返回 list 非零状态；空目录 pull、人工预置后的 Composer dev、受控停止和独立 readback 均成功。
+
+这不是可以静默修复的实现细节。行为裁决前，原生“空 runtime + 空 Development theme”端到端自举保持 `Cannot Claim`；不得以版本探测、双路径或吞错兼容层隐藏冲突。
+
+### 6. OpenSpec 与 Git 状态
 
 该 change 使用 `skip_specs: true`，因为实现不改变对外 requirements。正式计划只在 proposal/design/tasks 中维护。完成全部本地、fake 与个人 remote 验证后才 archive；若个人认证或 store domain 尚未提供，change 保持 active 并把 remote、Preview/Editor、Publish、Live 标为 `Cannot Claim`。
 
@@ -71,6 +90,7 @@ fake 层使用临时 `PATH` executable，复跑 dev、deploy、readback、backfi
 - [Dawn 固定版本会落后 upstream] → 使用 tag+commit明确可复算性；升级必须通过新的 OpenSpec change 与全量回归。
 - [真实店铺身份误入 Git] → tracked registry 永远中性；真实 domain 只进入 ignored 一次性 worktree，提交前做 count-only敏感扫描。
 - [auth alias 指向错误账号] → 不读取现有默认认证，不使用 default session；只有用户明确确认新 alias 与个人店铺后才执行 remote child。
+- [真实 CLI 的零状态语义与冻结 Go/fake 冲突] → 保留三层证据并等待最小行为裁决；继续验证独立后续层，但不把人工预置路径写成产品兼容逻辑或完整 bootstrap 成功。
 - [Development theme 留在个人店] → 不调用 delete/logout；交付时明确列出留下的个人 Development theme 与其非 Live 状态。
 - [Dawn upstream warning 被误判为失败或被掩盖] → error=0 是门，warning=11 是独立 baseline；任何新增 warning 作为 regression调查。
 
@@ -79,7 +99,7 @@ fake 层使用临时 `PATH` executable，复跑 dev、deploy、readback、backfi
 1. 先把 Cargo target path 指向尚不存在的 `composer/` 并观察 expected RED，再整体迁移 Rust modules 使 focused/full tests GREEN。
 2. 写 Dawn repository black-box RED；导入固定 snapshot、第三方记录和中性自举输入后使其 GREEN。
 3. 运行 local composition/build/rebuild、Theme Check 与 fake external matrix；任何产品合同冲突停止 change，不修复 Dawn 或增加兼容层。
-4. 在 remote hard gates 满足后运行个人 Development theme、readback 与 URL验证。
-5. 运行全量 Rust/Python/differential/OpenSpec/泄漏/许可证门，创建本地 commits；未经新授权不 push、merge 或创建 PR。
+4. 在 remote hard gates 满足后运行个人 Development theme、readback 与 URL 验证；真实 CLI 与冻结合同冲突只记录，不静默修复。
+5. 获得冲突的最小行为裁决后，用新的 contract tests 驱动根行为修改或保留 `Cannot Claim`，再运行全量 Rust/Python/differential/OpenSpec/泄漏/许可证门并创建本地 commits；未经新授权不 push、merge 或创建 PR。
 
 回滚是回退本功能分支的本地 commits；不修改 `main`、原功能分支、Dawn upstream 或任何公司 Shopify 资源。

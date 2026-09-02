@@ -29,10 +29,11 @@
 
 ## 5. 个人开发店远程实验
 
-- [ ] 5.1 仅在用户确认 `composer-personal-lab` alias 属于个人账号、且 nonempty `SHOPIFY_THEME_COMPOSER_PERSONAL_STORE` 属于个人开发店后，运行 `shopify auth login --alias composer-personal-lab`；不读取默认 auth status、不运行 logout，任一确认缺失则本组保持未完成。
-- [ ] 5.2 从已提交 commit 建立 ignored 一次性实验 worktree，在其中把 registry store domain 替换为 `${SHOPIFY_THEME_COMPOSER_PERSONAL_STORE}` 且保持 uncommitted；运行带 `SHOPIFY_FLAG_AUTH_ALIAS=composer-personal-lab` 的 Composer `dev --worktree-dev --watch=false`，确认只创建/复用独立 Development theme。
-- [ ] 5.3 在 test-owned dev child 启动并输出 Preview/Editor 后做受控 SIGINT 与 direct-child reap，再用同一 alias/store执行 `shopify theme pull --development` 到新的 `.runtime/readback`；比较 governed paths、JSON readback 与 Dawn artifact，未 readback 不报告 remote success。
-- [ ] 5.4 记录脱敏 Development theme、Preview/Editor、pull/readback 层级与残留状态；确认命令和 output 均无公司 store、`--live`、`--allow-live`、`--publish`、theme delete 或 Live claim。
+- [x] 5.1 用户确认 exact store 与现有 alias 均属于个人账号；完成只在指定无痕窗口进行的 CLI 登录，并用显式 alias 的 read-only theme list 验证 session。没有读取默认 auth status、运行 logout，实际 alias/store/password/token 不进入 tracked bytes。
+- [x] 5.2 从已提交 commit 建立 ignored 一次性 detached 实验 worktree，在其中只替换 registry store domain 且保持 uncommitted。真实 CLI 证明缺失 `--path` 和零匹配 Development list 与冻结 Go/fake 合同冲突；为继续独立后续验证，只在 ignored 实验中人工预置 runtime 与隔离 Development theme，随后 Composer `dev --worktree-dev --watch=false` 只复用该 theme。该步骤不构成原生零状态自举成功。
+- [x] 5.3 test-owned dev child 输出 Preview/Editor 后，本地主页与 additive overlay asset 均为 HTTP 200；受控 SIGINT 后 direct child 被回收且端口关闭。同一 alias/store 的 `shopify theme pull --development` exit 0；347/347 文件集合一致，60 个 raw JSON diff 在剥离 Shopify 自动生成注释后语义差异为 0，overlay bytes 与 store 专属文件均通过。
+- [x] 5.4 记录脱敏 Development theme、Preview/Editor URL 生成、pull/readback 与残留 development role；确认没有默认认证、公司 store、`--live`、`--allow-live`、`--publish`、theme delete 或 Live claim。指定无痕窗口无法由浏览器扩展访问，因此远端视觉验收保持 `Cannot Claim`。
+- [ ] 5.5 对“缺失 runtime path”和“零匹配 Development theme”两处 source/test/runtime 冲突取得最小行为裁决；裁决前不修改 current requirements、不增加兼容层，也不把人工预置写入正式运行逻辑。
 
 ## 6. Fresh closure、commit 与 OpenSpec 状态
 
@@ -42,4 +43,4 @@
 - [x] 6.4 运行 OpenSpec 1.11 strict、`git diff --check`、ignored/untracked audit及 count-only source-module、非中性 myshopify domain/email、credential-like pattern 扫描；只输出计数，不输出潜在敏感命中。
   - Commit-range full check 的 65 个尾随空格 finding 全部来自 17 个 exact-upstream Dawn `src/` 文件；Dawn 以逐字节 diff=0 锁定该上游基线，排除 `src/**` 后 Composer 自编文件 `git diff --check` 通过。本次不修改第三方字节来伪造全局绿色。
 - [x] 6.5 使用 `refactor(layout): 迁移 Rust 实现目录` 与 `test(dawn): 建立端到端验证基线` 等 `type(scope): 中文描述` 创建本地 commits；未经新授权不 push、merge、rebase、创建 PR 或公开仓库。
-- [ ] 6.6 只有第 1–6 组全部完成后才运行 OpenSpec native archive 并 validate all；若个人 remote gate未闭合，change 保持 active，并把 remote/readback/Preview/Editor/Publish/Live 明确标为 `Cannot Claim`。
+- [ ] 6.6 只有第 1–6 组全部完成后才运行 OpenSpec native archive 并 validate all；当前因 5.5 行为裁决和远端视觉验收未闭合，change 保持 active。原生零状态自举、远端 Preview/Editor 视觉验收、Publish 与 Live 明确标为 `Cannot Claim`。
