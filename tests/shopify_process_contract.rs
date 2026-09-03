@@ -311,10 +311,6 @@ fn four_families_preserve_exact_argv_cwd_environment_and_stdio() {
                 "list".into(),
                 "--store".into(),
                 "example.myshopify.com".into(),
-                "--role".into(),
-                "development".into(),
-                "--name".into(),
-                "Development (a1b2c3-alpha)".into(),
                 "--json".into(),
                 "--no-color".into(),
             ],
@@ -445,7 +441,7 @@ fn spawn_dev_returns_while_the_direct_child_is_still_live() {
 }
 
 #[test]
-fn shell_looking_context_remains_one_literal_argument() {
+fn shell_looking_store_remains_one_literal_argument() {
     let fixture = FakeShopify::new();
     let output = fixture.run("list-shell-literal");
     assert_child_success(&output);
@@ -491,7 +487,7 @@ fn shopify_process_child_entry() {
     let runtime_root = PathBuf::from(
         std::env::var_os("SHOPIFY_PROCESS_RUNTIME_ROOT").expect("child runtime root"),
     );
-    let context = if scenario == "list-shell-literal" {
+    let store = if scenario == "list-shell-literal" {
         format!(
             "$(/usr/bin/touch {})",
             PathBuf::from(
@@ -500,8 +496,9 @@ fn shopify_process_child_entry() {
             .display()
         )
     } else {
-        "Development (a1b2c3-alpha)".into()
+        "example.myshopify.com".into()
     };
+    let context = "Development (a1b2c3-alpha)";
 
     let result = match scenario.as_str() {
         "pull" => run_pull(&PullCommand::new(
@@ -537,16 +534,13 @@ fn shopify_process_child_entry() {
             assert_eq!(status.code(), Some(0));
         }),
         "dev-live-gate" => run_live_dev_child(&project_root, &runtime_root),
-        "list" | "list-shell-literal" => run_list(&ListCommand::new(
-            &project_root,
-            "example.myshopify.com",
-            context,
-        ))
-        .map(|output| {
-            assert_eq!(output.status.code(), Some(23));
-            assert_eq!(output.stdout, b"fake-stdout-list");
-            assert!(output.stderr.is_empty());
-        }),
+        "list" | "list-shell-literal" => {
+            run_list(&ListCommand::new(&project_root, store)).map(|output| {
+                assert_eq!(output.status.code(), Some(23));
+                assert_eq!(output.stdout, b"fake-stdout-list");
+                assert!(output.stderr.is_empty());
+            })
+        }
         "push" => run_push(&PushCommand::new(
             &project_root,
             "alpha-preview",
@@ -573,12 +567,9 @@ fn shopify_process_child_entry() {
             "hot-reload",
         ))
         .map(|_| ()),
-        "missing-list" => run_list(&ListCommand::new(
-            &project_root,
-            "example.myshopify.com",
-            context,
-        ))
-        .map(|_| ()),
+        "missing-list" => {
+            run_list(&ListCommand::new(&project_root, "example.myshopify.com")).map(|_| ())
+        }
         "missing-push" => run_push(&PushCommand::new(
             &project_root,
             "alpha-preview",

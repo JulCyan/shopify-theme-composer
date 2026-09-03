@@ -951,7 +951,7 @@ class DevLifecycleCliBlackBoxTests(unittest.TestCase):
             completed.stdout,
         )
         self.assertIn(
-            "development themes: shopify theme list --store example.myshopify.com --role development --json\n",
+            "development themes: shopify theme list --store example.myshopify.com --json --no-color\n",
             completed.stdout,
         )
         self.assertIn(
@@ -975,10 +975,6 @@ class DevLifecycleCliBlackBoxTests(unittest.TestCase):
                     "list",
                     "--store",
                     "example.myshopify.com",
-                    "--role",
-                    "development",
-                    "--name",
-                    "Development (012345-alpha-host)",
                     "--json",
                     "--no-color",
                 ],
