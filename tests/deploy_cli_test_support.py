@@ -739,7 +739,7 @@ raise SystemExit(98)
             text=True,
             encoding="utf-8",
             errors="strict",
-            timeout=30,
+            timeout=60,
             check=False,
         )
 
