@@ -135,11 +135,7 @@ where
             "Development allocation declaration",
         )?;
         let list = operations
-            .list(&ListCommand::new(
-                project_root,
-                &plan.shopify_store,
-                context,
-            ))
+            .list(&ListCommand::new(project_root, &plan.shopify_store))
             .map_err(|error| {
                 retained_state_error(
                     &plan,
@@ -271,7 +267,7 @@ fn retained_state_error(
 
 fn development_theme_list_command(plan: &DevPlan) -> String {
     format!(
-        "shopify theme list --store {} --role development --json",
+        "shopify theme list --store {} --json --no-color",
         plan.shopify_store
     )
 }
@@ -465,7 +461,7 @@ mod tests {
 dev target: store=alpha-store role=development environment=dev-alpha-store-wt-0123456789ab context=Development (012345-alpha-host) worktree=0123456789abcdef theme=pending-context-allocation port=49321 remote_write=true publish=false nodelete=true theme_editor_sync=true runtime_json_sync=false\n\
 resolving isolated Development theme: context=Development (012345-alpha-host) bootstrap_write=if-missing publish=false\n\
 development theme resolved: id=004242 context=Development (012345-alpha-host)\n\
-development themes: shopify theme list --store example.myshopify.com --role development --json\n\
+development themes: shopify theme list --store example.myshopify.com --json --no-color\n\
 cleanup is manual; stopping dev does not delete the theme: shopify theme delete --store example.myshopify.com --theme 004242\n"
         );
     }
@@ -553,9 +549,11 @@ cleanup is manual; stopping dev does not delete the theme: shopify theme delete 
                     .context()
                     .contains("local worktree state was retained")
             );
-            assert!(error.context().contains(
-                "shopify theme list --store example.myshopify.com --role development --json"
-            ));
+            assert!(
+                error
+                    .context()
+                    .contains("shopify theme list --store example.myshopify.com --json --no-color")
+            );
             assert!(
                 error.context().contains(
                     "shopify theme delete --store example.myshopify.com --theme <theme-id>"

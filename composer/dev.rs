@@ -15,6 +15,8 @@ use crate::composition::plan::{CompositionPlan, PreflightStatus};
 use crate::evidence::EvaluationEvidence;
 
 #[cfg(unix)]
+mod hydration_root;
+#[cfg(unix)]
 mod lifecycle;
 #[cfg(unix)]
 mod orchestrate;

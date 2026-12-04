@@ -1,0 +1,17 @@
+{
+  "name": "Dawn",
+  "repository": "https://github.com/Shopify/dawn",
+  "tag": "v16.0.0",
+  "commit": "bc39a7d2024f1e5c14c42f855bd3552b4913e204",
+  "includedRoots": [
+    "assets",
+    "config",
+    "layout",
+    "locales",
+    "sections",
+    "snippets",
+    "templates"
+  ],
+  "licenseFile": "LICENSE.md",
+  "themeCheckConfig": ".theme-check.yml"
+}

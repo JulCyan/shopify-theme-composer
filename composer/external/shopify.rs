@@ -133,19 +133,13 @@ impl DevCommand {
 pub struct ListCommand {
     project_root: PathBuf,
     store: String,
-    context: String,
 }
 
 impl ListCommand {
-    pub fn new(
-        project_root: impl Into<PathBuf>,
-        store: impl Into<String>,
-        context: impl Into<String>,
-    ) -> Self {
+    pub fn new(project_root: impl Into<PathBuf>, store: impl Into<String>) -> Self {
         Self {
             project_root: project_root.into(),
             store: store.into(),
-            context: context.into(),
         }
     }
 }
@@ -224,8 +218,6 @@ pub fn run_list(spec: &ListCommand) -> io::Result<Output> {
     command
         .args(["theme", "list", "--store"])
         .arg(&spec.store)
-        .args(["--role", "development", "--name"])
-        .arg(&spec.context)
         .args(["--json", "--no-color"]);
     run_captured_stdout(&mut command)
 }

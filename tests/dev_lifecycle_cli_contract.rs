@@ -192,10 +192,13 @@ case "$family" in
       if [ "$previous" = "--path" ]; then runtime="$argument"; fi
       previous="$argument"
     done
-    /bin/mkdir -p "$runtime/assets"
-    printf 'pulled-partial\n' > "$runtime/assets/pulled.txt"
+    if [ ! -d "$runtime" ] || [ -L "$runtime" ]; then exit 73; fi
+    if [ -n "$(/usr/bin/find "$runtime" -mindepth 1 -maxdepth 1 -print -quit)" ]; then exit 74; fi
     printf 'fake-pull-stdout\n'
     printf 'fake-pull-stderr\n' >&2
+    if [ "$FAKE_SHOPIFY_SCENARIO" = "pull-noop" ]; then exit 0; fi
+    /bin/mkdir "$runtime/assets"
+    printf 'pulled-partial\n' > "$runtime/assets/pulled.txt"
     if [ "$FAKE_SHOPIFY_SCENARIO" = "pull-fail-17" ]; then exit 17; fi
     exit 0
     ;;
@@ -208,6 +211,18 @@ case "$family" in
     if [ "$FAKE_SHOPIFY_SCENARIO" = "list-fail-18" ]; then
       printf 'list-captured-hidden'
       exit 18
+    fi
+    if [ "$FAKE_SHOPIFY_SCENARIO" = "zero-development-real-cli" ]; then
+      for argument in "$@"; do
+        case "$argument" in
+          --role|--name)
+            printf 'no themes match the filtered Development lookup\n' >&2
+            exit 1
+            ;;
+        esac
+      done
+      printf '[{"createdAtRuntime":"2026-01-01T00:00:00Z","id":"100001","name":"Synthetic Live","processing":false,"role":"live"},{"createdAtRuntime":"2026-01-01T00:00:00Z","id":"100002","name":"Synthetic Draft","processing":false,"role":"unpublished"}]'
+      exit 0
     fi
     if [ "$FAKE_SHOPIFY_SCENARIO" = "unique-absent" ]; then
       printf '[]'
@@ -412,7 +427,9 @@ fn existing_unique_context_lists_then_devs_with_appended_id_and_exact_manual_out
     assert!(stdout.contains(
         "development theme resolved: id=004242 context=Development (012345-alpha-host)\n"
     ));
-    assert!(stdout.contains("development themes: shopify theme list --store example.myshopify.com --role development --json\n"));
+    assert!(stdout.contains(
+        "development themes: shopify theme list --store example.myshopify.com --json --no-color\n"
+    ));
     assert!(stdout.contains("cleanup is manual; stopping dev does not delete the theme: shopify theme delete --store example.myshopify.com --theme 004242\n"));
     assert!(stdout.ends_with("fake-dev-stdout\n"));
     assert!(!stdout.contains("list-captured-hidden"));
@@ -421,7 +438,6 @@ fn existing_unique_context_lists_then_devs_with_appended_id_and_exact_manual_out
     assert!(stderr.contains("fake-dev-stderr\n"));
 
     let runtime = fixture.runtime().display().to_string();
-    let context = "Development (012345-alpha-host)".to_owned();
     let environment = "dev-alpha-store-wt-0123456789ab".to_owned();
     let port = fixture.selected_port();
     let expected = expected_call(
@@ -432,10 +448,6 @@ fn existing_unique_context_lists_then_devs_with_appended_id_and_exact_manual_out
             "list".into(),
             "--store".into(),
             "example.myshopify.com".into(),
-            "--role".into(),
-            "development".into(),
-            "--name".into(),
-            context,
             "--json".into(),
             "--no-color".into(),
         ],
@@ -489,6 +501,37 @@ fn absent_unique_context_pushes_once_and_accepts_valid_allocation_from_nonzero_p
 }
 
 #[test]
+fn zero_development_collection_lists_all_themes_then_bootstraps_once() {
+    let fixture = LiveProjectFixture::new();
+    fixture.install_existing_runtime();
+    fixture.seed_state();
+
+    let output = fixture.run("zero-development-real-cli", &unique_arguments(0, false));
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8(output.stdout)
+            .expect("UTF-8 stdout")
+            .contains("development theme resolved: id=424242")
+    );
+    let log = fixture.log();
+    assert_eq!(
+        log.lines()
+            .filter_map(|line| line.strip_prefix("CALL\t"))
+            .collect::<Vec<_>>(),
+        ["list", "push", "dev"]
+    );
+    assert_eq!(log.matches("CALL\tpush\n").count(), 1);
+    assert!(!log.contains("CALL\tdelete\n"));
+}
+
+#[test]
 fn lookup_failure_retains_state_prints_manual_placeholder_and_never_devs() {
     let fixture = LiveProjectFixture::new();
     fixture.install_existing_runtime();
@@ -503,10 +546,7 @@ fn lookup_failure_retains_state_prints_manual_placeholder_and_never_devs() {
     assert!(!stdout.contains("list-captured-hidden"));
     assert!(stderr.contains("development-theme-list-failed"));
     assert!(stderr.contains("local worktree state was retained"));
-    assert!(
-        stderr
-            .contains("shopify theme list --store example.myshopify.com --role development --json")
-    );
+    assert!(stderr.contains("shopify theme list --store example.myshopify.com --json --no-color"));
     assert!(
         stderr.contains("shopify theme delete --store example.myshopify.com --theme <theme-id>")
     );
@@ -898,6 +938,32 @@ fn missing_runtime_pull_success_continues_but_positive_failure_retains_partial_t
     );
     assert!(failed.runtime().join("assets/pulled.txt").is_file());
     assert!(failed.root.join("shopify.theme.toml").is_file());
+}
+
+#[test]
+fn missing_runtime_status_zero_without_theme_files_stops_before_dev() {
+    let fixture = LiveProjectFixture::new();
+
+    let output = fixture.run("pull-noop", &["--watch=false".to_owned()]);
+
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stdout.contains("runtime hydration:"), "{stdout}");
+    assert!(stdout.contains("fake-pull-stdout"), "{stdout}");
+    assert!(!stdout.contains("dev target:"), "{stdout}");
+    assert!(stderr.contains("dev-runtime-hydration-invalid"), "{stderr}");
+    assert!(stderr.contains("regular theme file"), "{stderr}");
+    assert_eq!(
+        fixture
+            .log()
+            .lines()
+            .filter_map(|line| line.strip_prefix("CALL\t"))
+            .collect::<Vec<_>>(),
+        ["pull"]
+    );
+    assert!(fixture.runtime().is_dir());
+    assert!(fs::read_dir(fixture.runtime()).unwrap().next().is_none());
 }
 
 #[test]
