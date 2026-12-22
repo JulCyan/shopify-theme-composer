@@ -30,6 +30,6 @@
 
 ## Phase 7 — 回归
 
-- [ ] T011 串行执行 make verify，按 docs/maintenance.md 比较产品与权限，记录复核和分发验证。
+- [x] T011 串行执行 make verify，按 docs/maintenance.md 比较产品与权限，记录复核和分发验证。
 
 T001 → T002 → 各场景先失败再修复 → T011。先交付检查兼容，再接通命令。每个场景的文档核对与样本准备可独立进行，各套件串行。
