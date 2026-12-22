@@ -1,6 +1,6 @@
 # 本地性能验收
 
-使用两个显式的完整 Git 提交和对应二进制，默认两边都用配置 v2。要测旧配置时仅为支持它的基线追加 `--baseline-model v1`。它生成中性独立 Git 消费者，只使用本地 Git 接收端、loopback socket 和自带 fake Shopify，不连接真实店铺。正式跑分前先停止本任务的编译和测试负载；所有采样串行运行。
+本页命令在 Go 模块根目录（完整模板的 `composer/`）执行。使用两个显式的完整 Git 提交和对应二进制，默认两边都用配置 v2。要测旧配置时仅为支持它的基线追加 `--baseline-model v1`。它生成中性独立 Git 消费者，只使用本地 Git 接收端、loopback socket 和自带 fake Shopify，不连接真实店铺。正式跑分前先停止本任务的编译和测试负载；所有采样串行运行。
 
 ## 输入与可比较边界
 
@@ -13,7 +13,7 @@
 | history plan/prepare | 相同 0/100/1000 个普通单亲接收提交 | fresh/repeat 的 plan 与 prepare、Trace2 可见启动数及 Git 对象变化 | 两侧分别报中位数；v2 prepare 产生真实双亲治理 lineage，禁止计算纯加速比例 |
 | rules | 相同源文件和相同 replacement bytes；0/16/64 条 | check 与 build 分开，控制文件和 overlay 读取规模 | v1 source hash map 与 v2 anchors/scope/review/evidence 不是等价规则；禁止计算纯加速比例 |
 
-small 为 83 个主题文件、18 个 JSON；large 为 1003 个主题文件、202 个 JSON。可通过 `--theme-input` 使用完整固定 Dawn，目录中只读取 Shopify roots，拒绝 symlink。完整主题由测试者按许可自行准备。仓库的 `../src` 是 Folio，只可作为独立示例测量，不能代替完整 Dawn 的数据。
+small 为 83 个主题文件、18 个 JSON；large 为 1003 个主题文件、202 个 JSON。可通过 `--theme-input` 使用完整固定 Dawn，目录中只读取 Shopify roots，拒绝 symlink。完整主题由测试者按许可自行准备。从 `composer/` 运行时，模板的 `../theme` 是 Folio，只可作为独立示例测量，不能代替完整 Dawn 的数据。
 
 历史 0 表示接收端分支不存在；100/1000 的 HEAD tree 相同，中间修改一个真实 asset。每个消费者有独立空用户目录，两侧 source Git 各有 vendor 与配置提交。治理 patch 的 Git anchors、blob 和 synthetic review evidence 都是实际存在且可验证的输入，不关闭检查来求速度。治理材料标为纯 benchmark fixture，不表示真实功能验收。
 

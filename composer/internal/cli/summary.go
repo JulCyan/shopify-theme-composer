@@ -105,7 +105,7 @@ func writeSummary(w io.Writer, name string, res object, err error, rootFlag stri
 					fmt.Fprintf(w, "%s  %s  %s\n", dep.name, check["code"], check["next_action"])
 				}
 			}
-			fmt.Fprintln(w, "版本检查未验证登录身份或 Connector 绑定。")
+			fmt.Fprintln(w, "这里只检查工具版本。未运行 Theme Check，也未验证登录身份或 Connector 绑定。")
 		}
 		pending, _ := res["pending_backfills"].([]backfill.PendingJournal)
 		for _, j := range pending {

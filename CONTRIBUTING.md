@@ -24,7 +24,7 @@
 make verify
 ```
 
-`make verify` 执行模块测试、race、vet、基准自测、`make template-test` 和 `make source-test`。普通主题改动可按范围单独运行后二者。`python3 -B tests/template/module.py` 可用本地模块缓存验证模拟版本的安装与依赖关系。CI 默认手动触发本地冒烟检查，不连接店铺。性能结论遵循[配对跑分协议](composer/benchmarks/README.md)。未运行的真实目标测试注明原因。
+`make verify` 执行模块测试、race、vet、基准自测、`make template-test` 和 `make source-test`。完成 README 的文案练习或取货提示教程后，可在模板根运行 `make template-test`，按当前首页验证两店输出。两项练习也可以连续做。`adopt` 会拒绝移除改动过的样例，请在未编辑的模板副本上练习首次接入。分发检查仍会核对上游固定样例与权限。`python3 -B tests/template/module.py` 可用本地模块缓存验证模拟版本的安装与依赖关系。CI 默认手动触发本地冒烟检查，不连接店铺。性能结论遵循[配对跑分协议](composer/benchmarks/README.md)。未运行的真实目标测试注明原因。
 
 ## 仅上游维护者准备公开候选
 

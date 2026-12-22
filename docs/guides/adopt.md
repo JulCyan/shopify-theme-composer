@@ -1,8 +1,39 @@
 # 接入自己的主题
 
-准备一份所有店都能使用的原版和各店独有的数据。保存旧版本或建立分支，保留第三方原始声明。首次使用本模板无需运行 `init`。
+先确认当前目录中的 `composer.yaml` 属于要接入的工程。用 `init --from` 创建的新工程走[独立工程](#独立工程)路线。保留模板 Makefile 的工程走[手工接入](#手工接入)或[辅助接入](#辅助接入)路线。先保存旧版本并保留第三方原始声明。
+
+## 导入条件
+
+传入本地主题根目录，直接包含 `layout/theme.liquid` 和 `config/settings_schema.json`。后者必须是数组，且恰有一个 `name` 为 `theme_info` 的条目，`theme_name`、`theme_author`、`theme_version` 均为非空字符串。重复键、悬空排序、缺失的组件引用及同名 JSON 与 Liquid 模板会阻止接入。可以对照[最小示例](../../composer/tests/testdata/minimal-theme/config/settings_schema.json)。
+
+## 独立工程
+
+接着 [README 的导入示例](../../README.md#接入已有主题)，留在 `storefront/`。下文的 `"$composer_bin"` 指向先前构建的绝对路径。如果另开终端，重新设置这个变量。已安装独立 CLI 时可用 `composer_bin=shopify-theme-composer`。生成的 `COMPOSER.md` 也可独立阅读。
+
+1. 核对 `"$composer_bin" source` 输出的 `files`。把专属版本留在 `stores/alpha/`，让 `theme/` 中的每份 JSON 都能给新店使用。修改后重跑 `source`，逐项审阅。
+2. 将核准的 `shared_data_sha256` 写在本工程 `composer.yaml` 的 `theme` 下，与 `key` 对齐。再次运行 `"$composer_bin" source`，确认 `matches` 为 `true`。原版共享数据改变后须重新审阅，不要自动认可新摘要。
+3. 在 `stores` 下增加 `gamma`，与已有的 `alpha` 对齐。以下缩进对应新生成的配置。占位域名只供离线演练。
+
+```yaml
+    gamma:
+        domain: example.myshopify.com
+```
+
+先预演，核对 `proposed_paths` 后再执行第二行。原版和 alpha 的专属数据都应保留。
+
+```sh
+"$composer_bin" store init --store gamma
+"$composer_bin" store init --store gamma --execute
+"$composer_bin" check --store gamma
+"$composer_bin" build --store gamma
+"$composer_bin" explain --store gamma --file templates/index.json
+```
+
+最后一行适用于有首页 JSON 的主题。检查 `source` 是否为 `stores/gamma/templates/index.json`。无新缺口时，再次预演不会列出待补文件，重复执行的 `created_paths` 为空。切换终端或交叉操作多个工程时，可在每条 CLI 命令上追加 `--root` 和对应工程的绝对路径。
 
 ## 手工接入
+
+以下操作在带 Makefile 的模板根目录完成。无需再次运行 `init`。
 
 1. 用完整原版替换整个 `theme/`。在这一层直接放 `layout/`、`config/`、`sections/` 等主题目录，允许 `blocks/`。Composer 通过 `config/settings_schema.json` 的 `theme_info` 识别原版身份，并检查 `layout/theme.liquid`。这是本工具的接入约定。勿把一店的整份导出直接用作其它店的默认值。
 2. 将共享定制放到 `overlays/`，路径与 Shopify 主题一致。先移出 `sections/store-message.liquid` 样例，保留两个控制文件。独名新增可直接使用。覆盖原版同名文件需[登记审阅](#升级原版)。
@@ -44,7 +75,7 @@ make explain STORE=alpha FILE=templates/index.json
 
 ## 新增空店
 
-先在 `composer.yaml` 的 `stores` 增加 `gamma` 及其域名。没有店铺目录也能预演。停止活动会话，解决未完成的回流，再运行下面的命令。第二行只在确认列表后执行。
+在模板根目录运行 `make source` 并按[手工接入](#手工接入)的说明核对共享数据。独立工程请用[独立工程的 CLI 流程](#独立工程)。在 `composer.yaml` 的 `stores` 增加 `gamma` 及其域名。没有店铺目录也能预演。停止活动会话，解决未完成的回流，再运行下面的命令。第二行只在确认列表后执行。
 
 ```sh
 make store-init STORE=gamma
@@ -58,20 +89,22 @@ make build STORE=gamma
 
 `adopt` 和 `upgrade` 的本地输入要求纯主题目录。若下载包附带 `LICENSE.md`、`README.md` 等文件，保留完整原件和许可，另将 Shopify 主题子目录复制到用于比对的目录。`init --from` 则只导入支持的主题目录，忽略附加说明文件。
 
-在干净样例上运行 `make adopt FROM=../theme`，检查 `removed_samples`、`conflicts` 和 `review_shared_data`。确认移除的都是原样示例、保留的数据符合预期，再复制计划的 `digest`。执行前若输入变化必须重做预演。
+在未修改的模板根目录运行 `make adopt FROM=../theme`，检查 `removed_samples`、`conflicts` 和 `review_shared_data`。确认移除的都是原样示例、保留的数据符合预期，再把预演输出中 `plan.digest` 的值赋给变量 `digest`。若做过示例练习，`adopt` 会保护改过的样例，请保留修改，在另一份干净模板中比较。
+
+`adopt` 和 `upgrade` 的 `--plan` 都只接受本次预演的 64 位小写十六进制摘要。传报告文件路径属于用法错误（退出 2）。摘要不匹配或输入发生变化时会停止（退出 3），需重新预演和审阅。
 
 ```sh
-.composer/bin/shopify-theme-composer adopt --from ../theme --plan <digest> --execute --out ../trial-inputs
+.composer/bin/shopify-theme-composer adopt --from ../theme --plan "$digest" --execute --out ../trial-inputs
 ```
 
 候选目录仅包含输入和配置，会组合验证各店。请将其与独立工作区的整套输入做替换比较，按手工接入的第三步配置实际店铺，检查全部受影响的输出。不要将候选叠拷回旧样例。候选不含引擎、Git 或运行记录。原工程不改变。
 
 ## 升级原版
 
-先固定旧原版目录或含 `theme/` 的本地 Git 提交。运行 `make upgrade BASE=../original FROM=../next` 查看新增、修改、删除、本地保留和冲突。留意上游新增文件是否与定制重名。核对共享 JSON，解决冲突后才生成隔离候选。
+先固定旧原版目录或含 `theme/` 的本地 Git 提交。在模板根目录运行 `make upgrade BASE=../original FROM=../next` 查看新增、修改、删除、本地保留和冲突。留意上游新增文件是否与定制重名。核对共享 JSON，解决冲突后重新预演，使用这次升级的 `plan.digest` 设置 `digest`，再生成隔离候选。
 
 ```sh
-.composer/bin/shopify-theme-composer upgrade --base ../original --from ../next --plan <digest> --execute --out ../review-inputs
+.composer/bin/shopify-theme-composer upgrade --base ../original --from ../next --plan "$digest" --execute --out ../review-inputs
 ```
 
 缺少基线、编辑过的示例、受审 patch 或无法确定归属时保留当前工程，先在分支人工核对。候选生成只支持主题根为 `.`。中断后核对原工程和候选状态，重新预演并选择从未使用的空路径。原工作区和旧工具可直接继续使用。

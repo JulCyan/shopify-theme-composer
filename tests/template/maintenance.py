@@ -21,6 +21,17 @@ class Maintenance(unittest.TestCase):
         self.assertEqual(info["theme_documentation_url"], "https://" + repository)
         self.assertEqual(info["theme_support_url"], "https://" + repository + "/issues")
 
+    def test_preview_guides_keep_the_preflight_target_and_default_to_review(self):
+        for path in ("docs/guides/preview.md", "composer/docs/usage.md", "composer/internal/starter/docs/project-guide.md"):
+            with self.subTest(path=path):
+                text = (ROOT / path).read_text().replace("{{alias}}", "alpha")
+                self.assertIn("dev --store alpha --execute", text)
+                self.assertIn("--backflow apply", text)
+                self.assertNotIn("--context preview", text)
+                for line in text.splitlines():
+                    if line.startswith("shopify-theme-composer dev "):
+                        self.assertNotIn("--backflow apply", line)
+
     def test_relative_links(self):
         docs = list(ROOT.glob("*.md"))
         docs.extend((ROOT / "composer").glob("*.md"))

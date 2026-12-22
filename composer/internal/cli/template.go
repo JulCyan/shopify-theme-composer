@@ -170,12 +170,12 @@ func (a *app) preflight(ctx context.Context) (object, error) {
 			writable = append(writable, o.RuntimePath)
 		}
 	}
-	name, err := dev.ContextName(a.p, a.alias, "")
+	name, err := dev.ContextName(a.p, a.alias, a.o.v("context"))
 	if err != nil {
-		return nil, err
+		return nil, usage("--context 需要有效的开发上下文，最长 50 个字符。")
 	}
 	_, cliErr := exec.LookPath("shopify")
-	next := "确认独立 development 目标授权后，运行 shopify-theme-composer dev --store " + a.alias + " --context " + name + " --execute"
+	next := "确认独立 development 目标授权后，在本工程根目录运行 shopify-theme-composer dev --store " + a.alias + " --context " + name + " --execute"
 	if a.store.Domain == project.ExampleDomain {
 		next = "请先在 composer.yaml 配置本店真实域名，再核对开发目标。"
 	}
@@ -196,13 +196,13 @@ func (a *app) changeTheme(ctx context.Context) (object, error) {
 	if err != nil {
 		return nil, err
 	}
-	result := object{"plan": plan, "remote_write": false, "next_action": "核对差异与可共享 JSON，再以相同参数加 --plan <digest> --execute --out <新目录> 生成候选输入，原工程保持不变。"}
+	result := object{"plan": plan, "remote_write": false, "next_action": "核对差异与可共享 JSON，再以相同参数加 --plan <plan.digest> --execute --out <新目录> 生成候选输入，原工程保持不变。"}
 	if len(plan.Conflicts) > 0 {
 		return result, conflict("原版、定制或样例有冲突，保留当前工程。")
 	}
 	if o.bool("execute") {
 		if plan.Digest != o.v("plan") {
-			return result, conflict("输入已变化，请重新预演。")
+			return result, conflict("摘要不匹配，可能是输入已变化。请重新预演并核对 plan.digest。")
 		}
 		if err := plan.Stage(ctx, o.v("plan"), o.v("out")); err != nil {
 			return result, err
