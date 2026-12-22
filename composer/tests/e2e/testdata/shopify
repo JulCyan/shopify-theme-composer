@@ -1,0 +1,111 @@
+#!/bin/sh
+# Only the temporary directory supplied by the test controls this synthetic shop.
+set -eu
+s=${COMPOSER_FAKE_STATE:?}
+if [ "$1" = version ]; then echo 4.9.4; exit 0; fi
+test "$1" = theme
+action=$2; shift 2
+id=; domain=; dir=; name=; role=; port=; policy=; output=json; selected=; ignored=; editor_sync=; strategy=; nodelete=
+while [ "$#" -gt 0 ]; do
+ case "$1" in
+ --store) domain=$2; shift 2;;
+ --theme) id=$2; shift 2;;
+ --path) dir=$2; shift 2;;
+ --config) test "$action" = check; policy=$2; shift 2;;
+ --development-context) name=$2; shift 2;;
+ --development) role=development; shift;;
+ --unpublished) role=unpublished; shift;;
+ --port) port=$2; shift 2;;
+ --output) output=$2; shift 2;;
+ --only) selected="$selected
+$2"; shift 2;;
+ --ignore) ignored="$ignored
+$2"; shift 2;;
+ --reconciliation-strategy) strategy=$2; shift 2;;
+ --theme-editor-sync) editor_sync=yes; shift;;
+ --nodelete) nodelete=yes; shift;;
+ --auth-alias|--host|--live-reload|--fail-level) shift 2;;
+ --json|--no-input|--no-color) shift;;
+ *) exit 30;;
+ esac
+done
+if [ "$action" != check ] && [ -n "${COMPOSER_FAKE_STORES:-}" ]; then
+ case "$domain" in
+ alpha.myshopify.com|beta.myshopify.com) s=$COMPOSER_FAKE_STORES/${domain%%.*};;
+ *) exit 31;;
+ esac
+ printf '%s\n' "$action" >> "$s/actions"
+fi
+info() {
+ read -r name < "$s/$id/name"
+ read -r role < "$s/$id/role"
+ printf '{"theme":{"id":%s,"name":"%s","role":"%s","shop":"%s","preview_url":"https://%s/?preview_theme_id=%s","editor_url":"https://%s/admin/themes/%s/editor"}}\n' "$id" "$name" "$role" "$domain" "$domain" "$id" "$domain" "$id"
+}
+case "$action" in
+check)
+ if [ -n "$policy" ]; then
+  test -f "$policy"
+  case "$policy" in "$dir/"*) exit 32;; esac
+  cat "$policy" > "$s/observed-policy"
+ fi
+ if [ "$output" = text ]; then
+  count=$(find "$dir" -type f | wc -l | tr -d ' ')
+  printf 'Theme Check Summary.\n%s files inspected with no offenses found.\n' "$count"
+ else
+  echo '[]'
+ fi;;
+list)
+ if [ -f "$s/hide-created" ]; then echo '[]'; exit 0; fi
+ printf '['; sep=
+ for i in 101 202; do
+  if [ -f "$s/$i/name" ]; then
+   printf '%s{"id":%s,"name":"%s","role":"%s"}' "$sep" "$i" "$(cat "$s/$i/name")" "$(cat "$s/$i/role")"; sep=,
+  fi
+ done; echo ']';;
+info)
+ if [ -f "$s/hold-last-info" ] && [ -n "$(find "$COMPOSER_FAKE_PROJECT/.composer" -name '*-intent.json' -print -quit)" ]; then
+  touch "$s/inside-last-info"
+  while [ -f "$s/hold-last-info" ]; do sleep 0.03; done
+  exit 24
+ fi
+ info;;
+push)
+ case "$role" in unpublished) name=$id;id=101;; development) id=202;; esac
+ if [ -n "$role" ]; then
+  mkdir "$s/$id"; echo "$name" > "$s/$id/name";echo "$role" > "$s/$id/role"
+ fi
+ mkdir -p "$s/$id/tree"
+ python3 - "$dir" "$s/$id/tree" "$selected" "$ignored" <<'PY'
+from pathlib import Path
+import fnmatch, re, shutil, sys
+source, target = map(Path, sys.argv[1:3])
+selected, ignored = [s.splitlines() for s in sys.argv[3:5]]
+selected, ignored = [s for s in selected if s], [s for s in ignored if s]
+def matches(name, patterns):
+    return any((re.search(p[1:-1], name) is not None) if p.startswith('/') and p.endswith('/')
+               else fnmatch.fnmatchcase(name, p) for p in patterns)
+names = {str(p.relative_to(source)) for p in source.rglob('*') if p.is_file()}
+names |= {str(p.relative_to(target)) for p in target.rglob('*') if p.is_file()}
+for name in names:
+    if (selected and not matches(name, selected)) or matches(name, ignored):
+        continue
+    src, dst = source / name, target / name
+    if src.is_file():
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dst)
+    elif dst.is_file():
+        dst.unlink()
+PY
+ if [ -f "$s/fail-upload-readback" ] && [ -z "$role" ]; then touch "$s/no-pull"; fi
+ echo "$id" >> "$s/pushes"
+ if [ -f "$s/push-response" ]; then cat "$s/push-response"; exit 1; fi
+ if [ -f "$s/hide-created" ]; then echo ECONNRESET >&2; exit 1; fi
+ info;;
+pull) test ! -f "$s/no-pull"; cp -R "$s/$id/tree/." "$dir";;
+dev) test "$editor_sync" = yes; test "$strategy" = keep-remote; test "$nodelete" = yes
+ echo "$dir" > "$s/runtime"
+ export FAKE_DEV_PORT=$port FAKE_DEV_DOMAIN=$domain FAKE_DEV_THEME=$id
+ export FAKE_DEV_RUNTIME=$dir FAKE_DEV_REMOTE="$s/$id" FAKE_DEV_IGNORE=$ignored
+ exec "$COMPOSER_TEST_EXE" -test.run='^TestFakeDevelopmentServer$';;
+*) exit 32;;
+esac

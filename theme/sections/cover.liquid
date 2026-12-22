@@ -1,0 +1,37 @@
+<div class="frame cover">
+  <div class="cover-copy">
+    {% if section.settings.caption != blank %}
+      <p class="eyebrow">{{ section.settings.caption | escape }}</p>
+    {% endif %}
+    {% for block in section.blocks %}
+      {% case block.type %}
+        {% when 'title' %}
+          <h1 {{ block.shopify_attributes }}>{{ block.settings.heading | escape }}</h1>
+        {% when 'text' %}
+          <p {{ block.shopify_attributes }}>{{ block.settings.copy | escape }}</p>
+      {% endcase %}
+    {% endfor %}
+    <a class="button" href="{{ routes.all_products_collection_url }}">{{ 'navigation.catalog' | t }} ↗</a>
+  </div>
+  <div class="cover-art" aria-hidden="true">
+    <div class="book back"></div>
+    <div class="book front"><span>Folio</span><small>Nº 01</small></div>
+  </div>
+</div>
+{% schema %}
+{
+  "name": "Cover",
+  "settings": [
+    { "type": "text", "id": "caption", "label": "Caption", "default": "Desk collection" }
+  ],
+  "blocks": [
+    { "type": "title", "name": "Title", "limit": 1, "settings": [
+      { "type": "text", "id": "heading", "label": "Heading", "default": "Room to write." }
+    ] },
+    { "type": "text", "name": "Text", "settings": [
+      { "type": "textarea", "id": "copy", "label": "Text", "default": "Paper for the everyday." }
+    ] }
+  ],
+  "presets": [{ "name": "Cover", "blocks": [{ "type": "title" }, { "type": "text" }] }]
+}
+{% endschema %}

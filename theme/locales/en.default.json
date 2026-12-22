@@ -1,0 +1,22 @@
+{
+  "navigation": {
+    "skip": "Skip to content",
+    "catalog": "Shop all",
+    "cart": "Cart",
+    "home": "Back to home"
+  },
+  "products": {
+    "variant": "Option",
+    "add": "Add to cart",
+    "unavailable": "Sold out",
+    "empty": "There are no products in this collection yet."
+  },
+  "cart": {
+    "empty": "Your cart is empty.",
+    "quantity": "Quantity for {{ title }}",
+    "update": "Update cart",
+    "checkout": "Checkout",
+    "total": "Subtotal"
+  },
+  "errors": { "missing": "Page not found" }
+}

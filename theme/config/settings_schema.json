@@ -1,0 +1,17 @@
+[
+  {
+    "name": "theme_info",
+    "theme_name": "Folio",
+    "theme_author": "Shopify Theme Composer contributors",
+    "theme_version": "1.0.0",
+    "theme_documentation_url": "https://github.com/JulCyan/shopify-theme-composer",
+    "theme_support_url": "https://github.com/JulCyan/shopify-theme-composer/issues"
+  },
+  {
+    "name": "Paper",
+    "settings": [
+      { "type": "color", "id": "paper", "label": "Background", "default": "#faf8f0" },
+      { "type": "color", "id": "ink", "label": "Text and buttons", "default": "#20352b" }
+    ]
+  }
+]

@@ -1,0 +1,39 @@
+{% assign chosen = product.selected_or_first_available_variant %}
+<div class="frame sheet item">
+  <div>
+    {% if product.featured_image %}
+      {{ product.featured_image | image_url: width: 1200 | image_tag: widths: '400, 800, 1200' }}
+    {% else %}
+      {{ 'product-1' | placeholder_svg_tag }}
+    {% endif %}
+  </div>
+  <div>
+    <h1>{{ product.title | escape }}</h1>
+    {{ product.description }}
+    {% form 'product', product %}
+      {{ form.errors | default_errors }}
+      {% if product.has_only_default_variant %}
+        <input type="hidden" name="id" value="{{ chosen.id }}">
+        <p>{{ chosen.price | money }}</p>
+      {% else %}
+        <label for="option-{{ section.id }}">{{ 'products.variant' | t }}</label>
+        <select name="id" id="option-{{ section.id }}">
+          {% for variant in product.variants %}
+            <option value="{{ variant.id }}"
+              {% if variant.id == chosen.id and variant.available %}selected{% endif %}
+              {% unless variant.available %}disabled{% endunless %}>
+              {{ variant.title | escape }} · {{ variant.price | money }}
+              {% unless variant.available %} — {{ 'products.unavailable' | t }}{% endunless %}
+            </option>
+          {% endfor %}
+        </select>
+      {% endif %}
+      <button type="submit" {% unless product.available %}disabled{% endunless %}>
+        {% if product.available %}{{ 'products.add' | t }}{% else %}{{ 'products.unavailable' | t }}{% endif %}
+      </button>
+    {% endform %}
+  </div>
+</div>
+{% schema %}
+{ "name": "Product", "settings": [] }
+{% endschema %}

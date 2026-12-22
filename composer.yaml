@@ -1,0 +1,14 @@
+# 一套原主题，两个独立店铺。域名仅用于离线演示。
+version: 2
+project: storefront
+theme:
+  key: storefront
+  root: .
+  # 替换原版后运行 make source，确认列出的 JSON 可共享再更新摘要。
+  shared_data_sha256: 23f170bc04560bb7f6a0e0d8fcd1e9e8db8ddc68dc37bb33f8830483aadfc89a
+source: theme
+stores:
+  alpha:
+    domain: example.myshopify.com
+  beta:
+    domain: example.myshopify.com

@@ -1,0 +1,15 @@
+{
+  "type": "header",
+  "name": "Masthead",
+  "sections": {
+    "masthead": {
+      "type": "header",
+      "settings": {
+        "note": "纸品工作室 · 乙店"
+      }
+    }
+  },
+  "order": [
+    "masthead"
+  ]
+}

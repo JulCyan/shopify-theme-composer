@@ -1,0 +1,24 @@
+<div class="frame sheet">
+  <h1>{{ 'navigation.cart' | t }}</h1>
+  {% if cart.empty? %}
+    <p>{{ 'cart.empty' | t }}</p>
+    <a href="{{ routes.all_products_collection_url }}">{{ 'navigation.catalog' | t }}</a>
+  {% else %}
+    <form action="{{ routes.cart_url }}" method="post">
+      {% for line in cart.items %}
+        <div class="line row">
+          <a href="{{ line.url }}">{{ line.title | escape }}</a>
+          <input aria-label="{{ 'cart.quantity' | t: title: line.title | escape }}"
+            name="updates[]" value="{{ line.quantity }}" type="number" min="0">
+          <span>{{ line.final_line_price | money }}</span>
+        </div>
+      {% endfor %}
+      <p>{{ 'cart.total' | t }} · {{ cart.total_price | money_with_currency }}</p>
+      <button type="submit" name="update">{{ 'cart.update' | t }}</button>
+      <button type="submit" name="checkout">{{ 'cart.checkout' | t }}</button>
+    </form>
+  {% endif %}
+</div>
+{% schema %}
+{ "name": "Shopping bag", "settings": [] }
+{% endschema %}

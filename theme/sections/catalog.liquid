@@ -1,0 +1,24 @@
+<div class="frame sheet">
+  <h1>{{ collection.title | escape }}</h1>
+  {% paginate collection.products by 12 %}
+    <div class="catalog">
+      {% for item in collection.products %}
+        <a href="{{ item.url }}" class="card">
+          {% if item.featured_image %}
+            {{ item.featured_image | image_url: width: 800 | image_tag: loading: 'lazy', widths: '300, 500, 800' }}
+          {% else %}
+            {{ 'product-1' | placeholder_svg_tag }}
+          {% endif %}
+          <span>{{ item.title | escape }}</span>
+          <span>{{ item.price | money }}</span>
+        </a>
+      {% else %}
+        <p>{{ 'products.empty' | t }}</p>
+      {% endfor %}
+    </div>
+    {% if paginate.pages > 1 %}{{ paginate | default_pagination }}{% endif %}
+  {% endpaginate %}
+</div>
+{% schema %}
+{ "name": "Catalog", "settings": [] }
+{% endschema %}

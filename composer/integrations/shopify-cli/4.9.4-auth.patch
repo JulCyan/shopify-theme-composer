@@ -1,0 +1,1534 @@
+diff --git a/packages/cli-kit/package.json b/packages/cli-kit/package.json
+index aa0ba57..bccd85f 100644
+--- a/packages/cli-kit/package.json
++++ b/packages/cli-kit/package.json
+@@ -1,6 +1,6 @@
+ {
+   "name": "@shopify/cli-kit",
+-  "version": "4.9.4",
++  "version": "0.0.0-composer-auth.1-source.4.9.4",
+   "packageManager": "pnpm@10.11.1",
+   "private": false,
+   "description": "A set of utilities, interfaces, and models that are common across all the platform features",
+@@ -147,6 +147,7 @@
+     "node-fetch": "3.3.2",
+     "open": "8.4.2",
+     "pathe": "1.1.2",
++    "proper-lockfile": "4.1.2",
+     "react": "19.2.4",
+     "semver": "7.8.4",
+     "react-dom": "19.2.4",
+@@ -163,6 +164,7 @@
+     "@types/fs-extra": "9.0.13",
+     "@types/gradient-string": "^1.1.2",
+     "@types/lodash": "4.17.24",
++    "@types/proper-lockfile": "4.1.4",
+     "@types/react": "^19.0.0",
+     "@types/react-dom": "^19.0.0",
+     "@types/semver": "^7.5.2",
+diff --git a/packages/cli-kit/src/private/node/conf-store.ts b/packages/cli-kit/src/private/node/conf-store.ts
+index 72b583f..b54d713 100644
+--- a/packages/cli-kit/src/private/node/conf-store.ts
++++ b/packages/cli-kit/src/private/node/conf-store.ts
+@@ -2,6 +2,7 @@ import {isLocalEnvironment} from './context/service.js'
+ import {isUnitTest} from '../../public/node/context/local.js'
+ import {LocalStorage} from '../../public/node/local-storage.js'
+ import {outputContent, outputDebug} from '../../public/node/output.js'
++import envPaths from 'env-paths'
+
+ interface CacheValue<T> {
+   value: T
+@@ -47,6 +48,17 @@ function cliKitStore() {
+   return _instance
+ }
+
++/**
++ * Returns the configuration directory used to coordinate session-store updates across CLI processes.
++ *
++ * @returns The CLI Kit configuration directory.
++ */
++export function getSessionStoreLockPath(): string {
++  const projectName = `shopify-cli-kit${isUnitTest() ? '-test' : ''}`
++  cliKitStore()
++  return envPaths(projectName, {suffix: 'nodejs'}).config
++}
++
+ function sessionStoreKey(): 'devSessionStore' | 'sessionStore' {
+   return isLocalEnvironment() ? 'devSessionStore' : 'sessionStore'
+ }
+diff --git a/packages/cli-kit/src/private/node/session.test.ts b/packages/cli-kit/src/private/node/session.test.ts
+index d781fff..b700429 100644
+--- a/packages/cli-kit/src/private/node/session.test.ts
++++ b/packages/cli-kit/src/private/node/session.test.ts
+@@ -13,9 +13,18 @@ import {
+   exchangeCustomPartnerToken,
+   refreshAccessToken,
+   InvalidGrantError,
++  InvalidRequestError,
+ } from './session/exchange.js'
+ import {allDefaultScopes} from './session/scopes.js'
+-import {store as storeSessions, fetch as fetchSessions, remove as secureRemove} from './session/store.js'
++import {
++  store as storeAllSessions,
++  storeSession as storeSessions,
++  fetch as fetchSessions,
++  remove as secureRemove,
++  removeSession as removeFailedSession,
++  withSessionStoreLock,
++  type LockedSessionStore,
++} from './session/store.js'
+ import {ApplicationToken, IdentityToken, Sessions} from './session/schema.js'
+ import {validateSession} from './session/validate.js'
+ import {applicationId} from './session/identity.js'
+@@ -132,6 +141,18 @@ beforeEach(() => {
+   })
+   vi.mocked(partnersRequest).mockResolvedValue(undefined)
+   vi.mocked(allDefaultScopes).mockImplementation((scopes) => scopes ?? [])
++  vi.mocked(withSessionStoreLock).mockImplementation(async (operation) => {
++    const store: LockedSessionStore = {
++      fetch: () => fetchSessions(),
++      store: (sessions) => storeAllSessions(sessions),
++      storeSession: (fqdn, id, session) => storeSessions(fqdn, id, session),
++      getCurrentSessionId,
++      setCurrentSessionId,
++      remove: () => secureRemove(),
++      removeSession: (fqdn, id, session) => removeFailedSession(fqdn, id, session),
++    }
++    return operation(store)
++  })
+   setLastSeenUserIdAfterAuth(undefined as any)
+   setLastSeenAuthMethod('none')
+   setCommandSessionId(undefined)
+@@ -170,8 +191,8 @@ describe('ensureAuthenticated when previous session is invalid', () => {
+     expect(got).toEqual(validTokens)
+
+     // Verify the session was stored with email as alias
+-    const storedSession = vi.mocked(storeSessions).mock.calls[0]![0]
+-    expect(storedSession[fqdn]![userId]!.identity.alias).toBe('user@example.com')
++    const storedSession = vi.mocked(storeSessions).mock.calls[0]![2]
++    expect(storedSession.identity.alias).toBe('user@example.com')
+
+     // The userID is cached in memory and the secureStore is not accessed again
+     await expect(getLastSeenUserIdAfterAuth()).resolves.toBe('1234-5678')
+@@ -179,7 +200,7 @@ describe('ensureAuthenticated when previous session is invalid', () => {
+     expect(fetchSessions).toHaveBeenCalledOnce()
+   })
+
+-  test('throws an error and logs out if there is no session and prompting is disabled,', async () => {
++  test('throws an error if there is no session and prompting is disabled', async () => {
+     // Given
+     vi.mocked(validateSession).mockResolvedValueOnce('needs_full_auth')
+     vi.mocked(fetchSessions).mockResolvedValue(undefined)
+@@ -191,7 +212,7 @@ describe('ensureAuthenticated when previous session is invalid', () => {
+
+ The CLI is currently unable to prompt for reauthentication.`,
+     )
+-    expect(secureRemove).toHaveBeenCalled()
++    expect(secureRemove).not.toHaveBeenCalled()
+
+     // Then
+     await expect(getLastSeenAuthMethod()).resolves.toEqual('none')
+@@ -223,7 +244,7 @@ The CLI is currently unable to prompt for reauthentication.`,
+     // Then
+     expect(exchangeAccessForApplicationTokens).toBeCalled()
+     expect(refreshAccessToken).not.toBeCalled()
+-    expect(storeSessions).toBeCalledWith(expectedSessions)
++    expect(storeSessions).toBeCalledWith(fqdn, userId, expectedSessions[fqdn][userId])
+     expect(got).toEqual(validTokens)
+     await expect(getLastSeenUserIdAfterAuth()).resolves.toBe('1234-5678')
+     await expect(getLastSeenAuthMethod()).resolves.toEqual('device_auth')
+@@ -244,8 +265,8 @@ The CLI is currently unable to prompt for reauthentication.`,
+     expect(businessPlatformRequest).toHaveBeenCalled()
+     expect(storeSessions).toHaveBeenCalledOnce()
+
+-    const storedSession = vi.mocked(storeSessions).mock.calls[0]![0]
+-    expect(storedSession[fqdn]![userId]!.identity.alias).toBe(userId)
++    const storedSession = vi.mocked(storeSessions).mock.calls[0]![2]
++    expect(storedSession.identity.alias).toBe(userId)
+
+     expect(got).toEqual(validTokens)
+   })
+@@ -268,8 +289,8 @@ The CLI is currently unable to prompt for reauthentication.`,
+     expect(businessPlatformRequest).not.toHaveBeenCalled()
+
+     // Verify the session was stored with userId as alias (fallback)
+-    const storedSession = vi.mocked(storeSessions).mock.calls[0]![0]
+-    expect(storedSession[fqdn]![userId]!.identity.alias).toBe(userId)
++    const storedSession = vi.mocked(storeSessions).mock.calls[0]![2]
++    expect(storedSession.identity.alias).toBe(userId)
+   })
+
+   test('executes complete auth flow if requesting additional scopes', async () => {
+@@ -287,8 +308,8 @@ The CLI is currently unable to prompt for reauthentication.`,
+     expect(storeSessions).toHaveBeenCalledOnce()
+
+     // Verify the session was stored with email as alias
+-    const storedSession = vi.mocked(storeSessions).mock.calls[0]![0]
+-    expect(storedSession[fqdn]![userId]!.identity.alias).toBe('user@example.com')
++    const storedSession = vi.mocked(storeSessions).mock.calls[0]![2]
++    expect(storedSession.identity.alias).toBe('user@example.com')
+
+     expect(got).toEqual(validTokens)
+     await expect(getLastSeenUserIdAfterAuth()).resolves.toBe('1234-5678')
+@@ -374,11 +395,11 @@ describe('when existing session is valid', () => {
+     // Then
+     expect(refreshAccessToken).toBeCalled()
+     expect(exchangeAccessForApplicationTokens).toBeCalled()
+-    expect(storeSessions).toBeCalledWith(validSessions)
++    expect(storeSessions).toBeCalledWith(fqdn, userId, validSessions[fqdn]![userId])
+     expect(got).toEqual(validTokens)
+     await expect(getLastSeenUserIdAfterAuth()).resolves.toBe('1234-5678')
+     await expect(getLastSeenAuthMethod()).resolves.toEqual('device_auth')
+-    expect(fetchSessions).toHaveBeenCalledOnce()
++    expect(fetchSessions).toHaveBeenCalledTimes(2)
+   })
+
+   test('refreshes the command selected session without changing the current session ID', async () => {
+@@ -402,10 +423,81 @@ describe('when existing session is valid', () => {
+
+     // Then
+     expect(refreshAccessToken).toHaveBeenCalled()
+-    expect(storeSessions).toHaveBeenCalledWith(sessions)
++    expect(storeSessions).toHaveBeenCalledWith(fqdn, selectedUserId, sessions[fqdn]![selectedUserId])
+     expect(setCurrentSessionId).not.toHaveBeenCalled()
+     expect(got).toEqual({...validTokens, userId: selectedUserId})
+   })
++  test('preserves an account selection made while refreshing another session', async () => {
++    // Given
++    const otherUserId = 'other-user-id'
++    const sessions: Sessions = {
++      [fqdn]: {
++        ...validSessions[fqdn],
++        [otherUserId]: {
++          identity: {...validIdentityToken, userId: otherUserId},
++          applications: appTokens,
++        },
++      },
++    }
++    vi.mocked(getCurrentSessionId).mockReturnValue(userId)
++    vi.mocked(validateSession).mockResolvedValueOnce('needs_refresh')
++    vi.mocked(fetchSessions).mockResolvedValue(sessions)
++
++    let lockCalls = 0
++    vi.mocked(withSessionStoreLock).mockImplementation(async (operation) => {
++      const store: LockedSessionStore = {
++        fetch: () => fetchSessions(),
++        store: (allSessions) => storeAllSessions(allSessions),
++        storeSession: (fqdn, id, session) => storeSessions(fqdn, id, session),
++        getCurrentSessionId,
++        setCurrentSessionId,
++        remove: () => secureRemove(),
++        removeSession: (fqdn, id, session) => removeFailedSession(fqdn, id, session),
++      }
++      const result = await operation(store)
++      if (++lockCalls === 1) vi.mocked(getCurrentSessionId).mockReturnValue(otherUserId)
++      return result
++    })
++
++    // When
++    await ensureAuthenticated(defaultApplications)
++
++    // Then
++    expect(setCurrentSessionId).not.toHaveBeenCalled()
++    expect(getCurrentSessionId()).toBe(otherUserId)
++  })
++
++  test('uses a session refreshed by another process instead of refreshing a stale copy', async () => {
++    // Given
++    const latestSession = {
++      ...validSessions[fqdn]![userId]!,
++      identity: {
++        ...validIdentityToken,
++        accessToken: 'refreshed_identity_token',
++        refreshToken: 'rotated_refresh_token',
++        expiresAt: new Date(Date.now() + 60_000),
++      },
++      applications: {
++        ...appTokens,
++        'mystore.myshopify.com-admin': {
++          ...appTokens['mystore.myshopify.com-admin']!,
++          accessToken: 'refreshed_admin_token',
++        },
++      },
++    }
++    vi.mocked(validateSession).mockResolvedValueOnce('needs_refresh').mockResolvedValueOnce('ok')
++    vi.mocked(fetchSessions)
++      .mockResolvedValueOnce(validSessions)
++      .mockResolvedValueOnce({[fqdn]: {[userId]: latestSession}})
++
++    // When
++    const got = await ensureAuthenticated(defaultApplications)
++
++    // Then
++    expect(refreshAccessToken).not.toHaveBeenCalled()
++    expect(storeSessions).not.toHaveBeenCalled()
++    expect(got.admin?.token).toBe('refreshed_admin_token')
++  })
+ })
+
+ describe('when existing session is expired', () => {
+@@ -420,11 +512,11 @@ describe('when existing session is expired', () => {
+     // Then
+     expect(refreshAccessToken).toBeCalled()
+     expect(exchangeAccessForApplicationTokens).toBeCalled()
+-    expect(storeSessions).toBeCalledWith(validSessions)
++    expect(storeSessions).toBeCalledWith(fqdn, userId, validSessions[fqdn]![userId])
+     expect(got).toEqual(validTokens)
+     await expect(getLastSeenUserIdAfterAuth()).resolves.toBe('1234-5678')
+     await expect(getLastSeenAuthMethod()).resolves.toEqual('device_auth')
+-    expect(fetchSessions).toHaveBeenCalledOnce()
++    expect(fetchSessions).toHaveBeenCalledTimes(2)
+   })
+
+   test('attempts to refresh the token and executes a complete flow if identity returns an invalid grant error', async () => {
+@@ -445,13 +537,77 @@ describe('when existing session is expired', () => {
+     expect(storeSessions).toHaveBeenCalledOnce()
+
+     // Verify the session was stored with email as alias
+-    const storedSession = vi.mocked(storeSessions).mock.calls[0]![0]
+-    expect(storedSession[fqdn]![userId]!.identity.alias).toBe('user@example.com')
++    const storedSession = vi.mocked(storeSessions).mock.calls[0]![2]
++    expect(storedSession.identity.alias).toBe('user@example.com')
+
+     expect(got).toEqual(validTokens)
+     await expect(getLastSeenUserIdAfterAuth()).resolves.toBe('1234-5678')
+     await expect(getLastSeenAuthMethod()).resolves.toEqual('device_auth')
+-    expect(fetchSessions).toHaveBeenCalledOnce()
++    expect(fetchSessions).toHaveBeenCalledTimes(2)
++  })
++  test('does not remove other sessions when a non-interactive refresh fails', async () => {
++    // Given
++    const otherUserId = 'another-user'
++    const sessions: Sessions = {
++      [fqdn]: {
++        ...validSessions[fqdn],
++        [otherUserId]: {
++          identity: {...validIdentityToken, userId: otherUserId},
++          applications: appTokens,
++        },
++      },
++      'another.fqdn.com': validSessions[fqdn]!,
++    }
++
++    vi.mocked(validateSession).mockResolvedValueOnce('needs_refresh')
++    vi.mocked(fetchSessions).mockResolvedValue(sessions)
++    vi.mocked(refreshAccessToken).mockRejectedValueOnce(new InvalidGrantError())
++
++    // When
++    await expect(ensureAuthenticated(defaultApplications, process.env, {noPrompt: true})).rejects.toThrow(
++      `The currently available CLI credentials are invalid.
++
++The CLI is currently unable to prompt for reauthentication.`,
++    )
++
++    // Then
++    expect(secureRemove).not.toHaveBeenCalled()
++    expect(removeFailedSession).toHaveBeenCalledWith(fqdn, userId, validSessions[fqdn]![userId])
++  })
++
++  test('keeps stored sessions and does not prompt when refreshing fails with an ordinary network error', async () => {
++    // Given
++    const networkError = new Error('synthetic connection reset')
++    vi.mocked(validateSession).mockResolvedValueOnce('needs_refresh')
++    vi.mocked(fetchSessions).mockResolvedValue(validSessions)
++    vi.mocked(refreshAccessToken).mockRejectedValueOnce(networkError)
++
++    // When
++    await expect(ensureAuthenticated(defaultApplications, process.env, {noPrompt: true})).rejects.toBe(networkError)
++
++    // Then
++    expect(secureRemove).not.toHaveBeenCalled()
++    expect(removeFailedSession).not.toHaveBeenCalled()
++    expect(storeSessions).not.toHaveBeenCalled()
++    expect(requestDeviceAuthorization).not.toHaveBeenCalled()
++    expect(setCurrentSessionId).not.toHaveBeenCalled()
++  })
++
++  test('clears only the invalid session when token exchange returns an invalid request', async () => {
++    // Given
++    vi.mocked(validateSession).mockResolvedValueOnce('needs_refresh')
++    vi.mocked(fetchSessions).mockResolvedValue(validSessions)
++    vi.mocked(refreshAccessToken).mockRejectedValueOnce(new InvalidRequestError())
++
++    // When
++    await expect(ensureAuthenticated(defaultApplications)).rejects.toMatchObject({
++      message: '\nError validating auth session',
++      tryMessage: "We've cleared the current session, please try again",
++    })
++
++    // Then
++    expect(secureRemove).not.toHaveBeenCalled()
++    expect(removeFailedSession).toHaveBeenCalledWith(fqdn, userId, validSessions[fqdn]![userId])
+   })
+ })
+
+@@ -685,8 +841,8 @@ describe('ensureAuthenticated email fetch functionality', () => {
+     const got = await ensureAuthenticated(defaultApplications)
+
+     // Then
+-    const storedSession = vi.mocked(storeSessions).mock.calls[0]![0]
+-    expect(storedSession[fqdn]![userId]!.identity.alias).toBe('work@example.com')
++    const storedSession = vi.mocked(storeSessions).mock.calls[0]![2]
++    expect(storedSession.identity.alias).toBe('work@example.com')
+     expect(got).toEqual(validTokens)
+   })
+
+@@ -699,7 +855,7 @@ describe('ensureAuthenticated email fetch functionality', () => {
+     const got = await ensureAuthenticated(defaultApplications)
+
+     // Then
+-    expect(storeSessions).toBeCalledWith(validSessions)
++    expect(storeSessions).toBeCalledWith(fqdn, userId, validSessions[fqdn]![userId])
+     expect(got).toEqual(validTokens)
+   })
+
+@@ -721,8 +877,8 @@ describe('ensureAuthenticated email fetch functionality', () => {
+
+     // Then
+     expect(businessPlatformRequest).not.toHaveBeenCalled()
+-    const storedSession = vi.mocked(storeSessions).mock.calls[0]![0]
+-    expect(storedSession[fqdn]![userId]!.identity.alias).toBe('user@example.com')
++    const storedSession = vi.mocked(storeSessions).mock.calls[0]![2]
++    expect(storedSession.identity.alias).toBe('user@example.com')
+     expect(got).toEqual(validTokens)
+   })
+
+@@ -742,8 +898,8 @@ describe('ensureAuthenticated email fetch functionality', () => {
+     const got = await ensureAuthenticated(defaultApplications)
+
+     // Then
+-    const storedSession = vi.mocked(storeSessions).mock.calls[0]![0]
+-    expect(storedSession[fqdn]![userId]!.identity.alias).toBe('fallback@example.com')
++    const storedSession = vi.mocked(storeSessions).mock.calls[0]![2]
++    expect(storedSession.identity.alias).toBe('fallback@example.com')
+     expect(got).toEqual(validTokens)
+   })
+
+@@ -767,8 +923,8 @@ describe('ensureAuthenticated email fetch functionality', () => {
+     const got = await ensureAuthenticated(defaultApplications)
+
+     // Then
+-    const storedSession = vi.mocked(storeSessions).mock.calls[0]![0]
+-    expect(storedSession[fqdn]![userId]!.identity.alias).toBe('my-custom-alias')
++    const storedSession = vi.mocked(storeSessions).mock.calls[0]![2]
++    expect(storedSession.identity.alias).toBe('my-custom-alias')
+     expect(got).toEqual(validTokens)
+   })
+
+@@ -786,8 +942,8 @@ describe('ensureAuthenticated email fetch functionality', () => {
+     const got = await ensureAuthenticated(defaultApplications)
+
+     // Then
+-    const storedSession = vi.mocked(storeSessions).mock.calls[0]![0]
+-    expect(storedSession[fqdn]![userId]!.identity.alias).toBe(userId)
++    const storedSession = vi.mocked(storeSessions).mock.calls[0]![2]
++    expect(storedSession.identity.alias).toBe(userId)
+     expect(got).toEqual(validTokens)
+   })
+ })
+diff --git a/packages/cli-kit/src/private/node/session.ts b/packages/cli-kit/src/private/node/session.ts
+index 3eb9f9e..71ffd6e 100644
+--- a/packages/cli-kit/src/private/node/session.ts
++++ b/packages/cli-kit/src/private/node/session.ts
+@@ -9,18 +9,18 @@ import {
+   InvalidGrantError,
+   InvalidRequestError,
+ } from './session/exchange.js'
+-import {IdentityToken, Session, Sessions} from './session/schema.js'
++import {IdentityToken, Session} from './session/schema.js'
+ import * as sessionStore from './session/store.js'
+ import {pollForDeviceAuthorization, requestDeviceAuthorization} from './session/device-authorization.js'
+ import {isThemeAccessSession} from './api/rest.js'
+-import {getCurrentSessionId, setCurrentSessionId} from './conf-store.js'
++import {getCurrentSessionId} from './conf-store.js'
+ import {UserEmailQueryString, UserEmailQuery} from './api/graphql/business-platform-destinations/user-email.js'
+ import {outputContent, outputToken, outputDebug, outputCompleted} from '../../public/node/output.js'
+ import {themeToken} from '../../public/node/context/local.js'
+ import {AbortError} from '../../public/node/error.js'
+ import {normalizeStoreFqdn, identityFqdn} from '../../public/node/context/fqdn.js'
+ import {getIdentityTokenInformation, getAppAutomationToken} from '../../public/node/environment.js'
+-import {AdminSession, logout} from '../../public/node/session.js'
++import {AdminSession} from '../../public/node/session.js'
+ import {nonRandomUUID} from '../../public/node/crypto.js'
+ import {isEmpty} from '../../public/common/object.js'
+ import {businessPlatformRequest} from '../../public/node/api/business-platform.js'
+@@ -215,7 +215,8 @@ export async function ensureAuthenticated(
+
+   const sessions = (await sessionStore.fetch()) ?? {}
+
+-  let currentSessionId = forceNewSession ? undefined : (commandSessionId ?? getCurrentSessionId())
++  const storedCurrentSessionId = commandSessionId ? undefined : getCurrentSessionId()
++  let currentSessionId = forceNewSession ? undefined : (commandSessionId ?? storedCurrentSessionId)
+   if (!currentSessionId && !commandSessionId) {
+     const userIds = Object.keys(sessions[fqdn] ?? {})
+     if (userIds.length > 0) currentSessionId = userIds[0]
+@@ -233,6 +234,8 @@ ${outputToken.json(applications)}
+   const validationResult = await validateSession(scopes, applications, currentSession)
+
+   let newSession = {}
++  let sessionWasRefreshed = false
++  let refreshedSession: Session | undefined
+
+   if (validationResult === 'needs_full_auth') {
+     await throwOnNoPrompt(noPrompt)
+@@ -240,32 +243,64 @@ ${outputToken.json(applications)}
+     newSession = await executeCompleteFlow(applications, currentSession?.identity.alias)
+   } else if (validationResult === 'needs_refresh' || forceRefresh) {
+     outputDebug(outputContent`The current session is valid but needs refresh. Refreshing...`)
+-    try {
+-      newSession = await refreshTokens(currentSession!, applications)
+-    } catch (error) {
+-      if (error instanceof InvalidGrantError) {
+-        await throwOnNoPrompt(noPrompt)
+-        newSession = await executeCompleteFlow(applications, currentSession?.identity.alias)
+-      } else if (error instanceof InvalidRequestError) {
+-        await sessionStore.remove()
+-        throw new AbortError('\nError validating auth session', "We've cleared the current session, please try again")
+-      } else {
++    const refreshResult = await sessionStore.withSessionStoreLock(async (store) => {
++      const latestSessions = (await store.fetch()) ?? {}
++      const latestSession = currentSessionId ? latestSessions[fqdn]?.[currentSessionId] : undefined
++      if (!latestSession) {
++        return {kind: 'reauthenticate' as const, alias: currentSession?.identity.alias}
++      }
++
++      if (!currentSession || !hasSameSessionCredentials(latestSession, currentSession)) {
++        const latestValidationResult = await validateSession(scopes, applications, latestSession)
++        if (latestValidationResult === 'needs_full_auth') {
++          return {kind: 'reauthenticate' as const, alias: latestSession.identity.alias}
++        }
++        if (latestValidationResult === 'ok' && !forceRefresh) {
++          return {kind: 'session' as const, session: latestSession, refreshed: false}
++        }
++      }
++
++      try {
++        const refreshedSession = {...latestSession, ...(await refreshTokens(latestSession, applications))}
++        await store.storeSession(fqdn, latestSession.identity.userId, refreshedSession)
++        return {kind: 'session' as const, session: refreshedSession, refreshed: true}
++      } catch (error) {
++        if (error instanceof InvalidGrantError) {
++          if (noPrompt) {
++            await store.removeSession(fqdn, latestSession.identity.userId, latestSession)
++            await throwOnNoPrompt(true)
++          }
++          return {kind: 'reauthenticate' as const, alias: latestSession.identity.alias}
++        }
++        if (error instanceof InvalidRequestError) {
++          await store.removeSession(fqdn, latestSession.identity.userId, latestSession)
++          throw new AbortError('\nError validating auth session', "We've cleared the current session, please try again")
++        }
+         throw error
+       }
++    })
++
++    if (refreshResult.kind === 'reauthenticate') {
++      await throwOnNoPrompt(noPrompt)
++      newSession = await executeCompleteFlow(applications, refreshResult.alias)
++    } else {
++      refreshedSession = refreshResult.session
++      sessionWasRefreshed = refreshResult.refreshed
+     }
+   }
+
+-  const completeSession = {...currentSession, ...newSession} as Session
++  const completeSession = {...(refreshedSession ?? currentSession), ...newSession} as Session
+   const newSessionId = completeSession.identity.userId
+-  const updatedSessions: Sessions = {
+-    ...sessions,
+-    [fqdn]: {...sessions[fqdn], [newSessionId]: completeSession},
+-  }
+-
+   // Save the new session info if it has changed
+   if (!isEmpty(newSession)) {
+-    await sessionStore.store(updatedSessions)
+-    if (!commandSessionId) setCurrentSessionId(newSessionId)
++    await sessionStore.withSessionStoreLock(async (store) => {
++      await store.storeSession(fqdn, newSessionId, completeSession)
++      if (!commandSessionId) store.setCurrentSessionId(newSessionId)
++    })
++  } else if (sessionWasRefreshed && !commandSessionId) {
++    await sessionStore.withSessionStoreLock(async (store) => {
++      if (store.getCurrentSessionId() === storedCurrentSessionId) store.setCurrentSessionId(newSessionId)
++    })
+   }
+
+   const tokens = await tokensFor(applications, completeSession)
+@@ -282,7 +317,6 @@ ${outputToken.json(applications)}
+
+ async function throwOnNoPrompt(noPrompt: boolean) {
+   if (!noPrompt) return
+-  await logout()
+   throw new AbortError(
+     `The currently available CLI credentials are invalid.
+
+@@ -291,6 +325,15 @@ The CLI is currently unable to prompt for reauthentication.`,
+   )
+ }
+
++function hasSameSessionCredentials(first: Session, second: Session): boolean {
++  return (
++    first.identity.userId === second.identity.userId &&
++    first.identity.accessToken === second.identity.accessToken &&
++    first.identity.refreshToken === second.identity.refreshToken &&
++    first.identity.expiresAt.getTime() === second.identity.expiresAt.getTime()
++  )
++}
++
+ /**
+  * Execute the full authentication flow.
+  *
+diff --git a/packages/cli-kit/src/private/node/session/store.test.ts b/packages/cli-kit/src/private/node/session/store.test.ts
+index 2d2ab6b..50b716b 100644
+--- a/packages/cli-kit/src/private/node/session/store.test.ts
++++ b/packages/cli-kit/src/private/node/session/store.test.ts
+@@ -1,12 +1,30 @@
+ import {Sessions} from './schema.js'
+-import {store, fetch, remove, getSessionAlias, setSessionAlias, findSessionByAlias} from './store.js'
+-import {getSessions, removeSessions, setSessions, removeCurrentSessionId} from '../conf-store.js'
++import {
++  store,
++  storeSession,
++  fetch,
++  remove,
++  removeSession,
++  getSessionAlias,
++  setSessionAlias,
++  findSessionByAlias,
++} from './store.js'
++import {
++  getCurrentSessionId,
++  getSessionStoreLockPath,
++  getSessions,
++  removeSessions,
++  setSessions,
++  removeCurrentSessionId,
++} from '../conf-store.js'
+ import {identityFqdn} from '../../../public/node/context/fqdn.js'
++import lockfile from 'proper-lockfile'
+
+ import {describe, expect, vi, test, beforeEach} from 'vitest'
+
+ vi.mock('../conf-store.js')
+ vi.mock('../../../public/node/context/fqdn.js')
++vi.mock('proper-lockfile')
+
+ const mockSessions: Sessions = {
+   'identity.fqdn.com': {
+@@ -37,6 +55,8 @@ const mockSessions: Sessions = {
+ describe('session store', () => {
+   beforeEach(() => {
+     vi.mocked(identityFqdn).mockResolvedValue('identity.fqdn.com')
++    vi.mocked(getSessionStoreLockPath).mockReturnValue('/tmp/shopify-cli-kit-test')
++    vi.mocked(lockfile.lock).mockResolvedValue(vi.fn())
+   })
+
+   describe('store', () => {
+@@ -49,6 +69,89 @@ describe('session store', () => {
+     })
+   })
+
++  describe('storeSession', () => {
++    test('updates one session while preserving the latest sessions for other accounts', async () => {
++      // Given
++      const otherFqdn = 'other.identity.com'
++      const latestSessions: Sessions = {
++        ...mockSessions,
++        [otherFqdn]: mockSessions['identity.fqdn.com']!,
++      }
++      vi.mocked(getSessions).mockReturnValue(JSON.stringify(latestSessions))
++      const updatedSession = {
++        ...mockSessions['identity.fqdn.com']!.user1!,
++        identity: {...mockSessions['identity.fqdn.com']!.user1!.identity, accessToken: 'updated-token'},
++      }
++
++      // When
++      await storeSession('identity.fqdn.com', 'user1', updatedSession)
++
++      // Then
++      const storedSessions = JSON.parse(vi.mocked(setSessions).mock.calls[0]![0]) as Sessions
++      expect(storedSessions['identity.fqdn.com']!.user1!.identity.accessToken).toBe('updated-token')
++      expect(storedSessions['identity.fqdn.com']!.user2).toEqual(
++        JSON.parse(JSON.stringify(mockSessions['identity.fqdn.com']!.user2)),
++      )
++      expect(storedSessions[otherFqdn]).toEqual(JSON.parse(JSON.stringify(latestSessions[otherFqdn])))
++    })
++  })
++
++  describe('removeSession', () => {
++    test('removes only the matching session and preserves other accounts', async () => {
++      // Given
++      const otherFqdn = 'other.identity.com'
++      vi.mocked(getSessions).mockReturnValue(
++        JSON.stringify({...mockSessions, [otherFqdn]: mockSessions['identity.fqdn.com']}),
++      )
++
++      // When
++      const removed = await removeSession('identity.fqdn.com', 'user1', mockSessions['identity.fqdn.com']!.user1)
++
++      // Then
++      expect(removed).toBe(true)
++      const storedSessions = JSON.parse(vi.mocked(setSessions).mock.calls[0]![0]) as Sessions
++      expect(storedSessions['identity.fqdn.com']!.user1).toBeUndefined()
++      expect(storedSessions['identity.fqdn.com']!.user2).toEqual(
++        JSON.parse(JSON.stringify(mockSessions['identity.fqdn.com']!.user2)),
++      )
++      expect(storedSessions[otherFqdn]).toEqual(JSON.parse(JSON.stringify(mockSessions['identity.fqdn.com'])))
++    })
++
++    test('clears the current session id when removing that session', async () => {
++      // Given
++      vi.mocked(getSessions).mockReturnValue(JSON.stringify(mockSessions))
++      vi.mocked(getCurrentSessionId).mockReturnValue('user1')
++
++      // When
++      await removeSession('identity.fqdn.com', 'user1', mockSessions['identity.fqdn.com']!.user1)
++
++      // Then
++      expect(removeCurrentSessionId).toHaveBeenCalledOnce()
++    })
++
++    test('keeps a session that another process has already refreshed', async () => {
++      // Given
++      const refreshedSessions: Sessions = {
++        ...mockSessions,
++        'identity.fqdn.com': {
++          ...mockSessions['identity.fqdn.com'],
++          user1: {
++            ...mockSessions['identity.fqdn.com']!.user1!,
++            identity: {...mockSessions['identity.fqdn.com']!.user1!.identity, refreshToken: 'rotated-token'},
++          },
++        },
++      }
++      vi.mocked(getSessions).mockReturnValue(JSON.stringify(refreshedSessions))
++
++      // When
++      const removed = await removeSession('identity.fqdn.com', 'user1', mockSessions['identity.fqdn.com']!.user1)
++
++      // Then
++      expect(removed).toBe(false)
++      expect(setSessions).not.toHaveBeenCalled()
++    })
++  })
++
+   describe('fetch', () => {
+     test('returns undefined when no sessions exist', async () => {
+       // Given
+diff --git a/packages/cli-kit/src/private/node/session/store.ts b/packages/cli-kit/src/private/node/session/store.ts
+index 8690243..8032f36 100644
+--- a/packages/cli-kit/src/private/node/session/store.ts
++++ b/packages/cli-kit/src/private/node/session/store.ts
+@@ -1,15 +1,80 @@
+ import {SessionsSchema} from './schema.js'
+-import {getSessions, removeCurrentSessionId, removeSessions, setSessions} from '../conf-store.js'
++import {
++  getSessionStoreLockPath,
++  getCurrentSessionId,
++  getSessions,
++  removeCurrentSessionId,
++  removeSessions,
++  setCurrentSessionId,
++  setSessions,
++} from '../conf-store.js'
+ import {identityFqdn} from '../../../public/node/context/fqdn.js'
++import lockfile from 'proper-lockfile'
+ import type {Session, Sessions} from './schema.js'
+
++const SESSION_STORE_LOCK_RETRIES = {
++  retries: 360,
++  factor: 1.2,
++  minTimeout: 25,
++  maxTimeout: 500,
++}
++
++export interface LockedSessionStore {
++  fetch(): Promise<Sessions | undefined>
++  store(sessions: Sessions): Promise<void>
++  storeSession(fqdn: string, userId: string, session: Session): Promise<void>
++  getCurrentSessionId(): string | undefined
++  setCurrentSessionId(sessionId: string): void
++  remove(): Promise<void>
++  removeSession(fqdn: string, userId: string, expectedSession?: Session): Promise<boolean>
++}
++
++/**
++ * Runs a session-store operation while holding a lock shared by all CLI processes.
++ *
++ * @param operation - The operation to run while the store is locked.
++ * @param lockPath - The lock target. This parameter is exposed for isolated tests.
++ * @returns The operation result.
++ */
++export async function withSessionStoreLock<T>(
++  operation: (store: LockedSessionStore) => Promise<T>,
++  lockPath = getSessionStoreLockPath(),
++): Promise<T> {
++  // Refreshes hold this lock while auth and application-token requests use their own timeout and retry budgets.
++  const release = await lockfile.lock(lockPath, {retries: SESSION_STORE_LOCK_RETRIES})
++
++  let result: T
++  try {
++    result = await operation({
++      fetch: fetchUnlocked,
++      store: storeUnlocked,
++      storeSession: storeSessionUnlocked,
++      getCurrentSessionId,
++      setCurrentSessionId,
++      remove: removeUnlocked,
++      removeSession: removeSessionUnlocked,
++    })
++  } catch (error) {
++    try {
++      await release()
++      // Preserve the operation error if releasing the lock also fails.
++      // eslint-disable-next-line no-catch-all/no-catch-all
++    } catch {
++      // The operation error is more useful to the caller than a cleanup error.
++    }
++    throw error
++  }
++
++  await release()
++  return result
++}
++
+ /**
+  * Serializes the session as a JSON and stores it in the system.
+  * @param session - the session to store.
+  */
+ export async function store(sessions: Sessions) {
+-  const jsonSessions = JSON.stringify(sessions)
+-  setSessions(jsonSessions)
++  await withSessionStoreLock((store) => store.store(sessions))
+ }
+
+ /**
+@@ -18,6 +83,38 @@ export async function store(sessions: Sessions) {
+  * @returns Returns a promise that resolves with the sessions object if it exists and is valid.
+  */
+ export async function fetch(): Promise<Sessions | undefined> {
++  return withSessionStoreLock((store) => store.fetch())
++}
++
++/**
++ * Stores one session without replacing sessions saved by another CLI process.
++ *
++ * @param fqdn - The identity service hostname for the session.
++ * @param userId - The user ID for the session.
++ * @param session - The session to store.
++ */
++export async function storeSession(fqdn: string, userId: string, session: Session): Promise<void> {
++  await withSessionStoreLock((store) => store.storeSession(fqdn, userId, session))
++}
++
++/**
++ * Removes a session without affecting other users or identity services.
++ *
++ * @param fqdn - The identity service hostname for the session.
++ * @param userId - The user ID for the session.
++ * @param expectedSession - If provided, remove only if the stored credentials still match.
++ * @returns Whether the session was removed.
++ */
++export async function removeSession(fqdn: string, userId: string, expectedSession?: Session): Promise<boolean> {
++  return withSessionStoreLock((store) => store.removeSession(fqdn, userId, expectedSession))
++}
++
++async function storeUnlocked(sessions: Sessions): Promise<void> {
++  const jsonSessions = JSON.stringify(sessions)
++  setSessions(jsonSessions)
++}
++
++async function fetchUnlocked(): Promise<Sessions | undefined> {
+   const content = getSessions()
+
+   if (!content) {
+@@ -29,7 +126,7 @@ export async function fetch(): Promise<Sessions | undefined> {
+     contentJson = JSON.parse(content)
+   } catch (error) {
+     if (!(error instanceof SyntaxError)) throw error
+-    await remove()
++    await removeUnlocked()
+     return undefined
+   }
+
+@@ -37,17 +134,66 @@ export async function fetch(): Promise<Sessions | undefined> {
+   if (parsedSessions.success) {
+     return parsedSessions.data
+   } else {
+-    await remove()
++    await removeUnlocked()
+     return undefined
+   }
+ }
+
++async function storeSessionUnlocked(fqdn: string, userId: string, session: Session): Promise<void> {
++  const sessions = (await fetchUnlocked()) ?? {}
++  await storeUnlocked({
++    ...sessions,
++    [fqdn]: {...sessions[fqdn], [userId]: session},
++  })
++}
++
++async function removeSessionUnlocked(fqdn: string, userId: string, expectedSession?: Session): Promise<boolean> {
++  const sessions = await fetchUnlocked()
++  const currentSession = sessions?.[fqdn]?.[userId]
++  if (!sessions || !currentSession || (expectedSession && !sameSessionCredentials(currentSession, expectedSession))) {
++    return false
++  }
++
++  const remainingFqdnSessions = Object.fromEntries(
++    Object.entries(sessions[fqdn]!).filter(([sessionId]) => sessionId !== userId),
++  )
++  const updatedSessions = {...sessions}
++  if (Object.keys(remainingFqdnSessions).length === 0) {
++    const remainingSessions = Object.fromEntries(
++      Object.entries(sessions).filter(([sessionFqdn]) => sessionFqdn !== fqdn),
++    )
++    await storeUnlocked(remainingSessions)
++  } else {
++    updatedSessions[fqdn] = remainingFqdnSessions
++    await storeUnlocked(updatedSessions)
++  }
++
++  if (getCurrentSessionId() === userId) {
++    removeCurrentSessionId()
++  }
++
++  return true
++}
++
++function sameSessionCredentials(first: Session, second: Session): boolean {
++  return (
++    first.identity.userId === second.identity.userId &&
++    first.identity.accessToken === second.identity.accessToken &&
++    first.identity.refreshToken === second.identity.refreshToken &&
++    first.identity.expiresAt.getTime() === second.identity.expiresAt.getTime()
++  )
++}
++
++async function removeUnlocked(): Promise<void> {
++  removeSessions()
++  removeCurrentSessionId()
++}
++
+ /**
+  * Removes a session from the system.
+  */
+ export async function remove() {
+-  removeSessions()
+-  removeCurrentSessionId()
++  await withSessionStoreLock((store) => store.remove())
+ }
+
+ /**
+@@ -72,15 +218,17 @@ export async function getSessionAlias(userId: string): Promise<string | undefine
+  * @param alias - The new alias to set.
+  */
+ export async function setSessionAlias(userId: string, alias: string): Promise<void> {
+-  const sessions = await fetch()
+-  if (!sessions) return
++  await withSessionStoreLock(async (store) => {
++    const sessions = await store.fetch()
++    if (!sessions) return
+
+-  const fqdn = await identityFqdn()
+-  const session: Session | undefined = sessions[fqdn]?.[userId]
+-  if (!session) return
++    const fqdn = await identityFqdn()
++    const session: Session | undefined = sessions[fqdn]?.[userId]
++    if (!session) return
+
+-  session.identity.alias = alias
+-  await store(sessions)
++    session.identity.alias = alias
++    await store.store(sessions)
++  })
+ }
+
+ /**
+diff --git a/packages/cli-kit/src/public/common/version.ts b/packages/cli-kit/src/public/common/version.ts
+index a395621..57bb16c 100644
+--- a/packages/cli-kit/src/public/common/version.ts
++++ b/packages/cli-kit/src/public/common/version.ts
+@@ -1 +1 @@
+-export const CLI_KIT_VERSION = '4.9.4'
++export const CLI_KIT_VERSION = '0.0.0-composer-auth.1-source.4.9.4'
+diff --git a/packages/cli-kit/src/public/node/session-prompt.test.ts b/packages/cli-kit/src/public/node/session-prompt.test.ts
+index afd1d72..8e61d0b 100644
+--- a/packages/cli-kit/src/public/node/session-prompt.test.ts
++++ b/packages/cli-kit/src/public/node/session-prompt.test.ts
+@@ -7,6 +7,7 @@ import * as sessionStore from '../../private/node/session/store.js'
+ import {Sessions} from '../../private/node/session/schema.js'
+
+ import {describe, expect, vi, test, beforeEach} from 'vitest'
++import type {LockedSessionStore} from '../../private/node/session/store.js'
+
+ vi.mock('./ui.js')
+ vi.mock('./session.js')
+@@ -46,6 +47,9 @@ describe('promptSessionSelect', () => {
+     vi.mocked(ensureAuthenticatedUser).mockResolvedValue({userId: 'new-user-id'})
+     vi.mocked(sessionStore.getSessionAlias).mockResolvedValue('new-alias')
+     vi.mocked(sessionStore.findSessionByAlias).mockResolvedValue(undefined)
++    vi.mocked(sessionStore.withSessionStoreLock).mockImplementation(async (operation) =>
++      operation({setCurrentSessionId} as LockedSessionStore),
++    )
+   })
+
+   test('prompts user to create new session when no existing sessions', async () => {
+diff --git a/packages/cli-kit/src/public/node/session-prompt.ts b/packages/cli-kit/src/public/node/session-prompt.ts
+index 278be66..59a4ba3 100644
+--- a/packages/cli-kit/src/public/node/session-prompt.ts
++++ b/packages/cli-kit/src/public/node/session-prompt.ts
+@@ -2,7 +2,6 @@ import {renderSelectPrompt, renderTextPrompt} from './ui.js'
+ import {ensureAuthenticatedUser} from './session.js'
+ import {identityFqdn} from './context/fqdn.js'
+ import * as sessionStore from '../../private/node/session/store.js'
+-import {setCurrentSessionId} from '../../private/node/conf-store.js'
+ import type {Sessions} from '../../private/node/session/schema.js'
+
+ const NEW_LOGIN_VALUE = 'NEW_LOGIN'
+@@ -93,7 +92,7 @@ export async function promptSessionSelect(alias?: string): Promise<string> {
+   if (alias) {
+     const userId = await sessionStore.findSessionByAlias(alias)
+     if (userId) {
+-      setCurrentSessionId(userId)
++      await sessionStore.withSessionStoreLock(async (store) => store.setCurrentSessionId(userId))
+       return alias
+     }
+   }
+@@ -110,6 +109,6 @@ export async function promptSessionSelect(alias?: string): Promise<string> {
+     return handleNewLogin()
+   }
+
+-  setCurrentSessionId(selectedValue)
++  await sessionStore.withSessionStoreLock(async (store) => store.setCurrentSessionId(selectedValue))
+   return choices.find((choice) => choice.value === selectedValue)?.label ?? selectedValue
+ }
+diff --git a/packages/cli/package.json b/packages/cli/package.json
+index 9e07044..89f4524 100644
+--- a/packages/cli/package.json
++++ b/packages/cli/package.json
+@@ -1,6 +1,6 @@
+ {
+   "name": "@shopify/cli",
+-  "version": "4.9.4",
++  "version": "0.0.0-composer-auth.1-source.4.9.4",
+   "packageManager": "pnpm@10.11.1",
+   "private": false,
+   "description": "A CLI tool to build for the Shopify platform",
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index 95d39ae..666e3ff 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -448,6 +448,9 @@ importers:
+       pathe:
+         specifier: 1.1.2
+         version: 1.1.2
++      proper-lockfile:
++        specifier: 4.1.2
++        version: 4.1.2
+       react:
+         specifier: 19.2.4
+         version: 19.2.4
+@@ -491,6 +494,9 @@ importers:
+       '@types/lodash':
+         specifier: 4.17.24
+         version: 4.17.24
++      '@types/proper-lockfile':
++        specifier: 4.1.4
++        version: 4.1.4
+       '@types/react':
+         specifier: 18.3.12
+         version: 18.3.12
+diff --git a/packages/cli-kit/src/private/node/session/store.lock.test.ts b/packages/cli-kit/src/private/node/session/store.lock.test.ts
+new file mode 100644
+index 0000000..8569f16
+--- /dev/null
++++ b/packages/cli-kit/src/private/node/session/store.lock.test.ts
+@@ -0,0 +1,93 @@
++import {withSessionStoreLock} from './store.js'
++import {inTemporaryDirectory} from '../../../public/node/fs.js'
++import {describe, expect, test} from 'vitest'
++
++function deferred() {
++  let resolvePromise!: () => void
++  const promise = new Promise<void>((resolve) => {
++    resolvePromise = resolve
++  })
++  return {promise, resolve: resolvePromise}
++}
++
++describe('withSessionStoreLock', () => {
++  test('serializes session-store operations across callers', async () => {
++    await inTemporaryDirectory(async (lockPath) => {
++      // Given
++      const firstEntered = deferred()
++      const releaseFirst = deferred()
++      const secondRequested = deferred()
++      const events: string[] = []
++
++      // When
++      const first = withSessionStoreLock(async () => {
++        events.push('first:start')
++        firstEntered.resolve()
++        await releaseFirst.promise
++        events.push('first:end')
++      }, lockPath)
++
++      await firstEntered.promise
++      const second = (async () => {
++        secondRequested.resolve()
++        await withSessionStoreLock(async () => {
++          events.push('second:start')
++          events.push('second:end')
++        }, lockPath)
++      })()
++      await secondRequested.promise
++      releaseFirst.resolve()
++      await Promise.all([first, second])
++
++      // Then
++      expect(events).toEqual(['first:start', 'first:end', 'second:start', 'second:end'])
++    })
++  })
++
++  test('waits for a session operation that outlasts the default lock retry window', async () => {
++    await inTemporaryDirectory(async (lockPath) => {
++      // Given
++      const firstEntered = deferred()
++      const releaseFirst = deferred()
++      const events: string[] = []
++
++      // When
++      const first = withSessionStoreLock(async () => {
++        events.push('first:start')
++        firstEntered.resolve()
++        await releaseFirst.promise
++        events.push('first:end')
++      }, lockPath)
++
++      await firstEntered.promise
++      const second = withSessionStoreLock(async () => {
++        events.push('second:start')
++        events.push('second:end')
++      }, lockPath)
++
++      await new Promise((resolve) => setTimeout(resolve, 5000))
++      releaseFirst.resolve()
++      await Promise.all([first, second])
++
++      // Then
++      expect(events).toEqual(['first:start', 'first:end', 'second:start', 'second:end'])
++    })
++  }, 10_000)
++
++  test('releases the lock when the operation fails', async () => {
++    await inTemporaryDirectory(async (lockPath) => {
++      // Given
++      const operationError = new Error('session update failed')
++
++      // When
++      await expect(
++        withSessionStoreLock(async () => {
++          throw operationError
++        }, lockPath),
++      ).rejects.toBe(operationError)
++
++      // Then
++      await expect(withSessionStoreLock(async () => 'completed', lockPath)).resolves.toBe('completed')
++    })
++  })
++})
+diff --git a/packages/cli-kit/src/private/node/session/store.process.test.ts b/packages/cli-kit/src/private/node/session/store.process.test.ts
+new file mode 100644
+index 0000000..8c54deb
+--- /dev/null
++++ b/packages/cli-kit/src/private/node/session/store.process.test.ts
+@@ -0,0 +1,247 @@
++import {inTemporaryDirectory, readFile, writeFile, fileExists} from '../../../public/node/fs.js'
++import {dirname, joinPath} from '../../../public/node/path.js'
++import {build} from 'esbuild'
++import {execaNode} from 'execa'
++import {describe, expect, test} from 'vitest'
++import {fileURLToPath} from 'node:url'
++import type {Sessions} from './schema.js'
++
++interface WorkerMessage {
++  type: string
++  message?: string
++  beforeLockAlpha?: string
++  lockedAlpha?: string
++}
++
++async function prepareWorker(directory: string, fixtureName = 'store.lock.fixture.ts') {
++  const fixtureDirectory = dirname(fileURLToPath(import.meta.url))
++  const workerPath = joinPath(directory, `${fixtureName}.cjs`)
++  const storePath = joinPath(directory, 'synthetic-session.json')
++  const identity = (userId: string) => ({
++    identity: {
++      accessToken: `synthetic-${userId}-original`,
++      refreshToken: `synthetic-${userId}-refresh`,
++      userId,
++      expiresAt: new Date('2100-01-01T00:00:00Z'),
++      scopes: [],
++    },
++    applications: {},
++  })
++  const sessions: Sessions = {
++    'accounts.example.invalid': {alpha: identity('alpha'), beta: identity('beta')},
++    'other.example.invalid': {gamma: identity('gamma')},
++  }
++  await writeFile(storePath, JSON.stringify({sessionStore: JSON.stringify(sessions), currentSessionId: 'alpha'}))
++  await build({
++    entryPoints: [joinPath(fixtureDirectory, fixtureName)],
++    outfile: workerPath,
++    platform: 'node',
++    format: 'cjs',
++    bundle: true,
++    logLevel: 'silent',
++    plugins: [
++      {
++        name: 'isolated-session-storage',
++        setup(builder) {
++          builder.onResolve({filter: /\/conf-store\.js$/}, () => ({
++            path: joinPath(fixtureDirectory, 'store.lock.config.fixture.ts'),
++          }))
++          builder.onResolve({filter: /\/context\/fqdn\.js$/}, () => ({path: 'identity', namespace: 'fixture'}))
++          builder.onLoad({filter: /.*/, namespace: 'fixture'}, () => ({
++            contents: "export const identityFqdn = async () => 'accounts.example.invalid'",
++            loader: 'js',
++          }))
++        },
++      },
++    ],
++  })
++  return {workerPath, storePath}
++}
++
++function startWorker(workerPath: string, storePath: string, mode: string) {
++  const child = execaNode(workerPath, [storePath, mode], {
++    nodeOptions: [],
++    env: {},
++    extendEnv: false,
++    stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
++    reject: false,
++  })
++  const messages = new Map<string, WorkerMessage>()
++  const pending = new Map<string, {resolve: (message: WorkerMessage) => void; reject: (error: Error) => void}>()
++  let finished = false
++  let stderr = ''
++  child.stderr?.on('data', (chunk: Buffer) => {
++    stderr += chunk.toString()
++  })
++  let resolveClosed!: () => void
++  const closed = new Promise<void>((resolve) => {
++    resolveClosed = resolve
++  })
++  const completed = child
++    .on('message', (message: WorkerMessage) => {
++      messages.set(message.type, message)
++      if (message.type === 'failure') {
++        for (const waiter of pending.values()) waiter.reject(new Error(message.message))
++      } else {
++        pending.get(message.type)?.resolve(message)
++      }
++    })
++    .once('close', (code, signal) => {
++      finished = true
++      for (const waiter of pending.values()) {
++        waiter.reject(new Error(`Synthetic worker closed (${code ?? signal}): ${stderr}`))
++      }
++      resolveClosed()
++    })
++    .on('error', (error) => {
++      for (const waiter of pending.values()) waiter.reject(error)
++    })
++    .then(
++      () => ({succeeded: true as const}),
++      (error: unknown) => ({succeeded: false as const, error}),
++    )
++  return {
++    waitFor: (type: string): Promise<WorkerMessage> => {
++      const message = messages.get(type)
++      if (message) return Promise.resolve(message)
++      if (finished) return Promise.reject(new Error(`Synthetic worker closed before ${type}: ${stderr}`))
++      return new Promise((resolve, reject) => {
++        const timer = setTimeout(() => {
++          pending.delete(type)
++          reject(new Error(`Synthetic worker timed out waiting for ${type}`))
++        }, 15_000)
++        pending.set(type, {
++          resolve: (value) => {
++            clearTimeout(timer)
++            pending.delete(type)
++            resolve(value)
++          },
++          reject: (error) => {
++            clearTimeout(timer)
++            pending.delete(type)
++            reject(error)
++          },
++        })
++      })
++    },
++    release: () => child.send({type: 'release'}),
++    stop: async () => {
++      if (!finished) child.kill('SIGKILL')
++      await closed
++      const result = await completed
++      if (!result.succeeded) throw result.error
++    },
++  }
++}
++
++describe('session store across real processes', () => {
++  test('rereads the latest session after another real process releases the lock', async () => {
++    await inTemporaryDirectory(async (directory) => {
++      const {workerPath, storePath} = await prepareWorker(directory)
++      const first = startWorker(workerPath, storePath, 'rotate-alpha')
++      let second: ReturnType<typeof startWorker> | undefined
++      try {
++        await first.waitFor('entered')
++        second = startWorker(workerPath, storePath, 'update-beta')
++        await second.waitFor('requested')
++        first.release()
++        await first.waitFor('completed')
++        await second.waitFor('completed')
++        await expect(second.waitFor('observed')).resolves.toMatchObject({
++          beforeLockAlpha: 'synthetic-alpha-original',
++          lockedAlpha: 'synthetic-alpha-rotated',
++        })
++        const persisted = JSON.parse(await readFile(storePath)) as {sessionStore: string; currentSessionId: string}
++        const sessions = JSON.parse(persisted.sessionStore) as Sessions
++        expect(sessions['accounts.example.invalid']!.alpha!.identity.accessToken).toBe('synthetic-alpha-rotated')
++        expect(sessions['accounts.example.invalid']!.beta!.identity.accessToken).toBe('synthetic-beta-rotated')
++        expect(sessions['other.example.invalid']!.gamma!.identity.accessToken).toBe('synthetic-gamma-original')
++        expect(persisted.currentSessionId).toBe('alpha')
++      } finally {
++        await Promise.all([first.stop(), second?.stop()])
++      }
++    })
++  }, 20_000)
++
++  test('serializes two store updates for one identity without changing application-map replacement semantics', async () => {
++    await inTemporaryDirectory(async (directory) => {
++      const {workerPath, storePath} = await prepareWorker(directory)
++      const first = startWorker(workerPath, storePath, 'rotate-shared-first')
++      let second: ReturnType<typeof startWorker> | undefined
++      try {
++        await first.waitFor('entered')
++        second = startWorker(workerPath, storePath, 'rotate-shared-second')
++        await second.waitFor('requested')
++        first.release()
++        await first.waitFor('completed')
++        await second.waitFor('completed')
++        await expect(second.waitFor('observed')).resolves.toMatchObject({
++          beforeLockAlpha: 'synthetic-alpha-original',
++          lockedAlpha: 'synthetic-shared-first',
++        })
++        const persisted = JSON.parse(await readFile(storePath)) as {sessionStore: string; currentSessionId: string}
++        const sessions = JSON.parse(persisted.sessionStore) as Sessions
++        expect(sessions['accounts.example.invalid']!.alpha!.identity.accessToken).toBe('synthetic-shared-second')
++        expect(Object.keys(sessions['accounts.example.invalid']!.alpha!.applications)).toEqual([
++          'second.example.invalid-admin',
++        ])
++        expect(sessions['accounts.example.invalid']!.beta!.identity.accessToken).toBe('synthetic-beta-original')
++        expect(persisted.currentSessionId).toBe('alpha')
++      } finally {
++        await Promise.all([first.stop(), second?.stop()])
++      }
++    })
++  }, 20_000)
++
++  test('characterizes a stale session restored by an existing unlocked cache writer', async () => {
++    await inTemporaryDirectory(async (directory) => {
++      const {workerPath, storePath} = await prepareWorker(directory)
++      const {workerPath: cacheWorkerPath} = await prepareWorker(directory, 'store.cache.fixture.ts')
++      const cacheWriter = startWorker(cacheWorkerPath, storePath, 'cache')
++      let sessionWriter: ReturnType<typeof startWorker> | undefined
++      try {
++        await cacheWriter.waitFor('requested')
++        sessionWriter = startWorker(workerPath, storePath, 'rotate-alpha')
++        await sessionWriter.waitFor('entered')
++        sessionWriter.release()
++        await sessionWriter.waitFor('completed')
++        const refreshed = JSON.parse(await readFile(storePath)) as {sessionStore: string}
++        expect(
++          (JSON.parse(refreshed.sessionStore) as Sessions)['accounts.example.invalid']!.alpha!.identity.accessToken,
++        ).toBe('synthetic-alpha-rotated')
++
++        await writeFile(`${storePath}.release-cache`, 'release')
++        await cacheWriter.waitFor('completed')
++        const overwritten = JSON.parse(await readFile(storePath)) as {sessionStore: string; cache: unknown}
++        expect(
++          (JSON.parse(overwritten.sessionStore) as Sessions)['accounts.example.invalid']!.alpha!.identity.accessToken,
++        ).toBe('synthetic-alpha-original')
++        expect(overwritten.cache).toEqual({'synthetic-cache-key': {value: 'synthetic-cache-value', timestamp: 1}})
++      } finally {
++        await Promise.all([cacheWriter.stop(), sessionWriter?.stop()])
++      }
++    })
++  }, 20_000)
++
++  test('recovers a stale lock after the owning process is killed', async () => {
++    await inTemporaryDirectory(async (directory) => {
++      const {workerPath, storePath} = await prepareWorker(directory)
++      const first = startWorker(workerPath, storePath, 'hold')
++      let second: ReturnType<typeof startWorker> | undefined
++      try {
++        await first.waitFor('entered')
++        await first.stop()
++        await expect(fileExists(`${storePath}.lock`)).resolves.toBe(true)
++        second = startWorker(workerPath, storePath, 'update-beta')
++        await second.waitFor('completed')
++        const persisted = JSON.parse(await readFile(storePath)) as {sessionStore: string; currentSessionId: string}
++        const sessions = JSON.parse(persisted.sessionStore) as Sessions
++        expect(sessions['accounts.example.invalid']!.alpha!.identity.accessToken).toBe('synthetic-alpha-original')
++        expect(sessions['accounts.example.invalid']!.beta!.identity.accessToken).toBe('synthetic-beta-rotated')
++        expect(persisted.currentSessionId).toBe('alpha')
++      } finally {
++        await Promise.all([first.stop(), second?.stop()])
++      }
++    })
++  }, 20_000)
++})
+diff --git a/packages/cli-kit/src/private/node/session/store.lock.fixture.ts b/packages/cli-kit/src/private/node/session/store.lock.fixture.ts
+new file mode 100644
+index 0000000..dab67cc
+--- /dev/null
++++ b/packages/cli-kit/src/private/node/session/store.lock.fixture.ts
+@@ -0,0 +1,54 @@
++import {withSessionStoreLock} from './store.js'
++import {getSessions} from './store.lock.config.fixture.js'
++import type {Sessions} from './schema.js'
++
++async function main() {
++  const mode = process.argv[3]
++  const identityHost = 'accounts.example.invalid'
++  const beforeLock = JSON.parse(getSessions()) as Sessions
++
++  process.send?.({type: 'requested'})
++
++  await withSessionStoreLock(async (store) => {
++    process.send?.({type: 'entered'})
++    if (mode === 'rotate-alpha' || mode === 'rotate-shared-first' || mode === 'hold') {
++      await new Promise<void>((resolve) => {
++        process.once('message', () => resolve())
++      })
++    }
++
++    const latest = (await store.fetch())!
++    const sharedIdentity = mode === 'rotate-shared-first' || mode === 'rotate-shared-second'
++    const account = mode === 'rotate-alpha' || sharedIdentity ? 'alpha' : 'beta'
++    const session = latest[identityHost]![account]!
++    const storeName = mode === 'rotate-shared-first' ? 'first' : 'second'
++    const accessToken = sharedIdentity ? `synthetic-shared-${storeName}` : `synthetic-${account}-rotated`
++    await store.storeSession(identityHost, account, {
++      ...session,
++      identity: {...session.identity, accessToken},
++      applications: sharedIdentity
++        ? {
++            [`${storeName}.example.invalid-admin`]: {
++              accessToken: `synthetic-store-${storeName}`,
++              expiresAt: new Date('2100-01-01T00:00:00Z'),
++              scopes: [],
++            },
++          }
++        : session.applications,
++    })
++    process.send?.({
++      type: 'observed',
++      beforeLockAlpha: beforeLock[identityHost]!.alpha!.identity.accessToken,
++      lockedAlpha: latest[identityHost]!.alpha!.identity.accessToken,
++    })
++  })
++
++  process.send?.({type: 'completed'})
++  process.disconnect?.()
++}
++
++main().catch((error: unknown) => {
++  process.send?.({type: 'failure', message: error instanceof Error ? error.message : String(error)})
++  process.exitCode = 1
++  process.disconnect?.()
++})
+diff --git a/packages/cli-kit/src/private/node/session/store.lock.config.fixture.ts b/packages/cli-kit/src/private/node/session/store.lock.config.fixture.ts
+new file mode 100644
+index 0000000..7bc5786
+--- /dev/null
++++ b/packages/cli-kit/src/private/node/session/store.lock.config.fixture.ts
+@@ -0,0 +1,34 @@
++import {basename, dirname} from '../../../public/node/path.js'
++import Config from 'conf'
++
++// This fixture only opens the explicit temporary file provided by its parent test.
++const storePath = process.argv[2]!
++const config = new Config<Record<string, string>>({cwd: dirname(storePath), configName: basename(storePath, '.json')})
++
++export function getSessionStoreLockPath() {
++  return storePath
++}
++
++export function getSessions() {
++  return config.get('sessionStore')
++}
++
++export function setSessions(sessions: string) {
++  config.set('sessionStore', sessions)
++}
++
++export function removeSessions() {
++  config.delete('sessionStore')
++}
++
++export function getCurrentSessionId() {
++  return config.get('currentSessionId')
++}
++
++export function setCurrentSessionId(sessionId: string) {
++  config.set('currentSessionId', sessionId)
++}
++
++export function removeCurrentSessionId() {
++  config.delete('currentSessionId')
++}
+diff --git a/packages/cli-kit/src/private/node/session/store.cache.fixture.ts b/packages/cli-kit/src/private/node/session/store.cache.fixture.ts
+new file mode 100644
+index 0000000..b0a797a
+--- /dev/null
++++ b/packages/cli-kit/src/private/node/session/store.cache.fixture.ts
+@@ -0,0 +1,35 @@
++import {basename, dirname} from '../../../public/node/path.js'
++import Config from 'conf'
++import {existsSync} from 'node:fs'
++
++const storePath = process.argv[2]!
++const releasePath = `${storePath}.release-cache`
++let pauseNextRead = false
++
++class InterleavedConfig extends Config<Record<string, unknown>> {
++  override get store(): Record<string, unknown> {
++    const snapshot = super.store
++    if (pauseNextRead) {
++      pauseNextRead = false
++      process.send?.({type: 'requested'})
++      const deadline = Date.now() + 15_000
++      const signal = new Int32Array(new SharedArrayBuffer(4))
++      while (!existsSync(releasePath)) {
++        if (Date.now() >= deadline) throw new Error('Synthetic cache writer gate timed out')
++        Atomics.wait(signal, 0, 0, 25)
++      }
++    }
++    return snapshot
++  }
++
++  override set store(value: Record<string, unknown>) {
++    super.store = value
++  }
++}
++
++const config = new InterleavedConfig({cwd: dirname(storePath), configName: basename(storePath, '.json')})
++pauseNextRead = true
++// Widen the actual Conf read-modify-write window; do not replace its storage algorithm.
++config.set('cache', {'synthetic-cache-key': {value: 'synthetic-cache-value', timestamp: 1}})
++process.send?.({type: 'completed'})
++process.disconnect?.()

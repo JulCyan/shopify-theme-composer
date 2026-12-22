@@ -1,0 +1,8 @@
+{
+  "type": "header",
+  "name": "Masthead",
+  "sections": {
+    "masthead": { "type": "header", "settings": { "note": "Paper goods" } }
+  },
+  "order": ["masthead"]
+}

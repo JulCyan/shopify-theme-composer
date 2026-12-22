@@ -1,0 +1,9 @@
+{
+  "sections": {
+    "welcome": {
+      "type": "welcome",
+      "settings": {}
+    }
+  },
+  "order": ["welcome"]
+}

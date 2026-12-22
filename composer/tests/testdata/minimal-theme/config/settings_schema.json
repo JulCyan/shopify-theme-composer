@@ -1,0 +1,10 @@
+[
+  {
+    "name": "theme_info",
+    "theme_name": "Composer minimal theme",
+    "theme_version": "1.0.0",
+    "theme_author": "Composer contributors",
+    "theme_documentation_url": "https://example.com",
+    "theme_support_url": "https://example.com"
+  }
+]

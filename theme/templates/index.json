@@ -1,0 +1,14 @@
+{
+  "sections": {
+    "cover": {
+      "type": "cover",
+      "settings": { "caption": "Folio  /  Desk collection" },
+      "blocks": {
+        "heading": { "type": "title", "settings": { "heading": "Room to write." } },
+        "intro": { "type": "text", "settings": { "copy": "Thread-bound notebooks for the ideas you keep and the lists you lose." } }
+      },
+      "block_order": ["heading", "intro"]
+    }
+  },
+  "order": ["cover"]
+}

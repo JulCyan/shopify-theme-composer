@@ -1,0 +1,26 @@
+{% if section.settings.message != blank %}
+  <aside class="store-message">
+    {{ section.settings.message | escape }}
+  </aside>
+{% endif %}
+
+{% stylesheet %}
+  .store-message {
+    padding: .75rem 1rem;
+    background: var(--ink, #20352b);
+    color: var(--paper, #faf8f0);
+    text-align: center;
+    letter-spacing: .08em;
+  }
+{% endstylesheet %}
+
+{% schema %}
+{
+  "name": "Store message",
+  "tag": "section",
+  "settings": [
+    { "type": "text", "id": "message", "label": "Message", "default": "Welcome to our store" }
+  ],
+  "presets": [{ "name": "Store message" }]
+}
+{% endschema %}

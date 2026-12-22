@@ -1,0 +1,17 @@
+<header class="frame line masthead">
+  <a class="brand" href="{{ routes.root_url }}">{{ shop.name | escape }}</a>
+  {% if section.settings.note != blank %}<span class="note">{{ section.settings.note | escape }}</span>{% endif %}
+  <nav>
+    <a href="{{ routes.all_products_collection_url }}">{{ 'navigation.catalog' | t }}</a>
+    <a href="{{ routes.cart_url }}">{{ 'navigation.cart' | t }} ({{ cart.item_count }})</a>
+  </nav>
+</header>
+{% schema %}
+{
+  "name": "Masthead",
+  "settings": [
+    { "type": "text", "id": "note", "label": "Store note", "default": "Paper goods" }
+  ],
+  "enabled_on": { "groups": ["header"] }
+}
+{% endschema %}
