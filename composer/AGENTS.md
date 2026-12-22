@@ -4,7 +4,7 @@
 
 ## 从行为找到实现和测试
 
-正式入口为 [main.go](cmd/shopify-theme-composer/main.go)。先在 [args.go](internal/cli/args.go) 看命令、处理函数、参数与帮助，再沿 [Run](internal/cli/cli.go) 定位输出与退出码。按表中路径选择验证范围。
+正式入口为 [main.go](cmd/shopify-theme-composer/main.go)。先在 [args.go](internal/cli/args.go) 看命令、处理函数、参数与帮助，再沿 [Run](internal/cli/cli.go) 定位输出与退出码。按表中路径选择验证范围。下文的 Go 命令均在模块根目录执行，完整模板中先 `cd composer` 并 `export GOWORK=off`。
 
 | 改动 | 实现入口 | 首个回归入口 |
 |---|---|---|

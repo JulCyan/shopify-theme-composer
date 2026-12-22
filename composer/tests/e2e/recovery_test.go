@@ -313,3 +313,44 @@ func TestResumeCrashWithRegisteredUnsentReceipt(t *testing.T) {
 		t.Fatal("explicit new C upload missing")
 	}
 }
+
+func TestPreflightContextAcrossRecoveryAndBackfill(t *testing.T) {
+	fake, err := fakePath(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := t.TempDir()
+	t.Setenv("COMPOSER_FAKE_STATE", state)
+	f := fixture{t: t, exe: binary(t), root: t.TempDir(), path: fake + string(os.PathListSeparator) + os.Getenv("PATH")}
+	f.invoke(0, "init", "--domain", "alpha.myshopify.com")
+	pre := f.invoke(0, "dev", "preflight")
+	name := pre["context"].(string)
+	if !strings.HasPrefix(name, "composer-") || pre["remote_write"] != false {
+		t.Fatal(pre)
+	}
+	put(t, filepath.Join(state, "hide-created"), "1")
+	start := f.invoke(5, "dev", "--execute")
+	if err := os.Remove(filepath.Join(state, "hide-created")); err != nil {
+		t.Fatal(err)
+	}
+	f.invoke(0, "run", "resume", "--run", start["run_id"].(string))
+	target := f.invoke(0, "target", "inspect", "--context", name)["target"].(map[string]any)
+	if target["id"] != "202" || f.invoke(0, "target", "inspect", "--context", "preview")["target"] != nil {
+		t.Fatal("unexpected target for development context", target)
+	}
+	for _, kind := range []string{"snapshot", "dev"} {
+		plan := f.invoke(0, "backfill", "plan", "--origin", kind)
+		bound := plan["origin"].(map[string]any)["target"].(map[string]any)
+		if bound["context"] != name || bound["id"] != target["id"] {
+			t.Fatal("lost original development target", bound)
+		}
+		f.invoke(3, "backfill", "apply", "--plan", plan["plan"].(string), "--context", "preview")
+	}
+	trapped, check := trapExternal(t, f)
+	custom := trapped.invoke(0, "dev", "preflight", "--context", "existing")
+	if custom["context"] != "existing" || custom["remote_verified"] != false {
+		t.Fatal(custom)
+	}
+	trapped.invoke(2, "dev", "preflight", "--context", "bad/name")
+	check()
+}

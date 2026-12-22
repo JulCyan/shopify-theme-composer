@@ -32,7 +32,7 @@ make tool
 | `adopt --from ../my-theme` | 预演接入现有主题，列出将移除的样例和冲突 |
 | `upgrade --base ../original --from ../next` | 比较旧原版、当前工程与新原版，列出升级影响 |
 
-`adopt` 和 `upgrade` 只有同时提供 `--execute --plan <摘要> --out <新目录>` 才会生成一套供比较的输入文件。冲突未解决或输入已变化时停止，原工程保持原样。[完整接入步骤](../../../docs/guides/adopt.md)
+`adopt` 和 `upgrade` 的 `--plan` 只接受当次预演的 `plan.digest`。文件路径或格式错误退出 2，摘要与当前输入不匹配退出 3。只有同时提供 `--execute --plan <摘要> --out <新目录>` 才会生成一套供比较的输入文件。冲突未解决或输入已变化时停止，原工程保持原样。[完整接入步骤](../../../docs/guides/adopt.md)
 
 ## 检查定制和保存构建结果
 
@@ -44,6 +44,7 @@ make tool
 
 **`make dev STORE=alpha` 只做预检。`shopify-theme-composer dev --store alpha --execute` 会向 Shopify 开发主题同步文件。** 先按[预览指南](../../../docs/guides/preview.md#进入真实开发环境)确认身份、店铺和开发主题。示例域名仅供本地使用。
 
+- `dev preflight`、`dev` 和停止后以 `dev` 或远端 `snapshot` 为来源的 `backfill plan` 沿用同一默认上下文。自定义时给这三步都传原 `--context`，预检仍仅检查本机。应用时按计划中冻结的目标复验。
 - 默认 `--preview remote`。`--preview local` 支持 `--port` 和本机热更新，两种模式都需要连接 Shopify。等工具报告就绪后，再打开本次运行给出的店铺预览与 Theme Editor 链接。
 - 默认 `--backflow plan` 只列出编辑器保存带来的源码差异。`--backflow apply` 允许将符合规则的改动写回源码。这个选项控制写回方向，预览本身仍会上传。
 - `dev policy plan`、`dev policy show`、`dev policy apply` 用于[增加远端文件保护规则](../../../composer/docs/usage.md#给已绑定的开发主题增加保护规则)。规划与应用会核对远端，应用还需要 `--execute`。
@@ -76,7 +77,7 @@ make tool
 
 `help` 和 `version` 在工程外也能运行。用 `shopify-theme-composer help backfill plan` 查询具体参数。本地源码构建的版本可能显示 `(devel)`。
 
-- `doctor` 检查本机工具。`status` 列出运行记录，`run show` 查看一次运行。历史记录中的 `running` 无法证明进程仍在运行。
+- `doctor` 检查本机工具版本。`available=true` 不代表 [Theme Check](../../../composer/docs/support.md#本地-theme-check) 已通过。`status` 列出运行记录，`run show` 查看一次运行。历史记录中的 `running` 无法证明进程仍在运行。
 - `run resume` 重新核实结果，可能读取远端。它不会重发上传。`evidence export` 将已结束的运行记录导出到新目录，不包含登录信息。
 - `--json` 让标准输出只返回一个带 `version` 的 JSON 对象。进度和诊断进入标准错误。失败时读取 `code`、`message` 和 `next_action`。
 

@@ -110,10 +110,14 @@ class Template(unittest.TestCase):
         self.assertEqual(before, digest(self.root / "dist"))
 
     def test_demo(self):
-        self.assertIn("周末配送", self.make("demo"))
+        # The checkout may already contain either or both tutorial edits.
+        demo = self.make("demo")
         section = "sections/store-message.liquid"
         page = "templates/index.json"
         for alias in ("alpha","beta"):
+            expected = json.loads((self.root / "stores" / alias / page).read_text())
+            self.assertIn(expected["sections"]["store_message"]["settings"]["message"], demo)
+            self.assertEqual(json.loads((self.root / "dist" / alias / page).read_text()), expected)
             self.assertEqual(set(p.name for p in (self.root / "dist" / alias).iterdir()),
                              set(p.name for p in (self.root / "theme").iterdir()))
         with (self.root / "overlays" / section).open("a") as f:
@@ -123,10 +127,13 @@ class Template(unittest.TestCase):
             self.assertIn("shared", (self.root / "dist" / alias / section).read_text())
         before = digest(self.root/"dist/beta")
         alpha = self.root/"stores/alpha"/page
-        alpha.write_text(alpha.read_text().replace("周末配送","本店配送"))
+        data = json.loads(alpha.read_text())
+        settings = data["sections"]["store_message"]["settings"]
+        settings["message"] += " · 本店配送"
+        alpha.write_text(json.dumps(data, ensure_ascii=False))
         self.make("build","STORE=alpha")
         self.make("build","STORE=beta")
-        self.assertIn("本店配送",(self.root/"dist/alpha"/page).read_text())
+        self.assertEqual(json.loads((self.root / "dist/alpha" / page).read_text()), data)
         self.assertEqual(digest(self.root/"dist/beta"),before)
         beta = self.root/"stores/beta"/page
         data = json.loads(beta.read_text())
@@ -154,6 +161,51 @@ class Template(unittest.TestCase):
         conf.write_text(original)
         self.make("check", "STORE=alpha")
 
+    def test_import_without_template_and_add_store_twice(self):
+        vendor = ROOT / "composer/tests/testdata/minimal-theme"
+        project = self.root.with_name(self.root.name + "-import")
+        self.report("init", "--from", vendor, "--root", project, "--project", "imported")
+        self.assertFalse((project / "Makefile").exists())
+        self.assertFalse((project / ".composer/bin").exists())
+
+        def cli(*args):
+            return self.report(*args, "--root", project)
+
+        cli("build", "--store", "alpha")
+        source = cli("source")
+        self.assertIn("templates/index.json", source["files"])
+        self.assertNotEqual(source["shared_data_sha256"], self.report("source")["shared_data_sha256"])
+        config = project / "composer.yaml"
+        config.write_text(config.read_text() + "    gamma:\n        domain: example.myshopify.com\n")
+        init = ("store", "init", "--store", "gamma")
+        self.assertIn("shared_data_sha256", self.call(self.exe, *init, "--root", project, reject=True))
+        # This test approves only the known, neutral minimal theme.
+        config.write_text(config.read_text().replace("    key:", "    shared_data_sha256: " +
+                                                    source["shared_data_sha256"] + "\n    key:"))
+        self.assertTrue(cli("source")["matches"])
+        self.assertTrue(cli(*init)["proposed_paths"])
+        self.assertFalse((project / "stores/gamma").exists())
+        self.assertTrue(cli(*init, "--execute")["created_paths"])
+        page = project / "stores/gamma/templates/index.json"
+        page.write_text(page.read_text() + "\n")
+        before = digest(project / "stores")
+        self.assertFalse(cli(*init)["proposed_paths"])
+        self.assertEqual(cli(*init, "--execute")["created_paths"], [])
+        self.assertEqual(before, digest(project / "stores"))
+        cli("check", "--store", "gamma")
+        cli("build", "--store", "gamma")
+        self.assertEqual(cli("explain", "--store", "gamma", "--file", "templates/index.json")["source"],
+                         "stores/gamma/templates/index.json")
+        self.assertFalse((self.root / "dist").exists())
+
+    def reject_plan_file(self, args, plan, output):
+        report = self.root.with_name(self.root.name + "-plan.json")
+        report.write_text(json.dumps(plan))
+        result = self.call(self.exe, *args, "--execute", "--out", output, "--plan", report, "--json", reject=True)
+        self.assertIn("plan.digest", result)
+        self.assertIn('"code":"usage"', result)
+        self.assertFalse(output.exists())
+
     def test_adopt_and_manual_import(self):
         vendor = self.root.with_name(self.root.name + "-vendor")
         shutil.copytree(ROOT / "composer/tests/testdata/minimal-theme", vendor)
@@ -165,16 +217,28 @@ class Template(unittest.TestCase):
                   " * ------------------------------------------------------------\n */\n")
         page.write_text(header + page.read_text())
         pristine = digest(vendor)
+
+        # Build one known upstream sample in the disposable copy. Keep the
+        # consumer's actual edits in test_demo and the conflict check below.
+        (self.root / "overlays/sections").rename(vendor.with_name(vendor.name + "-custom"))
+        (self.root / "stores").rename(vendor.with_name(vendor.name + "-stores"))
+        sample = self.root / "stores/alpha/templates/index.json"
+        sample.parent.mkdir(parents=True)
+        data = json.loads((self.root / "theme/templates/index.json").read_text())
+        data["sections"]["store_message"] = {"type": "store-message", "settings": {"message": "周末配送"}}
+        data["order"].insert(0, "store_message")
+        sample.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
         previous = digest(self.root)
         args = ("adopt", "--from", vendor)
         plan = self.report(*args)["plan"]
         self.assertIn("stores/alpha/templates/index.json", plan["removed_samples"])
         self.assertEqual(digest(self.root), previous)
         output = vendor.with_name(vendor.name+"-result")
+        self.reject_plan_file(args, plan, output)
         execute = (*args, "--plan", plan["digest"], "--execute", "--out", output)
         block = vendor / "blocks/note.liquid"
         block.write_text("Revised")
-        self.call(self.exe, *execute, reject=True)
+        self.assertIn("输入已变化", self.call(self.exe, *execute, reject=True))
         self.assertFalse(output.exists())
         block.write_text("Custom block")
         self.report(*execute)
@@ -183,9 +247,10 @@ class Template(unittest.TestCase):
         self.call(self.exe, *execute, reject=True)
         self.assertEqual(candidate, digest(output))
         self.report("build", "--root", output, "--store", "beta")
+        self.assertTrue((output / "dist/beta/blocks/note.liquid").is_file())
         self.assertFalse((output/"dist/beta/sections/store-message.liquid").exists())
 
-        for name in ("theme", "stores", "overlays/sections"):
+        for name in ("theme", "stores"):
             (self.root/name).rename(vendor.with_name(vendor.name+"-old-"+Path(name).name))
         shutil.copytree(vendor, self.root / "theme")
         self.make("build", "STORE=beta", reject=True)
@@ -240,7 +305,12 @@ class Template(unittest.TestCase):
         shutil.copytree(self.root / "theme", vendor)
         (vendor / "assets/base.css").unlink()
         args = ("upgrade","--base",self.root/"theme","--from",vendor)
-        self.assertIn("assets/base.css", self.report(*args)["plan"]["deleted"])
+        plan = self.report(*args)["plan"]
+        self.assertIn("assets/base.css", plan["deleted"])
+        output = self.root.with_name(self.root.name + "-upgrade")
+        self.reject_plan_file(args, plan, output)
+        self.report(*args, "--execute", "--out", output, "--plan", plan["digest"])
+        self.assertFalse((output / "theme/assets/base.css").exists())
         empty = vendor.with_name(vendor.name + "-empty")
         empty.mkdir()
         self.call(self.exe,"upgrade","--base",empty,"--from",vendor,reject=True)
@@ -248,7 +318,11 @@ class Template(unittest.TestCase):
         self.assertIn("overlays/sections/store-message.liquid", self.call(self.exe,*args,reject=True))
         page = self.root/"stores/alpha/templates/index.json"
         page.write_text(page.read_text()+"\n")
-        self.assertIn("stores/alpha/templates/index.json", self.make("adopt","FROM="+str(vendor),reject=True))
+        before = digest(self.root)
+        for incoming in (vendor, ROOT / "composer/tests/testdata/minimal-theme"):
+            result = self.make("adopt", "FROM=" + str(incoming), reject=True)
+            self.assertIn("stores/alpha/templates/index.json", result)
+            self.assertEqual(digest(self.root), before)
 
     def test_custom_source_git_paths(self):
         vendor = self.root / "vendor-base"

@@ -6,9 +6,10 @@
 
 ```sh
 shopify-theme-composer patch list --store alpha
-shopify-theme-composer patch show --store alpha --id header-customization
 shopify-theme-composer patch check --store alpha --json
 ```
+
+初始清单为空时，`patch list` 没有可查看的 ID。已有登记项时，从列表中选择实际 ID 赋给 `id`，再运行 `shopify-theme-composer patch show --store alpha --id "$id"`。工程使用其它店铺别名时，请一并替换 `alpha`。
 
 请保留可信原版提交，按实际的 `source` 路径审阅 Git 差异和未跟踪的文件。`patch check` 通过只表示登记项检查通过。未登记且没有标记的原版直改仍可能进入多家店铺的构建。
 
