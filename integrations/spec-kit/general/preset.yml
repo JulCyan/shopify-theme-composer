@@ -1,0 +1,42 @@
+schema_version: "1.0"
+preset:
+  id: composer-general
+  name: 通用协作规则
+  version: "1.0.0"
+  description: 按阶段加载项目规则并记录可复验的证据
+requires:
+  speckit_version: "==1.4.7"
+provides:
+  templates:
+    - type: template
+      name: plan-template
+      file: templates/plan.md
+      strategy: prepend
+    - type: template
+      name: tasks-template
+      file: templates/tasks.md
+      strategy: append
+    - type: command
+      name: speckit.specify
+      file: commands/context.md
+      strategy: prepend
+    - type: command
+      name: speckit.plan
+      file: commands/context.md
+      strategy: prepend
+    - type: command
+      name: speckit.tasks
+      file: commands/context.md
+      strategy: prepend
+    - type: command
+      name: speckit.analyze
+      file: commands/context.md
+      strategy: prepend
+    - type: command
+      name: speckit.implement
+      file: commands/context.md
+      strategy: prepend
+    - type: command
+      name: speckit.converge
+      file: commands/context.md
+      strategy: prepend
