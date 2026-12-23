@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -203,7 +204,7 @@ func projectWide(name string) bool {
 
 func help(name string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "shopify-theme-composer %s\n", name)
+	fmt.Fprintln(&b, invocation{binary: os.Args[0]}.command(strings.Fields(name)...))
 	if name == "help" {
 		var names []string
 		for k := range commands {

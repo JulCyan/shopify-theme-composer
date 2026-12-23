@@ -2,6 +2,8 @@
 
 ## 离线开发
 
+在模板根目录执行以下命令。Make 会编译和调用项目内的工具，无需全局安装 Composer。没有 Make 时，先按 [README](../../README.md#先看两家店的差异) 用 Go 编译，再用 `./.composer/bin/shopify-theme-composer` 加上[对应子命令](../../specs/product/contracts/cli.md)。独立工程沿用导入时的 `"$composer_bin"`。
+
 ```sh
 make check STORE=alpha
 make build STORE=alpha
@@ -25,7 +27,7 @@ make dev STORE=alpha
 
 默认 `--backflow plan` 保留修改供审阅。只有确认[可回写范围](../reference/ownership.md)后，才在启动时追加 `--backflow apply`。共享文件可能影响多店。遇到认证失效、并发保存、目标重复或未知结果，先停止新的写入，保留 `.composer/`，检查 `status`、`run show` 和当时的保存结果。停止开发前后不要手工覆盖运行目录。
 
-停止后按[回流步骤](../../composer/docs/usage.md#审阅并回流)采集和审阅。使用仓库内工具时，把命令名换成 `.composer/bin/shopify-theme-composer`。恢复时沿用原启动参数和写回模式，遇到目标丢失先核对原工作区、店铺与上下文。
+停止后按[回流步骤](../../composer/docs/usage.md#审阅并回流)采集和审阅。模板用户先在根目录执行 `composer_bin="$PWD/.composer/bin/shopify-theme-composer"`，独立工程沿用原变量。恢复时沿用原启动参数和写回模式，遇到目标丢失先核对原工作区、店铺与上下文。
 
 ## 交付与恢复
 

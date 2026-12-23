@@ -29,7 +29,7 @@ class Maintenance(unittest.TestCase):
                 self.assertIn("--backflow apply", text)
                 self.assertNotIn("--context preview", text)
                 for line in text.splitlines():
-                    if line.startswith("shopify-theme-composer dev "):
+                    if line.startswith(("shopify-theme-composer dev ", '"$composer_bin" dev ')):
                         self.assertNotIn("--backflow apply", line)
 
     def test_relative_links(self):

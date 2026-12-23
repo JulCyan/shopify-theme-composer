@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import re
 import subprocess
@@ -178,7 +179,10 @@ class Template(unittest.TestCase):
         config = project / "composer.yaml"
         config.write_text(config.read_text() + "    gamma:\n        domain: example.myshopify.com\n")
         init = ("store", "init", "--store", "gamma")
-        self.assertIn("shared_data_sha256", self.call(self.exe, *init, "--root", project, reject=True))
+        missing = self.call(self.exe, *init, "--root", project, reject=True)
+        self.assertIn("shared_data_sha256", missing)
+        self.assertIn("source", missing)
+        self.assertNotIn("shopify-theme-composer source", missing)
         # This test approves only the known, neutral minimal theme.
         config.write_text(config.read_text().replace("    key:", "    shared_data_sha256: " +
                                                     source["shared_data_sha256"] + "\n    key:"))
@@ -197,6 +201,54 @@ class Template(unittest.TestCase):
         self.assertEqual(cli("explain", "--store", "gamma", "--file", "templates/index.json")["source"],
                          "stores/gamma/templates/index.json")
         self.assertFalse((self.root / "dist").exists())
+
+    def test_copy_store_hint_without_global_composer(self):
+        tools = self.root / "local 'bin' & $data"
+        tools.mkdir()
+        exe = tools / self.exe.name
+        shutil.copy2(self.exe, exe)
+        for alias, command, explicit in (("absolute", str(exe), False),
+                                         ("relative", "./" + str(exe.relative_to(self.root)), True),
+                                         ("installed", exe.name, True)):
+            with self.subTest(alias=alias):
+                project = self.root.with_name(self.root.name + " 'shop' " + alias)
+                self.call(exe, "init", "--project", alias, "--root", project,
+                          "--from", ROOT / "composer/tests/testdata/minimal-theme")
+                shared = self.report("source", "--root", project)["shared_data_sha256"]
+                cfg = project / "composer.yaml"
+                cfg.write_text(cfg.read_text().replace("    key:", f"    shared_data_sha256: {shared}\n    key:") +
+                               "    gamma:\n        domain: example.myshopify.com\n")
+                cwd = self.root if explicit else project
+                env = {"PATH": str(tools if alias == "installed" else self.root)}
+                if alias != "installed":
+                    self.assertIsNone(shutil.which(exe.name, path=env["PATH"]))
+                args = [command, "store", "init", "--store", "gamma"]
+                if explicit:
+                    args.extend(["--root", os.path.relpath(project, cwd)])
+                output = subprocess.check_output(args, cwd=cwd, env=env, text=True, stderr=subprocess.PIPE)
+                hint = output.split("核对后运行  ", 1)[1].splitlines()[0]
+                self.assertFalse((project / "stores/gamma").exists())
+                result = subprocess.run(["/bin/sh", "-ec", hint], cwd=cwd, env=env, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue((project / "stores/gamma/templates/index.json").is_file())
+                self.assertFalse((self.root / "stores/gamma").exists())
+
+    def check_stage_hint(self, args, plan, output):
+        flags = [args[i][2:].upper() + "=" + str(args[i + 1]) for i in range(1, len(args), 2)]
+        text = self.make(args[0], *flags)
+        action = next(line.removeprefix("next_action  ") for line in text.splitlines()
+                      if line.startswith("next_action  "))
+        self.assertNotRegex(action, r"\\u003[ce]")
+        self.assertEqual(action, self.report(*args)["next_action"])
+        self.assertIn("plan.digest", action)
+        self.assertIn(plan["digest"], action)
+        hint = action.split("运行  ", 1)[1]
+        target = output.with_name(output.name + " 'copy'")
+        result = subprocess.run(["/bin/sh", "-ec", hint], cwd=self.root, text=True, capture_output=True,
+                                env={"PATH": str(self.root), "out": str(target)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((target / "composer.yaml").is_file())
+        self.assertFalse((self.root / "CALLED").exists())
 
     def reject_plan_file(self, args, plan, output):
         report = self.root.with_name(self.root.name + "-plan.json")
@@ -234,6 +286,7 @@ class Template(unittest.TestCase):
         self.assertIn("stores/alpha/templates/index.json", plan["removed_samples"])
         self.assertEqual(digest(self.root), previous)
         output = vendor.with_name(vendor.name+"-result")
+        self.check_stage_hint(args, plan, output)
         self.reject_plan_file(args, plan, output)
         execute = (*args, "--plan", plan["digest"], "--execute", "--out", output)
         block = vendor / "blocks/note.liquid"
@@ -308,6 +361,7 @@ class Template(unittest.TestCase):
         plan = self.report(*args)["plan"]
         self.assertIn("assets/base.css", plan["deleted"])
         output = self.root.with_name(self.root.name + "-upgrade")
+        self.check_stage_hint(args, plan, output)
         self.reject_plan_file(args, plan, output)
         self.report(*args, "--execute", "--out", output, "--plan", plan["digest"])
         self.assertFalse((output / "theme/assets/base.css").exists())
@@ -380,6 +434,26 @@ class Template(unittest.TestCase):
         self.assertTrue(page["instances"]["cover"]["blocks"])
         self.assertEqual(page["affected_stores"],["alpha"])
         self.assertFalse((other/"dist").exists())
+
+    def test_preflight_shows_local_command_without_starting_dev(self):
+        cfg = self.root / "composer.yaml"
+        cfg.write_text(cfg.read_text().replace("example.myshopify.com", "alpha.myshopify.com", 1))
+        local = "./.composer/bin/" + self.exe.name
+        (self.root / ".composer/bin").mkdir(parents=True)
+        shutil.copy2(self.exe, self.root / local)
+        text = self.call("make", "dev", "STORE=alpha", "COMPOSER=" + local)
+        action = next(line.removeprefix("next_action  ") for line in text.splitlines()
+                      if line.startswith("next_action  "))
+        report = json.loads(self.call(local, "dev", "preflight", "--store", "alpha", "--json"))
+        self.assertEqual(action, report["next_action"])
+        self.assertFalse(report["remote_verified"] or report["remote_write"])
+        self.assertIn("授权", action)
+        self.assertEqual(shlex.split(action.split("运行  ", 1)[1]),
+                         [local, "dev", "--store", "alpha", "--context", report["context"], "--execute"])
+        report = self.report("dev", "preflight", "--store", "alpha", "--context", "review", "--root", self.root)
+        self.assertEqual(shlex.split(report["next_action"].split("运行  ", 1)[1]),
+                         [str(self.exe), "dev", "--store", "alpha", "--context", "review",
+                          "--execute", "--root", str(self.root.resolve())])
 
     def test_local_only(self):
         before = digest(self.root/"stores")

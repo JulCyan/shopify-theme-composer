@@ -53,7 +53,7 @@ make explain STORE=alpha FILE=templates/index.json
 
 先用原工具停止会话，确认待处理的保存、回流和事务。保留旧工程、未接收内容和原始 Git 对象。请勿把旧 `.composer/` 复制到新工作区。迁移前为每家店保留一份可比较的本地构建结果。
 
-**已经使用 Composer v2** 的团队若继续使用独立 CLI，可沿用现有布局。多店工程在使用共享 JSON 前需要按上文确认摘要，独立 CLI 可用 `shopify-theme-composer source`。旧版自定义输出目录和离线快照请按[当前规则](../../composer/docs/usage.md#构建状态和证据)迁移并重新规划。要加入模板命令，请按以下顺序迁移。
+**已经使用 Composer v2** 的团队若继续使用独立 CLI，可沿用现有布局。多店工程在使用共享 JSON 前需要按上文确认摘要，在对应工程运行 `"$composer_bin" source`。旧版自定义输出目录和离线快照请按[当前规则](../../composer/docs/usage.md#构建状态和证据)迁移并重新规划。要加入模板命令，请按以下顺序迁移。
 
 1. 在独立分支引入 `composer/`，合并根 Makefile 和需要的协作文件。保留自己的 `composer.yaml`、三层输入和审阅记录，不运行 `init`。
 2. 核对项目名、`theme.key`、`theme.root`、各店别名和审阅锚点。工程引入 `composer/go.mod` 后会启用模板的共享数据检查。旧配置缺少摘要时，先运行 `make source`，按上文核实每份原版 JSON，再补入 `theme.shared_data_sha256`。
@@ -92,6 +92,8 @@ make build STORE=gamma
 在未修改的模板根目录运行 `make adopt FROM=../theme`，检查 `removed_samples`、`conflicts` 和 `review_shared_data`。确认移除的都是原样示例、保留的数据符合预期，再把预演输出中 `plan.digest` 的值赋给变量 `digest`。若做过示例练习，`adopt` 会保护改过的样例，请保留修改，在另一份干净模板中比较。
 
 `adopt` 和 `upgrade` 的 `--plan` 都只接受本次预演的 64 位小写十六进制摘要。传报告文件路径属于用法错误（退出 2）。摘要不匹配或输入发生变化时会停止（退出 3），需重新预演和审阅。
+
+Make 快捷命令只做预演。确认后可直接在原目录执行下方的本地工具命令。也可先设置 `out=../trial-inputs`，再复制预演提示中带有实际摘要的命令。升级时同理，另选全新目录。若输入路径含字面量 `$`，Make 会展开变量，请直接用本地工具预演，例如 `.composer/bin/shopify-theme-composer adopt --from "$from"`，其中 `from` 为原版目录。
 
 ```sh
 .composer/bin/shopify-theme-composer adopt --from ../theme --plan "$digest" --execute --out ../trial-inputs

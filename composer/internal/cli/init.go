@@ -56,8 +56,12 @@ func (a *app) initialize(ctx context.Context) (object, error) {
 	if starter == "" {
 		starter = "import"
 	}
+	a.p = p
+	aliases := slices.Sorted(maps.Keys(p.Config.Stores))
 	return object{
-		"root": p.Root, "project": p.Config.Project, "stores": slices.Sorted(maps.Keys(p.Config.Stores)),
-		"starter": starter, "guide": "COMPOSER.md", "next_action": "进入项目目录阅读 COMPOSER.md，运行 check 和 build；真实 Preview 前核对 composer.yaml 中的店铺域名。",
+		"root": p.Root, "project": p.Config.Project, "stores": aliases,
+		"starter": starter, "guide": "COMPOSER.md",
+		"next_action": "请阅读新工程的 COMPOSER.md，真实预览前核对店铺域名。检查新工程可在当前目录运行  " +
+			a.invocation().command("check", "--store", aliases[0]),
 	}, nil
 }

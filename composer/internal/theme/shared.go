@@ -55,7 +55,7 @@ func validateShared(files []overlay.FrozenFile, expected string) error {
 		return nil
 	}
 	if actual != expected {
-		return fmt.Errorf("原版共享数据来源未确认（%d 个 JSON）。运行 shopify-theme-composer source（模板可用 make source），先将专属数据移至 stores/<alias>/，核对原版后更新 theme.shared_data_sha256", len(paths))
+		return fmt.Errorf("原版共享数据来源未确认（%d 个 JSON）。用当前工具在同一工程运行 source 子命令（模板可用 make source），先将专属数据移至 stores/<alias>/，核对原版后更新 theme.shared_data_sha256", len(paths))
 	}
 	return nil
 }

@@ -32,7 +32,7 @@ type issue struct {
 
 func (i issue) Error() string { return i.message }
 func usage(msg string) issue {
-	return issue{2, "usage", msg, "运行 shopify-theme-composer help <命令> 查看用法。"}
+	return issue{2, "usage", msg, "用 help 子命令查看用法。"}
 }
 func conflict(msg string) issue {
 	return issue{3, "conflict", msg, "核对本店的输入与目标，重新生成并审阅计划。"}
@@ -48,7 +48,7 @@ func problem(err error, cmd string) issue {
 	case errors.As(err, &i):
 		return i
 	case errors.As(err, &journal):
-		return issue{3, "pending_backfill", fmt.Sprintf("店铺 %q 的回流事务尚未确认。", journal.Store), recoveryHint(journal.PendingJournal, "")}
+		return issue{3, "pending_backfill", fmt.Sprintf("店铺 %q 的回流事务尚未确认。", journal.Store), invocation{}.recoveryHint(journal.PendingJournal)}
 	case errors.As(err, &retained):
 		return issue{3, "retained_edit", fmt.Sprintf("检测到未确认的 Editor 写入，现场在 %q。", retained.Directory), retainedHint}
 	case errors.Is(err, overlay.ErrSnapshotExists):
@@ -134,16 +134,22 @@ func Run(ctx context.Context, argv []string, stdout, stderr io.Writer) int {
 		res = object{}
 	}
 	res["version"] = 1
-	rootFlag := ""
-	if o.seen["root"] && a.p.ConfigRoot != "" {
-		rootFlag = " --root '" + strings.ReplaceAll(a.p.ConfigRoot, "'", "'\\''") + "'"
-	}
+	inv := a.invocation()
 	code := 0
 	if err != nil {
 		i := problem(err, o.name)
 		var journal *backfill.PendingJournalError
-		if i.code == "pending_backfill" && errors.As(err, &journal) {
-			i.next = recoveryHint(journal.PendingJournal, rootFlag)
+		switch {
+		case i.code == "usage":
+			args := []string{"help"}
+			if _, known := commands[o.name]; known && o.name != "help" {
+				args = append(args, strings.Fields(o.name)...)
+			}
+			i.next = "查看用法请运行  " + inv.command(args...)
+		case i.code == "pending_backfill" && errors.As(err, &journal):
+			i.next = inv.recoveryHint(journal.PendingJournal)
+		case o.name == "backfill apply" && (res["transaction_outcome"] == backfill.Unconfirmed || res["transaction_outcome"] == backfill.CommittedCleanupPending):
+			i.next += " 查看本店状态请运行  " + inv.command("status", "--store", a.alias)
 		}
 		code = i.exit
 		res["code"] = i.code
@@ -163,7 +169,7 @@ func Run(ctx context.Context, argv []string, stdout, stderr io.Writer) int {
 		}
 	} else if h, ok := res["help"]; ok {
 		fmt.Fprintln(stdout, h)
-	} else if writeSummary(stdout, o.name, res, err, rootFlag) {
+	} else if writeSummary(stdout, o.name, res, err, inv) {
 		return code
 	} else if b, ok := res["build"].(theme.Build); ok && err == nil && (o.name == "check" || o.name == "build") && (len(b.Evaluation.Findings) == 0 || b.Evaluation.ReviewIntent != nil) {
 		identity := b.Evaluation.ThemeIdentity
@@ -181,6 +187,10 @@ func Run(ctx context.Context, argv []string, stdout, stderr io.Writer) int {
 		}
 		for _, k := range slices.Sorted(maps.Keys(res)) {
 			if k == "version" || k == "message" || k == "next_action" && err != nil {
+				continue
+			}
+			if k == "next_action" {
+				fmt.Fprintf(stdout, "%s  %s\n", k, res[k])
 				continue
 			}
 			b, _ := json.MarshalIndent(res[k], "", "  ")

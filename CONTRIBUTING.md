@@ -18,13 +18,22 @@
 
 ## 本地检查
 
-基础开发只需 Go 和 Make。下列维护脚本另需 Python 3.10+、Git 和 Bash。运行本机网络替身需要回环端口。不同测试套件串行执行，避免争用同一实体锁。
+运行示例只需 Go。下列维护检查还需要 GNU Make、Python 3.10+、Git 和 Bash。运行本机网络替身需要回环端口。不同测试套件串行执行，避免争用同一实体锁。
 
 ```sh
 make verify
 ```
 
-`make verify` 执行模块测试、race、vet、基准自测、`make template-test` 和 `make source-test`。完成 README 的文案练习或取货提示教程后，可在模板根运行 `make template-test`，按当前首页验证两店输出。两项练习也可以连续做。`adopt` 会拒绝移除改动过的样例，请在未编辑的模板副本上练习首次接入。分发检查仍会核对上游固定样例与权限。`python3 -B tests/template/module.py` 可用本地模块缓存验证模拟版本的安装与依赖关系。CI 默认手动触发本地冒烟检查，不连接店铺。性能结论遵循[配对跑分协议](composer/benchmarks/README.md)。未运行的真实目标测试注明原因。
+`make verify` 执行模块测试、race、vet、基准自测、`make template-test` 和 `make source-test`。完成 README 的文案练习或取货提示教程后，可在模板根运行 `make template-test`，按当前首页验证两店输出。两项练习也可以连续做。`adopt` 会拒绝移除改动过的样例，请在未编辑的模板副本上练习首次接入。分发检查仍会核对上游固定样例与权限。
+
+如需验证独立模块的模拟安装，在仓库根目录依次运行以下命令。冷缓存只执行 `go build` 可能缺少 `gopkg.in/check.v1` 等依赖。第一行可联网准备缓存，第二行仍只使用本地缓存和临时文件代理。
+
+```sh
+GOWORK=off go -C composer mod download
+python3 -B tests/template/module.py
+```
+
+CI 默认手动触发本地冒烟检查，不连接店铺。性能结论遵循[配对跑分协议](composer/benchmarks/README.md)。未运行的真实目标测试注明原因。
 
 ## 仅上游维护者准备公开候选
 
