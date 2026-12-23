@@ -62,8 +62,26 @@ with tempfile.TemporaryDirectory(prefix="composer-source-smoke-") as tmp, tarfil
     assert (root / "composer/internal/starter/LICENSE").read_bytes() == (root / "LICENSE").read_bytes()
     assert subprocess.run(["git","rev-parse","--is-inside-work-tree"],cwd=root,capture_output=True).returncode != 0
     env = {**os.environ,"GOWORK":"off"}
-    subprocess.run(["make","demo"],check=True,cwd=root,env=env)
+    # Only the upstream distribution must still be the untouched two-store sample.
+    demo = subprocess.check_output(["make", "demo"], cwd=root, env=env, text=True)
+    assert "周末配送" in demo and "到店自取" in demo
     exe = root / ".composer/bin/shopify-theme-composer"
+    plan = json.loads(subprocess.check_output(
+        [exe, "adopt", "--from", "composer/tests/testdata/minimal-theme", "--json"], cwd=root, env=env))["plan"]
+    assert set(plan["removed_samples"]) == {
+        "overlays/sections/store-message.liquid",
+        "stores/alpha/templates/index.json", "stores/alpha/sections/header-group.json",
+        "stores/beta/templates/index.json", "stores/beta/sections/header-group.json",
+    }
+    candidate = root.with_name("adopted")
+    subprocess.run([exe, "adopt", "--from", "composer/tests/testdata/minimal-theme",
+                    "--execute", "--plan", plan["digest"], "--out", candidate],
+                   cwd=root, env=env, check=True, stdout=subprocess.DEVNULL)
+    for name in plan["removed_samples"]:
+        assert (root / name).is_file() and not (candidate / name).exists(), name
+    subprocess.run([exe, "build", "--store", "beta"], cwd=candidate, env=env,
+                   check=True, stdout=subprocess.DEVNULL)
+    assert not (candidate / "dist/beta/sections/store-message.liquid").exists()
     info = json.loads(subprocess.check_output([exe,"version","--json"],cwd=tmp))["tools"]
     assert info["composer"] == "(devel)" and "source_revision" not in info
     print(json.dumps({"source_members":len(seen),"tracked_blobs_and_modes":"matched","commit":args.commit,

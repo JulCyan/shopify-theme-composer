@@ -79,7 +79,7 @@ func (s *fakeShop) Run(ctx context.Context, _ string, args []string) ([]byte, er
 		exit := exec.CommandContext(ctx, "sh", "-c", "exit 1").Run()
 		if jsonOutput {
 			body, err := json.Marshal([]map[string]any{{
-				"path": filepath.Join(root, offensePath), "errorCount": 1,
+				"path": filepath.Join(root, offensePath), "errorCount": 1, "warningCount": 0, "infoCount": 0,
 				"offenses": []quality.ThemeCheckOffense{{Check: "FixtureRule", Severity: "error", Message: "fixture offense",
 					StartRow: 1, StartColumn: 1, EndRow: 1, EndColumn: 1}},
 			}})
@@ -281,5 +281,42 @@ func TestDeliveryRatchetKeepsUnchangedDebtAndRejectsChangedDebt(t *testing.T) {
 	put(t, svc.Project, "assets/a.txt", "changed")
 	if _, err := svc.Plan(t.Context(), Options{Mode: "direct"}); err == nil {
 		t.Fatal("changed file inherited the old debt")
+	}
+}
+
+type issueReportRunner struct {
+	*fakeShop
+	line int
+}
+
+func (r *issueReportRunner) Run(ctx context.Context, root string, args []string) ([]byte, error) {
+	body, err := r.fakeShop.Run(ctx, root, args)
+	if args[slices.Index(args, "--output")+1] != "json" {
+		return body, err
+	}
+	if err == nil {
+		return []byte(`{"valid":true,"issues":[],"errorCount":0,"warningCount":0,"infoCount":0}`), nil
+	}
+	path := filepath.Join(args[slices.Index(args, "--path")+1], "assets/a.txt")
+	report := fmt.Sprintf(`{"valid":false,"errorCount":1,"warningCount":0,"infoCount":0,"issues":[{
+		"filePath":%q,"check":"FixtureRule","severity":"error","message":"fixture offense",
+		"startRow":%[2]d,"startColumn":1,"endRow":%[2]d,"endColumn":2}]}`, path, r.line)
+	return []byte(report), err
+}
+
+func TestDeliveryRechecksIssueReports(t *testing.T) {
+	svc, shop := fixture(t, nil)
+	shop.checkError = true
+	shop.remote["assets/a.txt"] = file("source")
+	runner := &issueReportRunner{fakeShop: shop, line: 1}
+	svc.ThemeCheckRunner = runner
+	plan, err := svc.Plan(t.Context(), Options{Mode: "direct"})
+	if err != nil || plan.Quality == nil || plan.Quality.Ratchet.BaselineErrors != 1 {
+		t.Fatalf("unchanged issue: %v, %+v", err, plan.Quality)
+	}
+	runner.line++
+	_, err = svc.Apply(t.Context(), plan, Authorization{Execute: true})
+	if !errors.Is(err, ErrConflict) || shop.writes != 0 {
+		t.Fatalf("changed location should stop upload: %v, writes=%d", err, shop.writes)
 	}
 }

@@ -5,9 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/JulCyan/shopify-theme-composer/composer/internal/fsutil"
 )
 
 type command struct {
@@ -25,7 +28,7 @@ var commands = map[string]command{
 	"demo":             {(*app).demo, "", "", "构建双店样例并显示首页差异"},
 	"source":           {(*app).inspectSource, "", "", "列出待确认的原版共享 JSON 和摘要"},
 	"explain":          {(*app).explain, "file", "file", "解释当前店铺某个主题路径的实际来源与回流权限"},
-	"dev preflight":    {(*app).preflight, "", "", "仅检查本地依赖、身份声明和写回范围"},
+	"dev preflight":    {(*app).preflight, "context", "", "仅检查本地依赖、身份声明和写回范围"},
 	"help":             {nil, "", "", "显示命令说明，也可用 help <命令>"},
 	"version":          {nil, "", "", "显示当前二进制及 Go 版本"},
 	"init":             {(*app).initialize, "from project domain", "", "离线创建 Folio 示例工程，或通过 --from 导入已有主题；保留原有文件"},
@@ -64,7 +67,7 @@ var flagHelp = map[string]string{
 	"root":               "项目根目录（默认当前目录）", "store": "店铺别名（单店可省略）", "json": "输出单个 JSON 对象", "help": "显示帮助",
 	"from": "本地主题目录（仅 init 省略时使用内置 Folio）", "project": "项目标识（默认目录名）", "domain": "myshopify.com 店铺域名（未指定店铺时使用本地占位值）", "out": "输出路径",
 	"run": "运行 ID", "plan": "本店计划摘要或项目内计划文件", "execute": "明确执行本次操作", "push": "同时授权 Connector 普通 Git push",
-	"context": "隔离上下文", "preview": "remote（默认，远端预览需刷新）或 local（localhost renderer 与 HMR）", "port": "local 模式的 loopback 开发端口；remote 自动分配内部端口", "backflow": "plan 或 apply", "theme": "明确的主题 ID", "mode": "direct 或 connector",
+	"context": "隔离上下文", "preview": "remote（默认，远端预览需刷新）或 local（localhost renderer 与 HMR）", "port": "local 模式的 loopback 开发端口；remote 自动分配内部端口", "backflow": "plan（默认，仅预演）或 apply（自动写回允许的源码）", "theme": "明确的主题 ID", "mode": "direct 或 connector",
 	"name": "新主题的唯一名称", "role": "新主题角色（unpublished）", "base": "本地基线目录或 Connector 完整提交 ID", "candidate": "本地候选目录或 Connector 分支头完整提交 ID", "origin": "dev、snapshot 或 connector", "take-local": "接受一条明确主题路径的本地版本，可重复",
 }
 
@@ -154,11 +157,17 @@ func parse(argv []string) (options, error) {
 	}
 	return o, first
 }
+
+const themePlanHint = "只接受本次预演的 plan.digest（64 位小写十六进制摘要），不接受文件路径"
+
 func (o options) validate() error {
 	for _, k := range strings.Fields(commands[o.name].required) {
 		if o.v(k) == "" || isBool(k) && !o.bool(k) {
 			return fmt.Errorf("%s 需要 --%s", o.name, k)
 		}
+	}
+	if (o.name == "adopt" || o.name == "upgrade") && o.seen["plan"] && !fsutil.SHA256(o.v("plan")) {
+		return errors.New("--plan " + themePlanHint)
 	}
 	if o.seen["review-intent"] && (o.seen["out"] || strings.TrimSpace(o.v("review-intent")) == "") {
 		return errors.New("--review-intent 需要填写审阅理由，且不能与 --out 同用")
@@ -195,7 +204,7 @@ func projectWide(name string) bool {
 
 func help(name string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "shopify-theme-composer %s\n", name)
+	fmt.Fprintln(&b, invocation{binary: os.Args[0]}.command(strings.Fields(name)...))
 	if name == "help" {
 		var names []string
 		for k := range commands {
@@ -219,6 +228,9 @@ func help(name string) string {
 			case name == "init":
 				hint = "新店别名，指定时也须传 --domain"
 			}
+		}
+		if (name == "adopt" || name == "upgrade") && k == "plan" {
+			hint = themePlanHint
 		}
 		if name == "upgrade" && k == "base" {
 			hint = "旧原版目录或含当前 source 目录的本地 Git 提交"

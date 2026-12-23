@@ -6,7 +6,7 @@
 
 ## 准备
 
-需要 Python 3.9 或更新版本、Git、Node.js 22.12.0 或更新版本，以及 npm；这些工具须在当前 PATH 中，需要访问公开 GitHub 和 `registry.npmjs.org`。在 Composer 仓库中运行：
+需要 Python 3.9 或更新版本、Git、Node.js 22.12.0 或更新版本，以及 npm；这些工具须在当前 PATH 中，需要访问公开 GitHub 和 `registry.npmjs.org`。从 Go 模块根目录执行下方脚本。使用完整模板时先 `cd composer`，独立模块从含 `go.mod` 的目录运行。
 
 ```sh
 python3 -B scripts/shopify_cli.py --prefix /absolute/path/to/new-cli-runtime

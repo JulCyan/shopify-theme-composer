@@ -170,12 +170,13 @@ func (a *app) preflight(ctx context.Context) (object, error) {
 			writable = append(writable, o.RuntimePath)
 		}
 	}
-	name, err := dev.ContextName(a.p, a.alias, "")
+	name, err := dev.ContextName(a.p, a.alias, a.o.v("context"))
 	if err != nil {
-		return nil, err
+		return nil, usage("--context 需要有效的开发上下文，最长 50 个字符。")
 	}
 	_, cliErr := exec.LookPath("shopify")
-	next := "确认独立 development 目标授权后，运行 shopify-theme-composer dev --store " + a.alias + " --context " + name + " --execute"
+	next := "仅在确认店铺、身份和独立 development 目标的写入授权后，在当前目录运行  " +
+		a.invocation().command("dev", "--store", a.alias, "--context", name, "--execute")
 	if a.store.Domain == project.ExampleDomain {
 		next = "请先在 composer.yaml 配置本店真实域名，再核对开发目标。"
 	}
@@ -196,19 +197,33 @@ func (a *app) changeTheme(ctx context.Context) (object, error) {
 	if err != nil {
 		return nil, err
 	}
-	result := object{"plan": plan, "remote_write": false, "next_action": "核对差异与可共享 JSON，再以相同参数加 --plan <digest> --execute --out <新目录> 生成候选输入，原工程保持不变。"}
+	result := object{"plan": plan, "remote_write": false}
 	if len(plan.Conflicts) > 0 {
 		return result, conflict("原版、定制或样例有冲突，保留当前工程。")
 	}
 	if o.bool("execute") {
 		if plan.Digest != o.v("plan") {
-			return result, conflict("输入已变化，请重新预演。")
+			return result, conflict("摘要不匹配，可能是输入已变化。请重新预演并核对 plan.digest。")
 		}
 		if err := plan.Stage(ctx, o.v("plan"), o.v("out")); err != nil {
 			return result, err
 		}
 		result["out"] = o.v("out")
 		result["next_action"] = "已复验各店组合。请在独立工作区核对候选输入和全部受影响店铺，再通过正常版本控制切换。"
+	} else {
+		args := []string{o.name}
+		for _, key := range []string{"base", "from"} {
+			if value := o.v(key); value != "" {
+				if strings.HasPrefix(value, "-") {
+					args = append(args, "--"+key+"="+value)
+				} else {
+					args = append(args, "--"+key, value)
+				}
+			}
+		}
+		args = append(args, "--plan", plan.Digest, "--execute")
+		result["next_action"] = "核对差异、共享 JSON 和 plan.digest 后，将变量 out 设为全新的候选目录。请在当前目录用本地可执行文件直接运行  " +
+			a.invocation().command(args...) + ` --out "$out"`
 	}
 	return result, nil
 }

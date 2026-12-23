@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -142,14 +141,6 @@ type themeCheckOffense struct {
 	EndColumn   int    `json:"end_column"`
 	Message     string `json:"message"`
 	Path        string `json:"path,omitempty"`
-}
-
-type themeCheckJSONFile struct {
-	Path         string              `json:"path"`
-	Offenses     []themeCheckOffense `json:"offenses"`
-	ErrorCount   int                 `json:"errorCount"`
-	WarningCount int                 `json:"warningCount"`
-	InfoCount    int                 `json:"infoCount"`
 }
 
 type themeCheckSnapshot struct {
@@ -416,61 +407,6 @@ func normalizeThemeCheckOffensePaths(input map[string][]themeCheckOffense) map[s
 		output[path] = offenses
 	}
 	return output
-}
-
-func parseThemeCheckSnapshot(body []byte, root string, inspection overlay.ThemeTreeInspection) (themeCheckSnapshot, error) {
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	var files []themeCheckJSONFile
-	if err := decoder.Decode(&files); err != nil {
-		return themeCheckSnapshot{}, fmt.Errorf("decode Theme Check JSON: %w", err)
-	}
-	if err := requireJSONEOF(decoder); err != nil {
-		return themeCheckSnapshot{}, fmt.Errorf("decode Theme Check JSON: %w", err)
-	}
-	fileHashes := make(map[string]struct{}, len(inspection.Files))
-	for _, file := range inspection.Files {
-		fileHashes[file.Path] = struct{}{}
-	}
-	errorsByPath := map[string][]themeCheckOffense{}
-	warningsByPath := map[string][]themeCheckOffense{}
-	infosByPath := map[string][]themeCheckOffense{}
-	seen := map[string]struct{}{}
-	for _, file := range files {
-		relative, err := normalizeThemeCheckPath(root, file.Path)
-		if err != nil {
-			return themeCheckSnapshot{}, err
-		}
-		if _, ok := fileHashes[relative]; !ok {
-			return themeCheckSnapshot{}, fmt.Errorf("Theme Check reported path outside frozen theme files: %s", relative)
-		}
-		if _, duplicate := seen[relative]; duplicate {
-			return themeCheckSnapshot{}, fmt.Errorf("Theme Check reported duplicate file result: %s", relative)
-		}
-		seen[relative] = struct{}{}
-		counts := map[string]int{"error": 0, "warning": 0, "info": 0}
-		for _, offense := range file.Offenses {
-			if offense.Check == "" || offense.Message == "" || offense.StartRow < 0 || offense.StartColumn < 0 || offense.EndRow < 0 || offense.EndColumn < 0 {
-				return themeCheckSnapshot{}, fmt.Errorf("Theme Check returned malformed offense for %s", relative)
-			}
-			if _, ok := counts[offense.Severity]; !ok {
-				return themeCheckSnapshot{}, fmt.Errorf("Theme Check returned unknown severity %q for %s", offense.Severity, relative)
-			}
-			counts[offense.Severity]++
-			offense.Path = relative
-			switch offense.Severity {
-			case "error":
-				errorsByPath[relative] = append(errorsByPath[relative], offense)
-			case "warning":
-				warningsByPath[relative] = append(warningsByPath[relative], offense)
-			case "info":
-				infosByPath[relative] = append(infosByPath[relative], offense)
-			}
-		}
-		if counts["error"] != file.ErrorCount || counts["warning"] != file.WarningCount || counts["info"] != file.InfoCount {
-			return themeCheckSnapshot{}, fmt.Errorf("Theme Check offense counters do not match payload for %s", relative)
-		}
-	}
-	return newThemeCheckSnapshot(inspection.Files, inspection.SHA256, errorsByPath, warningsByPath, infosByPath), nil
 }
 
 func compareThemeCheckSnapshots(candidate themeCheckSnapshot, baseline themeCheckSnapshot) themeCheckRatchetReport {
@@ -820,14 +756,4 @@ func equalStringCounts(left map[string]int, right map[string]int) bool {
 		}
 	}
 	return true
-}
-
-func requireJSONEOF(decoder *json.Decoder) error {
-	var extra interface{}
-	if err := decoder.Decode(&extra); errors.Is(err, io.EOF) {
-		return nil
-	} else if err != nil {
-		return err
-	}
-	return fmt.Errorf("unexpected trailing JSON value")
 }

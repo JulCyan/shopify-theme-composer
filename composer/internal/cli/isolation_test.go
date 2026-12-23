@@ -343,3 +343,54 @@ func TestFailedThemeCheckPreservesLastBuild(t *testing.T) {
 		t.Fatalf("fixture did not change effective output: %v", err)
 	}
 }
+
+func TestThemeCheckReportPreservesPreviousArtifact(t *testing.T) {
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	root := t.TempDir()
+	sampleCommand(t, root, "init")
+	sampleCommand(t, root, "build")
+	source := filepath.Join(root, "theme/layout/theme.liquid")
+	before, err := os.ReadFile(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(source, append(before, "changed"...), 0644); err != nil {
+		t.Fatal(err)
+	}
+	const script = `#!/bin/sh
+case "$*" in
+ version) echo 5.2.9 ;;
+ *"--output text") echo "Theme Check Summary. $SCANNED files inspected with no offenses found." ;;
+ *"--output json") echo "$REPORT" ;;
+ *) exit 42 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(bin, "shopify"), []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	const ok = `{"valid":true,"issues":[],"errorCount":0,"warningCount":0,"infoCount":0}`
+	for _, tc := range []struct{ name, scanned, report string }{
+		{name: "no coverage", scanned: "0", report: ok},
+		{name: "invalid report", scanned: "1", report: `{"valid":true}`},
+		{name: "clean", scanned: "1", report: ok},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("SCANNED", tc.scanned)
+			t.Setenv("REPORT", tc.report)
+			code, result := initCommand(t, root, "theme-check")
+			pass := tc.name == "clean"
+			if (code == 0) != pass || result["passed"] != pass {
+				t.Fatalf("code %d: %v", code, result)
+			}
+			got, err := os.ReadFile(filepath.Join(root, "dist/alpha/layout/theme.liquid"))
+			want := before
+			if pass {
+				want = append(before, "changed"...)
+			}
+			if err != nil || !bytes.Equal(got, want) {
+				t.Fatalf("unexpected artifact, read err: %v", err)
+			}
+		})
+	}
+}
