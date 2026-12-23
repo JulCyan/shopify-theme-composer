@@ -1,14 +1,17 @@
 # Patch 治理
 
+沿用创建本工程时的 `composer_bin`，指向编译好的工具绝对路径。若已单独安装并加入 PATH，可设 `composer_bin=shopify-theme-composer`。
+
 主题按照共享 `theme/`、公共 `overlays/` 和 `stores/<alias>/` 组合。店铺层只允许受支持的店铺 JSON；它不能接管共享 Liquid、assets 或 settings schema。每个实际产物路径有唯一 owner。
 
 `overlays/manifest.json` 控制公共文件的选择和店铺范围。新增且不与源码碰撞的文件可以作为 additive 定制。替换源码文件或直接修改源码需要登记 patch，不能仅靠文件覆盖顺序决定结果。
 
 ```sh
-shopify-theme-composer patch list --store alpha
-shopify-theme-composer patch show --store alpha --id header-customization
-shopify-theme-composer patch check --store alpha --json
+"$composer_bin" patch list --store alpha
+"$composer_bin" patch check --store alpha --json
 ```
+
+初始清单为空时，`patch list` 没有可查看的 ID。已有登记项时，从列表中选择实际 ID 赋给 `id`，再运行 `"$composer_bin" patch show --store alpha --id "$id"`。工程使用其它店铺别名时，请一并替换 `alpha`。
 
 请保留可信原版提交，按实际的 `source` 路径审阅 Git 差异和未跟踪的文件。`patch check` 通过只表示登记项检查通过。未登记且没有标记的原版直改仍可能进入多家店铺的构建。
 
@@ -37,12 +40,12 @@ oldVendor 使用完整 Git commit ID 与 Git 根相对的 treePath，原版目�
 
 ## 完整示例：只为 alpha 添加一段文字
 
-需要已安装 Composer、Git 和 Python 3。下面在新目录中使用 Composer 内置的原创 Folio 示例，不依赖工具源码或安装包中的示例路径。使用自己的主题时，在 init 命令后加 `--from /path/to/theme`。本例只执行本地命令；这是独立演练目录，不会改写你已有的主题工程。
+除上述工具外，还需要 Git 和 Python 3。下面在新目录中使用 Composer 内置的原创 Folio 示例，不依赖工具源码或安装包中的示例路径。使用自己的主题时，在 init 命令后加 `--from /path/to/theme`。本例只执行本地命令；这是独立演练目录，不会改写你已有的主题工程。
 
 ```sh
-shopify-theme-composer init --root composer-patch-demo
+"$composer_bin" init --root composer-patch-demo
 cd composer-patch-demo
-shopify-theme-composer source
+"$composer_bin" source
 ```
 
 检查上一步列出的 JSON 是否都能给两家店使用。下面的摘要仅对应本版未经修改的 Folio。导入其他主题或改过原版时，先把专属数据移至店铺层，恢复共享原版。再次执行 `source`，核对后用实际摘要替换下方 `shared_data_sha256` 的值。
@@ -169,11 +172,11 @@ write_json("overlays/patches.json", {"version": 2, "patches": [{
 }]})
 PY
 
-shopify-theme-composer patch show --store alpha --id alpha-layout-banner --json
-shopify-theme-composer patch check --store alpha --json
-shopify-theme-composer patch show --store beta --id alpha-layout-banner --json
-shopify-theme-composer build --store alpha
-shopify-theme-composer build --store beta
+"$composer_bin" patch show --store alpha --id alpha-layout-banner --json
+"$composer_bin" patch check --store alpha --json
+"$composer_bin" patch show --store beta --id alpha-layout-banner --json
+"$composer_bin" build --store alpha
+"$composer_bin" build --store beta
 
 python3 - <<'PY'
 from pathlib import Path
@@ -201,9 +204,9 @@ from pathlib import Path
 path = Path("overlays/layout/theme.liquid")
 path.write_bytes(path.read_bytes() + b"\n{% comment %}unreviewed-demo{% endcomment %}\n")
 PY
-shopify-theme-composer patch check --store alpha --json
-shopify-theme-composer build --store alpha
-shopify-theme-composer build --store alpha --review-intent "核对待审注释"
+"$composer_bin" patch check --store alpha --json
+"$composer_bin" build --store alpha
+"$composer_bin" build --store alpha --review-intent "核对待审注释"
 
 python3 - <<'PY'
 from pathlib import Path
@@ -216,8 +219,8 @@ body = path.read_bytes()
 assert body == reviewed + suffix
 path.write_bytes(body[:-len(suffix)])
 PY
-shopify-theme-composer patch check --store alpha --json
-shopify-theme-composer build --store alpha
+"$composer_bin" patch check --store alpha --json
+"$composer_bin" build --store alpha
 ```
 
 更新 vendor 或正式修改 payload 时，应重新审阅、更新对应不可变 anchor 和验证证据，再登记新的 review。不要仅修改 SHA 字段来让漂移检查通过。提交 overlay 文件使 currentPatched blob 能随 Git clone 保留；提交 review 及其嵌套证据使另一位维护者可复验同一结论。

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"os"
 	"slices"
 
 	"github.com/JulCyan/shopify-theme-composer/composer/internal/backfill"
@@ -17,11 +16,13 @@ import (
 
 const retainedHint = "先等 Editor 回写结束。若仍有残留，请停止本工程开发，备份并核对 owner 指向的文件、original 和可能存在的 original.undo，人工合并后将保留目录移出 .composer。"
 
-func recoveryHint(j backfill.PendingJournal, rootFlag string) string {
+func (inv invocation) recoveryHint(j backfill.PendingJournal) string {
 	if j.Plan == "" {
 		return "保留事务目录，用原店铺配置核对 pending.json 与计划。验证前不要执行恢复。"
 	}
-	return fmt.Sprintf("先等回流结束并复查 status。若仍挂起，用 shopify-theme-composer backfill show --store %[1]s --plan %[2]s%[3]s 核对后，再运行 shopify-theme-composer backfill recover --store %[1]s --plan %[2]s --execute%[3]s", j.Store, j.Plan, rootFlag)
+	show := inv.command("backfill", "show", "--store", j.Store, "--plan", j.Plan)
+	restore := inv.command("backfill", "recover", "--store", j.Store, "--plan", j.Plan, "--execute")
+	return fmt.Sprintf("先等回流结束并复查 status。若仍挂起，用 %s 核对后，再运行  %s", show, restore)
 }
 
 // List is newest first. An observation is a separate run and never rewrites
@@ -72,7 +73,7 @@ func cleanDevStop(name string, res object, err error) bool {
 		known && len(pending) == 0 && errors.Is(err, context.Canceled)
 }
 
-func writeSummary(w io.Writer, name string, res object, err error, rootFlag string) bool {
+func writeSummary(w io.Writer, name string, res object, err error, inv invocation) bool {
 	switch name {
 	case "demo":
 		if err != nil {
@@ -105,11 +106,11 @@ func writeSummary(w io.Writer, name string, res object, err error, rootFlag stri
 					fmt.Fprintf(w, "%s  %s  %s\n", dep.name, check["code"], check["next_action"])
 				}
 			}
-			fmt.Fprintln(w, "版本检查未验证登录身份或 Connector 绑定。")
+			fmt.Fprintln(w, "这里只检查工具版本。未运行 Theme Check，也未验证登录身份或 Connector 绑定。")
 		}
 		pending, _ := res["pending_backfills"].([]backfill.PendingJournal)
 		for _, j := range pending {
-			fmt.Fprintf(w, "店铺 %s 有未完成的回流。%s\n", j.Store, recoveryHint(j, rootFlag))
+			fmt.Fprintf(w, "店铺 %s 有未完成的回流。%s\n", j.Store, inv.recoveryHint(j))
 		}
 		attempts, _ := res["unlinked_backfill_by_store"].(map[string][]string)
 		for _, store := range slices.Sorted(maps.Keys(attempts)) {
@@ -139,12 +140,12 @@ func writeSummary(w io.Writer, name string, res object, err error, rootFlag stri
 			}
 			if r.Status == runstate.Incomplete && len(pending) == 0 && r.Version == 2 && res["retained_edit"] == nil {
 				if r.Command == "dev-observe" {
-					fmt.Fprintf(w, "核对待确认路径  shopify-theme-composer backfill plan --origin snapshot --store %s --context %s%s\n", r.Store, r.Context, rootFlag)
+					fmt.Fprintf(w, "核对待确认路径  %s\n", inv.command("backfill", "plan", "--origin", "snapshot", "--store", r.Store, "--context", r.Context))
 					continue
 				}
-				fmt.Fprintf(w, "先独立核对目标  shopify-theme-composer run resume --store %s --run %s%s\n", r.Store, r.ID, rootFlag)
+				fmt.Fprintf(w, "先独立核对目标  %s\n", inv.command("run", "resume", "--store", r.Store, "--run", r.ID))
 			} else if r.Status != runstate.Succeeded {
-				fmt.Fprintf(w, "查看详情  shopify-theme-composer run show --store %s --run %s%s\n", r.Store, r.ID, rootFlag)
+				fmt.Fprintf(w, "查看详情  %s\n", inv.command("run", "show", "--store", r.Store, "--run", r.ID))
 			}
 		}
 		return true
@@ -169,7 +170,7 @@ func writeSummary(w io.Writer, name string, res object, err error, rootFlag stri
 			fmt.Fprintf(w, "回流审阅  %q\n", ref)
 		}
 		if m.Status != runstate.Succeeded {
-			fmt.Fprintf(w, "查看详情  shopify-theme-composer run show --store %s --run %s%s\n", m.Store, m.ID, rootFlag)
+			fmt.Fprintf(w, "查看详情  %s\n", inv.command("run", "show", "--store", m.Store, "--run", m.ID))
 		}
 		return true
 	case "store init":
@@ -188,11 +189,7 @@ func writeSummary(w io.Writer, name string, res object, err error, rootFlag stri
 			fmt.Fprintf(w, "  %q\n", p)
 		}
 		if res["execute"] != true && len(paths) > 0 {
-			command := "shopify-theme-composer"
-			if os.Args[0] == "./.composer/bin/"+command || os.Args[0] == ".composer/bin/"+command {
-				command = ".composer/bin/" + command
-			}
-			fmt.Fprintf(w, "核对后运行  %s store init --store %s --execute%s\n", command, res["store"], rootFlag)
+			fmt.Fprintf(w, "核对后运行  %s\n", inv.command("store", "init", "--store", res["store"].(string), "--execute"))
 		}
 		return true
 	}

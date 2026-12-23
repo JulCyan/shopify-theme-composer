@@ -6,6 +6,12 @@
 
 Connector 需要 Git 2.42 或更新版本。Composer 使用原生 hooks、签名与 merge，并保留冲突现场；不会通过关闭这些行为来取得成功结果。Shopify CLI 的 flag 与 JSON 合同由适配器和定向测试验证，升级工具后应复核目标发现、上传、Theme Check 和回读。
 
+## 本地 Theme Check
+
+在 Folio 两家示例店上用官方 Shopify CLI 4.9.4、5.2.0、5.2.9 验证过本地检查。4.9.4 按文件返回数组，5.2.0 和 5.2.9 返回带 `valid`、`issues` 和各级计数的单环境对象。Composer 将问题归到冻结主题的相对路径，JSON 证据的行列从 0 开始，报错摘要里的行号从 1 开始。
+
+`doctor` 的 `available` 只说明版本探测成功。更新 CLI 后请单独运行 `make theme-check STORE=alpha`。独立工程用[同一份工具](usage.md#项目和店铺)执行 `"$composer_bin" theme-check --store alpha`。零扫描、未知格式、文件不在冻结输入中、报告与文本或退出状态不一致都会停止检查，保留上次产物。仅有警告可通过。上述版本验证限于本地检查，真实预览、上传与回读需另行验收。
+
 ## 首次访问密码保护的店铺
 
 如果 dev 返回 `storefront_password`，先用官方 Shopify CLI 在已确认的同一隔离 Development 目标完成交互提示，再重启 Composer。商店访问密码位于后台「在线商店 → 偏好设置 → 密码保护」。保持店铺密码保护，不把密码写入 composer.yaml、命令参数或验收材料。Composer 不继承可改变目标和上传行为的 `SHOPIFY_FLAG_*` 环境参数。

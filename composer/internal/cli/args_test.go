@@ -74,3 +74,31 @@ func TestPreviewArguments(t *testing.T) {
 		}
 	}
 }
+
+func TestThemePlanHelpAndValidation(t *testing.T) {
+	for _, name := range []string{"adopt", "upgrade"} {
+		t.Run(name, func(t *testing.T) {
+			if got := help(name); !strings.Contains(got, "plan.digest") || strings.Contains(got, "或项目内计划文件") {
+				t.Error(got)
+			}
+			args := []string{name, "--from", "new", "--out", "candidate", "--execute", "--plan"}
+			if name == "upgrade" {
+				args = append([]string{"upgrade", "--base", "old"}, args[1:]...)
+			}
+			for _, value := range []string{"plan.json", strings.Repeat("x", 64), strings.Repeat("a", 64)} {
+				o, err := parse(append(args, value))
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = o.validate()
+				valid := value == strings.Repeat("a", 64)
+				if (err == nil) != valid || err != nil && !strings.Contains(err.Error(), "plan.digest") {
+					t.Errorf("--plan %q: %v", value, err)
+				}
+			}
+		})
+	}
+	if !strings.Contains(help("backfill apply"), "项目内计划文件") {
+		t.Fatal("backfill still accepts managed plan files")
+	}
+}
