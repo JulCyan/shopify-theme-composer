@@ -105,7 +105,7 @@ func TestInitDefaultFolioBuildsOffline(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, required := range []string{"theme/", "overlays/", "stores/alpha",
-		"dev preflight --store alpha", "dev --store alpha --execute", "--backflow apply",
+		`"$composer_bin" check --store alpha`, "dev preflight --store alpha", "dev --store alpha --execute", "--backflow apply",
 		"/.composer/", "/dist/", "/snapshots/", "run resume", "remote_owned_patterns", "Folio"} {
 		if !bytes.Contains(guide, []byte(required)) {
 			t.Errorf("project guide lacks %q", required)

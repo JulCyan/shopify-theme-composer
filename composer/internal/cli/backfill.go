@@ -391,11 +391,11 @@ func finishBackfill(ctx context.Context, r *runstate.Run, out object, result bac
 		case backfill.Unconfirmed:
 			status = runstate.Incomplete
 			i.message = "回流事务的写入与回滚结果尚未确认。"
-			i.next = "运行 run show 核对原记录，检查本店 pending journal、见证和目标文件，核对后用 backfill recover --plan <摘要> --execute 恢复。"
+			i.next = "核对原运行、本店 pending journal、见证和目标文件。按 status 中的原店铺和计划提示审阅，再决定是否执行回流恢复。"
 		case backfill.CommittedCleanupPending:
 			status = runstate.Incomplete
 			i.message = "回流已写入持久回执，本地事务仍待清理。"
-			i.next = "核对本店回执和写后文件，运行 backfill recover --plan <摘要> --execute 完成回执复验与清理。"
+			i.next = "核对本店回执和写后文件，按 status 中的原店铺和计划提示复验回执并清理。"
 		}
 		message, next = i.message, i.next
 		out["next_action"] = next
@@ -460,7 +460,10 @@ func (a *app) resumeBackfill(ctx context.Context, r *runstate.Run) (object, erro
 	out["run_id"] = observed.Manifest.ID
 	out["parent_run"] = r.Manifest.ID
 	out["no_accepted_pending"] = applied
-	out["next_action"] = fmt.Sprintf("如需处理本地事务，复核当前计划后运行 backfill apply --plan %s。", pl.Digest)
+	out["next_action"] = "如需处理本地事务，先核对原计划，再决定是否使用 backfill apply 写回。"
 	e = observed.AddEvidence("observation.json", encoded(out))
+	// The invocation path belongs to this terminal, not the portable evidence.
+	out["next_action"] = "如需写回，先审阅原计划。请在当前目录运行  " +
+		a.invocation().command("backfill", "show", "--store", a.alias, "--plan", pl.Digest)
 	return out, finish(observed, e)
 }

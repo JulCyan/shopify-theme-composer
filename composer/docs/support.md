@@ -10,7 +10,7 @@ Connector 需要 Git 2.42 或更新版本。Composer 使用原生 hooks、签名
 
 在 Folio 两家示例店上用官方 Shopify CLI 4.9.4、5.2.0、5.2.9 验证过本地检查。4.9.4 按文件返回数组，5.2.0 和 5.2.9 返回带 `valid`、`issues` 和各级计数的单环境对象。Composer 将问题归到冻结主题的相对路径，JSON 证据的行列从 0 开始，报错摘要里的行号从 1 开始。
 
-`doctor` 的 `available` 只说明版本探测成功。更新 CLI 后请单独运行 `shopify-theme-composer theme-check --store alpha`。零扫描、未知格式、文件不在冻结输入中、报告与文本或退出状态不一致都会停止检查，保留上次产物。仅有警告可通过。上述版本验证限于本地检查，真实预览、上传与回读需另行验收。
+`doctor` 的 `available` 只说明版本探测成功。更新 CLI 后请单独运行 `make theme-check STORE=alpha`。独立工程用[同一份工具](usage.md#项目和店铺)执行 `"$composer_bin" theme-check --store alpha`。零扫描、未知格式、文件不在冻结输入中、报告与文本或退出状态不一致都会停止检查，保留上次产物。仅有警告可通过。上述版本验证限于本地检查，真实预览、上传与回读需另行验收。
 
 ## 首次访问密码保护的店铺
 

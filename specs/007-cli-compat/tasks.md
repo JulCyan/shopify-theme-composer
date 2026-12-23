@@ -33,3 +33,9 @@
 - [x] T011 串行执行 make verify，按 docs/maintenance.md 比较产品与权限，记录复核和分发验证。
 
 T001 → T002 → 各场景先失败再修复 → T011。先交付检查兼容，再接通命令。每个场景的文档核对与样本准备可独立进行，各套件串行。
+
+## Phase 8 — US5 本地命令续用
+
+- [x] T012 [US5] 在 tests/template/experience.py 和 cli/summary_test.go 复现缺少全局命令、输出转义和恢复路径问题，复核冷缓存。
+- [x] T013 [US5] 统一提示中的程序、参数和工程选择，补齐 README、生成指南及贡献指南的本地入口。
+- [ ] T014 [US5] 验证用户命令和定向回归，按 scripts/sync.py 与原候选增量同步并核对公开内容。

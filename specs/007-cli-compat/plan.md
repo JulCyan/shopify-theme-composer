@@ -23,3 +23,7 @@ Go 1.26.4，模块下限 1.25，Python 3.13，Node 24，隔离的官方 Shopify 
 ## Project Structure
 
 composer/internal/quality 的冻结执行供本地及 delivery 共用，解析后核对文本、退出状态与路径。cli/args.go 和 template.go 负责帮助与计划误用。tests/template/experience.py 和 composer/tests/e2e 覆盖操作结果，starter/docs 与公开指南一起更新。先跑定向测试，再串行 make verify、同步比较与候选分发。
+
+### 本地命令续用
+
+复用 CLI 的调用名、显式配置根和已核验的参数，集中生成仅供复制的 POSIX shell 指令。人读提示和单对象 JSON 分开输出。不修改授权、执行、离线模块脚本或依赖。按 US5 先在临时副本用普通终端模式复现，再以 CLI 包、模板、独立模块和同步校验验收。本轮在已审候选上追加产品提交，完整 make verify 由独立验收执行。

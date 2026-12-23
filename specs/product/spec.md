@@ -14,7 +14,7 @@
 
 ## 两家店共用组件，各自决定页面内容
 
-在仓库根目录运行 `make demo`。同一份 [公告栏代码](../../overlays/sections/store-message.liquid) 会出现在两个主题中。每家店的首页文件决定是否显示公告、显示什么、放在哪里。
+在仓库根目录运行 `make demo`，或按 [README](../../README.md#先看两家店的差异) 用 Go 编译并运行。两条路线都使用工程内的工具，无需全局安装 Composer。同一份 [公告栏代码](../../overlays/sections/store-message.liquid) 会出现在两个主题中。每家店的首页文件决定是否显示公告、显示什么、放在哪里。
 
 | 改动 | 重新构建后的 alpha | 重新构建后的 beta |
 |---|---|---|

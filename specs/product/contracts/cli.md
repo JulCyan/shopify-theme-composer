@@ -1,6 +1,6 @@
 # 命令会改动哪些文件，会连接店铺吗？
 
-仓库根目录的 `make` 命令会编译并调用 Composer。下表中的命令都在本地运行。已安装[独立 CLI](../../../composer/README.md) 时，给第二列的命令加上 `shopify-theme-composer` 前缀即可。
+仓库根目录的 Make 快捷命令会编译并调用本地工具。也可直接[用 Go 编译](../../../README.md#先看两家店的差异)。下表中的命令都在本地运行。直接调用时，在第二列命令前加 `./.composer/bin/shopify-theme-composer`。已导入的独立工程沿用 `"$composer_bin"`，已安装并加入 PATH 时也可用 `shopify-theme-composer`。
 
 | 在示例仓库执行 | 对应的 CLI 命令 | 结果 |
 |---|---|---|
@@ -22,6 +22,7 @@ make tool
 - `--root` 指向包含 `composer.yaml` 的目录。切换主题请用它选择另一份配置。Make 不接受 `THEME=`。
 - 单店工程通常可以省略 `--store`，多店工程需选择店铺。`store init` 始终要求显式选择。`demo`、`source`、`adopt` 和 `upgrade` 面向整个工程，不接受 `--store`。
 - 全局参数可放在命令前后。已有兼容的可执行文件时，`make demo COMPOSER=/绝对路径/shopify-theme-composer` 可以跳过编译。
+- 终端给出的后续命令沿用本次调用的程序路径和显式 `--root`，适合在同一目录复制执行。涉及写入时先核对范围和授权。`--json` 仍输出单个对象，`next_action` 为提示文本。
 
 ## 创建和更换主题
 
@@ -42,7 +43,7 @@ make tool
 
 ## 启动真实预览
 
-**`make dev STORE=alpha` 只做预检。`shopify-theme-composer dev --store alpha --execute` 会向 Shopify 开发主题同步文件。** 先按[预览指南](../../../docs/guides/preview.md#进入真实开发环境)确认身份、店铺和开发主题。示例域名仅供本地使用。
+**`make dev STORE=alpha` 只做预检。`./.composer/bin/shopify-theme-composer dev --store alpha --execute` 会向 Shopify 开发主题同步文件。** 先按[预览指南](../../../docs/guides/preview.md#进入真实开发环境)确认身份、店铺和开发主题。示例域名仅供本地使用。
 
 - `dev preflight`、`dev` 和停止后以 `dev` 或远端 `snapshot` 为来源的 `backfill plan` 沿用同一默认上下文。自定义时给这三步都传原 `--context`，预检仍仅检查本机。应用时按计划中冻结的目标复验。
 - 默认 `--preview remote`。`--preview local` 支持 `--port` 和本机热更新，两种模式都需要连接 Shopify。等工具报告就绪后，再打开本次运行给出的店铺预览与 Theme Editor 链接。
@@ -75,7 +76,7 @@ make tool
 
 ## 排查失败和接入脚本
 
-`help` 和 `version` 在工程外也能运行。用 `shopify-theme-composer help backfill plan` 查询具体参数。本地源码构建的版本可能显示 `(devel)`。
+`help` 和 `version` 在工程外也能运行。在模板根目录用 `./.composer/bin/shopify-theme-composer help backfill plan` 查询具体参数。本地源码构建的版本可能显示 `(devel)`。
 
 - `doctor` 检查本机工具版本。`available=true` 不代表 [Theme Check](../../../composer/docs/support.md#本地-theme-check) 已通过。`status` 列出运行记录，`run show` 查看一次运行。历史记录中的 `running` 无法证明进程仍在运行。
 - `run resume` 重新核实结果，可能读取远端。它不会重发上传。`evidence export` 将已结束的运行记录导出到新目录，不包含登录信息。

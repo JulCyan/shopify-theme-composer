@@ -56,7 +56,12 @@ func TestOfflineReview(t *testing.T) {
 	if r["applied"].(map[string]any)["accepted"] != 1.0 || r["applied"].(map[string]any)["rejected"] != 1.0 || r["next_action"] == nil {
 		t.Fatal(r)
 	}
-	f.invoke(0, "run", "resume", "--run", r["run_id"].(string))
+	resumed := f.invoke(0, "run", "resume", "--run", r["run_id"].(string))
+	hint := resumed["next_action"].(string)
+	if !strings.Contains(hint, exe) || !strings.Contains(hint, "backfill show --store alpha --plan "+p["plan"].(string)) ||
+		!strings.Contains(hint, "--root") || !strings.Contains(hint, f.root) {
+		t.Fatalf("missing scoped plan review after resume: %s", hint)
+	}
 	file := filepath.Join(f.root, "theme/layout/theme.liquid")
 	original, err := os.ReadFile(file)
 	if err != nil {
